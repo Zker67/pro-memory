@@ -1,0 +1,251 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Zker67/pro-memory/internal/config"
+)
+
+// Client sends chat-completion style prompts to the user's configured consolidation model.
+type Client struct {
+	cfg        config.LLMConfig
+	apiKey     string
+	httpClient *http.Client
+}
+
+func NewClient(cfg config.Config) *Client {
+	timeout := time.Duration(cfg.LLM.TimeoutS) * time.Second
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	return &Client{
+		cfg:        cfg.LLM,
+		apiKey:     cfg.ResolveAPIKey(),
+		httpClient: &http.Client{Timeout: timeout},
+	}
+}
+
+func (c *Client) Ready() error {
+	if c.cfg.Provider == "" || c.cfg.Provider == "none" {
+		return errors.New("llm.provider is disabled (none)")
+	}
+	if strings.TrimSpace(c.cfg.Model) == "" {
+		return errors.New("llm.model is not configured")
+	}
+	if c.cfg.Provider != "ollama" && c.apiKey == "" {
+		return fmt.Errorf("missing API key in env %q (set it or run `pro-memory config set llm.provider ollama`)", c.cfg.APIKeyEnv)
+	}
+	return nil
+}
+
+func (c *Client) Complete(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	if err := c.Ready(); err != nil {
+		return "", err
+	}
+	switch c.cfg.Provider {
+	case "openai":
+		return c.completeOpenAI(ctx, systemPrompt, userPrompt)
+	case "anthropic":
+		return c.completeAnthropic(ctx, systemPrompt, userPrompt)
+	case "gemini":
+		return c.completeGemini(ctx, systemPrompt, userPrompt)
+	case "ollama":
+		return c.completeOllama(ctx, systemPrompt, userPrompt)
+	default:
+		return "", fmt.Errorf("unsupported llm.provider %q", c.cfg.Provider)
+	}
+}
+
+func (c *Client) completeOpenAI(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	base := strings.TrimRight(c.cfg.BaseURL, "/")
+	if base == "" {
+		base = "https://api.openai.com/v1"
+	}
+	endpoint := base + "/chat/completions"
+	payload := map[string]any{
+		"model":       c.cfg.Model,
+		"temperature": 0.1,
+		"messages": []map[string]string{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userPrompt},
+		},
+	}
+	body, err := c.postJSON(ctx, endpoint, map[string]string{
+		"Authorization": "Bearer " + c.apiKey,
+	}, payload)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("decode openai response: %w", err)
+	}
+	if len(resp.Choices) == 0 {
+		return "", errors.New("openai response contained no choices")
+	}
+	return resp.Choices[0].Message.Content, nil
+}
+
+func (c *Client) completeAnthropic(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	base := strings.TrimRight(c.cfg.BaseURL, "/")
+	if base == "" {
+		base = "https://api.anthropic.com"
+	}
+	endpoint := base + "/v1/messages"
+	payload := map[string]any{
+		"model":       c.cfg.Model,
+		"max_tokens":  2048,
+		"temperature": 0.1,
+		"system":      systemPrompt,
+		"messages": []map[string]string{
+			{"role": "user", "content": userPrompt},
+		},
+	}
+	body, err := c.postJSON(ctx, endpoint, map[string]string{
+		"x-api-key":         c.apiKey,
+		"anthropic-version": "2023-06-01",
+	}, payload)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("decode anthropic response: %w", err)
+	}
+	var out strings.Builder
+	for _, item := range resp.Content {
+		if item.Type == "text" {
+			out.WriteString(item.Text)
+		}
+	}
+	if out.Len() == 0 {
+		return "", errors.New("anthropic response contained no text")
+	}
+	return out.String(), nil
+}
+
+func (c *Client) completeGemini(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	base := strings.TrimRight(c.cfg.BaseURL, "/")
+	if base == "" {
+		base = "https://generativelanguage.googleapis.com"
+	}
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent", base, c.cfg.Model)
+	payload := map[string]any{
+		"system_instruction": map[string]any{
+			"parts": []map[string]string{{"text": systemPrompt}},
+		},
+		"contents": []map[string]any{
+			{
+				"role":  "user",
+				"parts": []map[string]string{{"text": userPrompt}},
+			},
+		},
+		"generationConfig": map[string]any{
+			"temperature":      0.1,
+			"responseMimeType": "application/json",
+		},
+	}
+	body, err := c.postJSON(ctx, endpoint, map[string]string{
+		"x-goog-api-key": c.apiKey,
+	}, payload)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("decode gemini response: %w", err)
+	}
+	if len(resp.Candidates) == 0 || len(resp.Candidates[0].Content.Parts) == 0 {
+		return "", errors.New("gemini response contained no text")
+	}
+	return resp.Candidates[0].Content.Parts[0].Text, nil
+}
+
+func (c *Client) completeOllama(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	base := strings.TrimRight(c.cfg.BaseURL, "/")
+	if base == "" {
+		base = "http://127.0.0.1:11434"
+	}
+	endpoint := base + "/api/chat"
+	payload := map[string]any{
+		"model":  c.cfg.Model,
+		"stream": false,
+		"format": "json",
+		"messages": []map[string]string{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userPrompt},
+		},
+	}
+	body, err := c.postJSON(ctx, endpoint, nil, payload)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("decode ollama response: %w", err)
+	}
+	return resp.Message.Content, nil
+}
+
+func (c *Client) postJSON(ctx context.Context, endpoint string, headers map[string]string, payload any) ([]byte, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 400 {
+			msg = msg[:400] + "…"
+		}
+		return nil, fmt.Errorf("llm HTTP %d: %s", resp.StatusCode, msg)
+	}
+	return body, nil
+}

@@ -1,0 +1,264 @@
+package hook
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/Zker67/pro-memory/internal/config"
+	"github.com/Zker67/pro-memory/internal/project"
+	"github.com/Zker67/pro-memory/internal/redact"
+	"github.com/Zker67/pro-memory/internal/store"
+)
+
+const (
+	HostClaude      = "claude"
+	HostCodex       = "codex"
+	HostAntigravity = "antigravity"
+	HostGemini      = "gemini"
+
+	EventSessionStart = "session-start"
+	EventPrompt       = "prompt"
+	EventStop         = "stop"
+)
+
+// IncomingPayload unifies hook stdin JSON fields across Claude Code, Codex, Antigravity, and Gemini CLI.
+type IncomingPayload struct {
+	CWD            string   `json:"cwd"`
+	WorkspacePaths []string `json:"workspacePaths"`
+	SessionID      string   `json:"session_id"`
+	ConversationID string   `json:"conversationId"`
+	Prompt         string   `json:"prompt"`
+	UserPrompt     string   `json:"user_prompt"`
+	LastUserInput  string   `json:"lastUserInput"`
+	HookEventName  string   `json:"hookEventName"`
+	EventName      string   `json:"hook_event_name"`
+}
+
+func (p IncomingPayload) ResolveCWD(fallback string) string {
+	if strings.TrimSpace(p.CWD) != "" {
+		return p.CWD
+	}
+	if len(p.WorkspacePaths) > 0 && strings.TrimSpace(p.WorkspacePaths[0]) != "" {
+		return p.WorkspacePaths[0]
+	}
+	return fallback
+}
+
+func (p IncomingPayload) ResolveSessionID() string {
+	if strings.TrimSpace(p.ConversationID) != "" {
+		return p.ConversationID
+	}
+	return strings.TrimSpace(p.SessionID)
+}
+
+func (p IncomingPayload) ResolvePrompt() string {
+	for _, candidate := range []string{p.Prompt, p.UserPrompt, p.LastUserInput} {
+		if t := strings.TrimSpace(candidate); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// Execute runs a single hook invocation with a hard millisecond deadline.
+// On timeout or error it always fails open with "{}" so it never stalls or blocks the user's session.
+func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string, stdin io.Reader) ([]byte, error) {
+	if !cfg.Injection.Enabled && event != EventStop {
+		return []byte("{}"), nil
+	}
+
+	raw, _ := io.ReadAll(io.LimitReader(stdin, 256<<10))
+	var payload IncomingPayload
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		_ = json.Unmarshal(raw, &payload)
+	}
+
+	timeout := time.Duration(cfg.Injection.TimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 150 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	type result struct {
+		out []byte
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		out, err := executeInner(ctx, homeDir, cfg, host, event, fallbackCWD, payload)
+		ch <- result{out: out, err: err}
+	}()
+
+	select {
+	case r := <-ch:
+		if r.err != nil || len(r.out) == 0 {
+			return []byte("{}"), nil
+		}
+		return r.out, nil
+	case <-ctx.Done():
+		// Hard circuit breaker: fail open immediately.
+		return []byte("{}"), nil
+	}
+}
+
+func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, event, fallbackCWD string, payload IncomingPayload) ([]byte, error) {
+	cwd := payload.ResolveCWD(fallbackCWD)
+	proj := project.Resolve(cwd)
+
+	switch event {
+	case EventSessionStart:
+		// If the project uses Git-tracked .pro-memory/, perform a <1ms SHA-256 check to pull any new git-synced facts.
+		projNotesPath, mode := store.ResolveProjectNotesPath(homeDir, proj)
+		if mode == "repo" {
+			if st, err := store.Open(homeDir, config.StateDBPath(homeDir)); err == nil {
+				_, _ = st.PullRepoIntoStore(proj)
+				_ = st.Close()
+			}
+		}
+
+		// Static header only: read bounded global profile + project notes.
+		globalMD, _ := store.ReadMarkdown(store.GlobalProfilePath(homeDir))
+		projectMD, _ := store.ReadMarkdown(projNotesPath)
+		var sections []string
+		if globalMD != "" {
+			sections = append(sections, "[Global Profile]\n"+globalMD)
+		}
+		if projectMD != "" {
+			sections = append(sections, fmt.Sprintf("[Project Notes: %s]\n%s", proj.Name, projectMD))
+		}
+		if len(sections) == 0 {
+			return []byte("{}"), nil
+		}
+		sig := store.ShortHash(globalMD + "\n" + projectMD)
+		header := fmt.Sprintf(
+			"pro-memory status: synced (mode=%s, sha256=%s). Session memory is already loaded below — DO NOT manually re-read .pro-memory/ or legacy .ai_memory/ files unless the user explicitly asks to inspect or edit them.",
+			mode, sig,
+		)
+		contextText := wrapContext(header, strings.Join(sections, "\n\n"))
+		return formatOutput(host, event, contextText)
+
+	case EventPrompt:
+		promptText := redact.StripInjected(payload.ResolvePrompt())
+		if len([]rune(strings.TrimSpace(promptText))) < 4 {
+			return []byte("{}"), nil
+		}
+		st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+		if err != nil {
+			return []byte("{}"), nil
+		}
+		defer st.Close()
+
+		if store.IsRepoSynced(proj) {
+			_, _ = st.PullRepoIntoStore(proj)
+		}
+
+		// Deduplicate per session + user prompt so multi-step PreInvocation loops only inject once per user turn.
+		sessionID := payload.ResolveSessionID()
+		if sessionID != "" {
+			sum := sha256.Sum256([]byte(promptText))
+			promptHash := hex.EncodeToString(sum[:8])
+			isNew, err := st.CheckAndMarkPrompt(sessionID, promptHash)
+			if err == nil && !isNew {
+				return []byte("{}"), nil
+			}
+		}
+
+		facts, err := st.Search(ctx, proj.Key, promptText, cfg.Injection.RecallLimit)
+		if err != nil || len(facts) == 0 {
+			return []byte("{}"), nil
+		}
+		var lines []string
+		for _, f := range facts {
+			scopeLabel := "project"
+			if f.Scope == store.ScopeGlobal {
+				scopeLabel = "global"
+			}
+			lines = append(lines, fmt.Sprintf("- (%s/%s) %s", scopeLabel, f.Category, f.Content))
+		}
+		contextText := wrapContext("Relevant memories recalled for this prompt:", strings.Join(lines, "\n"))
+		return formatOutput(host, event, contextText)
+
+	case EventStop:
+		// Lightweight local enqueue for open-source users without Wake (or when mode=hook/auto).
+		if cfg.Collector.Mode == "wake" {
+			return []byte("{}"), nil
+		}
+		promptText := redact.StripInjected(payload.ResolvePrompt())
+		if len([]rune(strings.TrimSpace(promptText))) < 8 {
+			return []byte("{}"), nil
+		}
+		st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+		if err != nil {
+			return []byte("{}"), nil
+		}
+		defer st.Close()
+		_ = st.EnqueueCapture(store.QueuedEvent{
+			Host:        host,
+			SessionID:   payload.ResolveSessionID(),
+			ProjectKey:  proj.Key,
+			ProjectName: proj.Name,
+			ProjectRoot: proj.Root,
+			Role:        "user",
+			Text:        promptText,
+		})
+		return []byte("{}"), nil
+	default:
+		return []byte("{}"), nil
+	}
+}
+
+func wrapContext(header, body string) string {
+	return redact.InjectOpenTag + "\n" + header + "\n" + body + "\n" + redact.InjectCloseTag
+}
+
+func formatOutput(host, event, contextText string) ([]byte, error) {
+	if strings.TrimSpace(contextText) == "" {
+		return []byte("{}"), nil
+	}
+	switch host {
+	case HostAntigravity:
+		resp := map[string]any{
+			"injectSteps": []map[string]any{
+				{
+					"systemMessage": map[string]any{
+						"systemMessage": contextText,
+					},
+				},
+			},
+		}
+		return json.Marshal(resp)
+
+	case HostGemini:
+		evName := "SessionStart"
+		if event == EventPrompt {
+			evName = "BeforeAgent"
+		}
+		resp := map[string]any{
+			"hookSpecificOutput": map[string]any{
+				"hookEventName":     evName,
+				"additionalContext": contextText,
+			},
+		}
+		return json.Marshal(resp)
+
+	default: // claude, codex
+		evName := "SessionStart"
+		if event == EventPrompt {
+			evName = "UserPromptSubmit"
+		}
+		resp := map[string]any{
+			"hookSpecificOutput": map[string]any{
+				"hookEventName":     evName,
+				"additionalContext": contextText,
+			},
+		}
+		return json.Marshal(resp)
+	}
+}

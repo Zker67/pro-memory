@@ -1,0 +1,835 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Zker67/pro-memory/internal/collector"
+	"github.com/Zker67/pro-memory/internal/config"
+	"github.com/Zker67/pro-memory/internal/doctor"
+	"github.com/Zker67/pro-memory/internal/hook"
+	"github.com/Zker67/pro-memory/internal/llm"
+	"github.com/Zker67/pro-memory/internal/project"
+	"github.com/Zker67/pro-memory/internal/store"
+)
+
+const Version = "0.1.0"
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "pro-memory error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printUsage()
+		return nil
+	}
+
+	homeDir, err := config.HomeDir()
+	if err != nil {
+		return err
+	}
+	cfg, err := config.Load(homeDir)
+	if err != nil {
+		return err
+	}
+
+	cmd := args[0]
+	rest := args[1:]
+
+	switch cmd {
+	case "version":
+		fmt.Printf("pro-memory %s\n", Version)
+		return nil
+	case "setup":
+		return cmdSetup(homeDir, cfg, rest)
+	case "config":
+		return cmdConfig(homeDir, cfg, rest)
+	case "add":
+		return cmdAdd(homeDir, cfg, rest)
+	case "forget":
+		return cmdForget(homeDir, cfg, rest)
+	case "search":
+		return cmdSearch(homeDir, cfg, rest)
+	case "list":
+		return cmdList(homeDir, rest)
+	case "show":
+		return cmdShow(homeDir, rest)
+	case "repo":
+		return cmdRepo(homeDir, cfg, rest)
+	case "sync":
+		return cmdSync(homeDir, cfg, rest)
+	case "import-legacy":
+		return cmdImportLegacy(homeDir, cfg, rest)
+	case "hook":
+		return cmdHook(homeDir, cfg, rest)
+	case "hooks":
+		return cmdHooks(rest)
+	case "status":
+		return cmdStatus(homeDir, rest)
+	case "doctor":
+		return cmdDoctor(homeDir, cfg, rest)
+	default:
+		printUsage()
+		return fmt.Errorf("unknown command %q", cmd)
+	}
+}
+
+func printUsage() {
+	fmt.Println(`pro-memory - Local-first, cross-agent long-term memory CLI
+
+Usage:
+  pro-memory <command> [flags]
+
+Core commands:
+  setup           Initialize ~/.pro-memory config (provider, model, collector)
+  config          Inspect or update config (list | set <key> <value>)
+  sync            Incrementally distill new logs from Wake or hook-capture queue
+  import-legacy   Distill legacy .ai_memory/ folders into pro-memory (read-only)
+  add             Manually record a durable global or project memory fact
+  forget          Mark an active memory fact as deleted and refresh notes
+  search          Fast local hybrid search (global + current project only)
+  list            List stored memory facts
+  show            Display bounded global/profile.md and project notes.md
+  repo            Manage cross-machine Git-tracked .pro-memory/ (enable | sync | status | disable)
+  hooks           Manage host hooks (status | install | uninstall)
+  hook            Internal hook runner invoked by agent hosts
+  status          Show memory counts, watermarks, and current project scope
+  doctor          Run secret-safe health diagnostics
+  version         Show CLI version`)
+}
+
+func cmdSetup(homeDir string, cfg config.Config, args []string) error {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	provider := fs.String("provider", "", "LLM provider: openai|anthropic|gemini|ollama|none")
+	baseURL := fs.String("base-url", "", "LLM API base URL")
+	model := fs.String("model", "", "Consolidation model name")
+	apiKeyEnv := fs.String("api-key-env", "", "Environment variable name holding the API key")
+	colMode := fs.String("collector", "", "Collector mode: auto|wake|hook")
+	wakeDB := fs.String("wake-db", "", "Path to wake.db")
+	bootstrapWake := fs.Bool("bootstrap-wake", false, "Set Wake watermark to latest message id so only future chats are synced")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *provider != "" {
+		if err := cfg.SetKey("llm.provider", *provider); err != nil {
+			return err
+		}
+	}
+	if *baseURL != "" {
+		_ = cfg.SetKey("llm.base_url", *baseURL)
+	}
+	if *model != "" {
+		_ = cfg.SetKey("llm.model", *model)
+	}
+	if *apiKeyEnv != "" {
+		_ = cfg.SetKey("llm.api_key_env", *apiKeyEnv)
+	}
+	if *colMode != "" {
+		if err := cfg.SetKey("collector.mode", *colMode); err != nil {
+			return err
+		}
+	}
+	if *wakeDB != "" {
+		_ = cfg.SetKey("collector.wake_db_path", *wakeDB)
+	}
+
+	if err := config.Save(homeDir, cfg); err != nil {
+		return err
+	}
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	if *bootstrapWake {
+		wake := collector.WakeAdapter{DBPath: cfg.Collector.WakeDBPath}
+		if wake.Available() {
+			latest, err := wake.LatestCursor()
+			if err != nil {
+				return err
+			}
+			if err := st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(latest, 10)); err != nil {
+				return err
+			}
+			fmt.Printf("Bootstrapped wake watermark to message id %d\n", latest)
+		}
+	}
+
+	fmt.Printf("Saved config: %s\n", config.ConfigPath(homeDir))
+	printJSON(cfg.SanitizedMap())
+	return nil
+}
+
+func cmdConfig(homeDir string, cfg config.Config, args []string) error {
+	if len(args) == 0 || args[0] == "list" {
+		printJSON(cfg.SanitizedMap())
+		return nil
+	}
+	if args[0] == "set" {
+		if len(args) != 3 {
+			return errors.New("usage: pro-memory config set <key> <value>")
+		}
+		if err := cfg.SetKey(args[1], args[2]); err != nil {
+			return err
+		}
+		if err := config.Save(homeDir, cfg); err != nil {
+			return err
+		}
+		fmt.Printf("Updated %s\n", args[1])
+		printJSON(cfg.SanitizedMap())
+		return nil
+	}
+	return fmt.Errorf("unknown config subcommand %q (expected list|set)", args[0])
+}
+
+func cmdAdd(homeDir string, cfg config.Config, args []string) error {
+	fs := flag.NewFlagSet("add", flag.ContinueOnError)
+	isGlobal := fs.Bool("global", false, "Store in global profile scope instead of current project")
+	projDir := fs.String("project", "", "Target project directory (defaults to current working directory)")
+	category := fs.String("category", "fact", "Category: preference|decision|pitfall|workflow|fact")
+	tags := fs.String("tags", "", "Comma-separated tags")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	content := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if content == "" {
+		return errors.New("usage: pro-memory add [--global|--project <dir>] [--category ...] [--tags ...] <text>")
+	}
+
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	scope := store.ScopeProject
+	var proj project.Identity
+	if *isGlobal {
+		scope = store.ScopeGlobal
+	} else {
+		cwd := *projDir
+		if cwd == "" {
+			cwd, _ = os.Getwd()
+		}
+		proj = project.Resolve(cwd)
+		if err := st.UpsertProject(proj); err != nil {
+			return err
+		}
+	}
+
+	added, err := st.AddFact(store.Fact{
+		Scope:      scope,
+		ProjectKey: proj.Key,
+		Category:   *category,
+		Content:    content,
+		Tags:       *tags,
+		Source:     "manual",
+		Confidence: 1.0,
+	})
+	if err != nil {
+		return err
+	}
+	if err := st.SyncMarkdownFromFacts(proj, cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines); err != nil {
+		return err
+	}
+	if *asJSON {
+		printJSON(added)
+		return nil
+	}
+	fmt.Printf("Saved [%s] (%s/%s): %s\n", added.ID, added.Scope, added.Category, added.Content)
+	return nil
+}
+
+func cmdForget(homeDir string, cfg config.Config, args []string) error {
+	fs := flag.NewFlagSet("forget", flag.ContinueOnError)
+	projDir := fs.String("project", "", "Project directory to refresh notes.md (defaults to CWD)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: pro-memory forget <fact-id-or-prefix>")
+	}
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	n, err := st.ForgetFact(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no active memory matching %q", fs.Arg(0))
+	}
+	cwd := *projDir
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	proj := project.Resolve(cwd)
+	_ = st.SyncMarkdownFromFacts(proj, cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines)
+	fmt.Printf("Marked %d memory entry as deleted.\n", n)
+	return nil
+}
+
+func cmdSearch(homeDir string, cfg config.Config, args []string) error {
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	projDir := fs.String("project", "", "Project directory (defaults to CWD)")
+	limit := fs.Int("limit", cfg.Injection.RecallLimit, "Max results")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if query == "" {
+		return errors.New("usage: pro-memory search [--project <dir>] [--limit N] <query>")
+	}
+	cwd := *projDir
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	proj := project.Resolve(cwd)
+
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	facts, err := st.Search(ctx, proj.Key, query, *limit)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		printJSON(facts)
+		return nil
+	}
+	if len(facts) == 0 {
+		fmt.Println("No matching memories found.")
+		return nil
+	}
+	for _, f := range facts {
+		fmt.Printf("[%s] (%s/%s score=%.2f) %s\n", f.ID, f.Scope, f.Category, f.Score, f.Content)
+	}
+	return nil
+}
+
+func cmdList(homeDir string, args []string) error {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	isGlobal := fs.Bool("global", false, "Only global facts")
+	projDir := fs.String("project", "", "Project directory (defaults to CWD)")
+	status := fs.String("status", store.StatusActive, "Status filter: active|superseded|deleted|all")
+	limit := fs.Int("limit", 30, "Max results")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	scope := ""
+	pKey := ""
+	if *isGlobal {
+		scope = store.ScopeGlobal
+	} else {
+		cwd := *projDir
+		if cwd == "" {
+			cwd, _ = os.Getwd()
+		}
+		pKey = project.Resolve(cwd).Key
+	}
+	stFilter := *status
+	if stFilter == "all" {
+		stFilter = ""
+	}
+	facts, err := st.ListFacts(scope, pKey, stFilter, *limit)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		printJSON(facts)
+		return nil
+	}
+	if len(facts) == 0 {
+		fmt.Println("No memories stored yet.")
+		return nil
+	}
+	for _, f := range facts {
+		fmt.Printf("[%s] (%s/%s %s) %s\n", f.ID, f.Scope, f.Category, f.Status, f.Content)
+	}
+	return nil
+}
+
+func cmdShow(homeDir string, args []string) error {
+	fs := flag.NewFlagSet("show", flag.ContinueOnError)
+	projDir := fs.String("project", "", "Project directory (defaults to CWD)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cwd := *projDir
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	proj := project.Resolve(cwd)
+	gPath := store.GlobalProfilePath(homeDir)
+	pPath, mode := store.ResolveProjectNotesPath(homeDir, proj)
+	gMD, _ := store.ReadMarkdown(gPath)
+	pMD, _ := store.ReadMarkdown(pPath)
+
+	fmt.Printf("=== Global Profile (%s) ===\n", gPath)
+	if gMD == "" {
+		fmt.Println("(empty)")
+	} else {
+		fmt.Println(gMD)
+	}
+	fmt.Printf("\n=== Project Notes: %s [%s | mode=%s] (%s) ===\n", proj.Name, proj.Key, mode, pPath)
+	if pMD == "" {
+		fmt.Println("(empty)")
+	} else {
+		fmt.Println(pMD)
+	}
+	return nil
+}
+
+func cmdRepo(homeDir string, cfg config.Config, args []string) error {
+	if len(args) == 0 {
+		args = []string{"status"}
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("repo "+sub, flag.ContinueOnError)
+	projDir := fs.String("project", "", "Target project directory (defaults to CWD)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	cwd := *projDir
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	proj := project.Resolve(cwd)
+
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	switch sub {
+	case "status":
+		notesPath, mode := store.ResolveProjectNotesPath(homeDir, proj)
+		out := map[string]any{
+			"project":    proj,
+			"mode":       mode,
+			"notes_path": notesPath,
+		}
+		if mode == "repo" {
+			factsPath := store.RepoFactsPath(proj.Root)
+			out["facts_path"] = factsPath
+			if h, err := st.GetFileHash(factsPath); err == nil && h != "" {
+				out["last_synced_sha256"] = h
+			}
+		}
+		printJSON(out)
+		return nil
+
+	case "enable":
+		// Pull first if .pro-memory/ already exists from another machine, then export.
+		if store.IsRepoSynced(proj) {
+			res, err := st.SyncRepoBidirectional(proj, cfg.Limits.ProjectNotesMaxLines)
+			if err != nil {
+				return err
+			}
+			printJSON(res)
+			return nil
+		}
+		res, err := st.ExportProjectToRepo(proj, cfg.Limits.ProjectNotesMaxLines)
+		if err != nil {
+			return err
+		}
+		printJSON(res)
+		return nil
+
+	case "sync":
+		res, err := st.SyncRepoBidirectional(proj, cfg.Limits.ProjectNotesMaxLines)
+		if err != nil {
+			return err
+		}
+		printJSON(res)
+		return nil
+
+	case "disable":
+		fmt.Printf("To revert %s to local-only mode, remove %s manually. Local cache under %s remains intact.\n",
+			proj.Name, store.RepoMemoryDir(proj.Root), store.ProjectNotesPath(homeDir, proj.Key))
+		return nil
+
+	default:
+		return fmt.Errorf("unknown repo subcommand %q (expected enable|sync|status|disable)", sub)
+	}
+}
+
+func cmdSync(homeDir string, cfg config.Config, args []string) error {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	source := fs.String("source", cfg.Collector.Mode, "Source: auto|wake|hook")
+	dryRun := fs.Bool("dry-run", false, "Preview distillation without writing DB or advancing watermarks")
+	bootstrap := fs.Bool("bootstrap", false, "Move Wake watermark to latest message id without replaying history")
+	limit := fs.Int("limit", cfg.Limits.SyncBatchMessages, "Max messages per sync batch")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	wake := collector.WakeAdapter{DBPath: cfg.Collector.WakeDBPath}
+	if *bootstrap {
+		if !wake.Available() {
+			return fmt.Errorf("wake db not available at %s", cfg.Collector.WakeDBPath)
+		}
+		latest, err := wake.LatestCursor()
+		if err != nil {
+			return err
+		}
+		if !*dryRun {
+			if err := st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(latest, 10)); err != nil {
+				return err
+			}
+		}
+		fmt.Printf("Wake watermark set to %d (dry_run=%v)\n", latest, *dryRun)
+		return nil
+	}
+
+	var msgs []collector.Message
+	var wakeMaxID int64
+	var queueIDs []int64
+	usedWake := false
+
+	useWake := *source == "wake" || (*source == "auto" && wake.Available())
+	if useWake {
+		cursor, err := st.GetWatermark(collector.WakeSourceName)
+		if err != nil {
+			return err
+		}
+		wMsgs, maxID, err := wake.FetchSince(cursor, *limit)
+		if err != nil {
+			return err
+		}
+		msgs = append(msgs, wMsgs...)
+		wakeMaxID = maxID
+		usedWake = true
+	}
+
+	useHookQueue := *source == "hook" || *source == "auto"
+	if useHookQueue {
+		qMsgs, qIDs, err := collector.FetchFromHookQueue(st, *limit)
+		if err != nil {
+			return err
+		}
+		msgs = append(msgs, qMsgs...)
+		queueIDs = qIDs
+	}
+
+	if len(msgs) == 0 {
+		fmt.Println("No new messages to consolidate.")
+		return nil
+	}
+
+	cons := llm.NewConsolidator(cfg, st)
+	if err := cons.ClientReady(); err != nil {
+		return fmt.Errorf("cannot consolidate %d new messages: %w", len(msgs), err)
+	}
+
+	grouped := collector.GroupByProject(msgs)
+	ctx := context.Background()
+	var summaries []llm.ApplySummary
+	for _, group := range grouped {
+		proj := group[0].Project
+		_, sum, err := cons.ConsolidateMessages(ctx, proj, group, *dryRun)
+		if err != nil {
+			return fmt.Errorf("consolidate project %s: %w", proj.Name, err)
+		}
+		summaries = append(summaries, sum)
+	}
+
+	if !*dryRun {
+		if usedWake && wakeMaxID > 0 {
+			if err := st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(wakeMaxID, 10)); err != nil {
+				return err
+			}
+		}
+		if len(queueIDs) > 0 {
+			if err := st.MarkCapturesProcessed(queueIDs); err != nil {
+				return err
+			}
+		}
+	}
+
+	printJSON(map[string]any{
+		"dry_run":        *dryRun,
+		"messages_read":  len(msgs),
+		"wake_watermark": wakeMaxID,
+		"queue_drained":  len(queueIDs),
+		"projects":       summaries,
+	})
+	return nil
+}
+
+func cmdImportLegacy(homeDir string, cfg config.Config, args []string) error {
+	fs := flag.NewFlagSet("import-legacy", flag.ContinueOnError)
+	recursive := fs.Bool("recursive", false, "Scan subdirectories for legacy .ai_memory/ folders")
+	maxDepth := fs.Int("max-depth", 3, "Max directory depth when --recursive is set")
+	dryRun := fs.Bool("dry-run", false, "Preview discovered .ai_memory/ folders without writing")
+	noLLM := fs.Bool("no-llm", false, "Use deterministic bullet extraction instead of calling LLM consolidator")
+	force := fs.Bool("force", false, "Re-import even if the .ai_memory/ content hash was already imported")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	target := "."
+	if fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+
+	bundles, err := collector.DiscoverLegacyAIMemory(target, *recursive, *maxDepth)
+	if err != nil {
+		return err
+	}
+	if len(bundles) == 0 {
+		fmt.Printf("No non-empty legacy .ai_memory/ folders found under %s\n", target)
+		return nil
+	}
+
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	cons := llm.NewConsolidator(cfg, st)
+	useLLM := !*noLLM && cons.ClientReady() == nil
+
+	type reportItem struct {
+		Project         string   `json:"project"`
+		ProjectKey      string   `json:"project_key"`
+		LegacyDir       string   `json:"legacy_dir"`
+		Files           []string `json:"files"`
+		Mode            string   `json:"mode"`
+		AlreadyImported bool     `json:"already_imported,omitempty"`
+		AddedFacts      int      `json:"added_facts"`
+		NotesUpdated    bool     `json:"notes_updated"`
+	}
+
+	var items []reportItem
+	ctx := context.Background()
+	for _, b := range bundles {
+		var fNames []string
+		for _, f := range b.Files {
+			fNames = append(fNames, f.Name)
+		}
+		item := reportItem{
+			Project:    b.Project.Name,
+			ProjectKey: b.Project.Key,
+			LegacyDir:  b.LegacyDir,
+			Files:      fNames,
+		}
+		contentHash := store.HashBytes([]byte(b.CombinedText))
+		if !*force {
+			if prev, err := st.GetFileHash(b.LegacyDir); err == nil && prev == contentHash {
+				item.Mode = "skipped"
+				item.AlreadyImported = true
+				items = append(items, item)
+				continue
+			}
+		}
+		if useLLM {
+			item.Mode = "llm"
+			_, sum, err := cons.ConsolidateLegacy(ctx, b, *dryRun)
+			if err != nil {
+				return fmt.Errorf("distill legacy %s: %w", b.LegacyDir, err)
+			}
+			item.AddedFacts = sum.AddedFacts
+			item.NotesUpdated = sum.ProjectMDUpdated
+			if !*dryRun {
+				_ = st.SetFileHash(b.LegacyDir, contentHash)
+			}
+		} else {
+			item.Mode = "deterministic"
+			extracted := collector.ExtractDeterministicLegacyFacts(b, 20)
+			item.AddedFacts = len(extracted)
+			if !*dryRun && len(extracted) > 0 {
+				if err := st.UpsertProject(b.Project); err != nil {
+					return err
+				}
+				for _, text := range extracted {
+					_, _ = st.AddFact(store.Fact{
+						Scope:      store.ScopeProject,
+						ProjectKey: b.Project.Key,
+						Category:   "decision",
+						Content:    text,
+						Tags:       "legacy-import",
+						Source:     "legacy_ai_memory",
+						Confidence: 0.75,
+					})
+				}
+				if err := st.SyncMarkdownFromFacts(b.Project, cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines); err == nil {
+					item.NotesUpdated = true
+				}
+				_ = st.SetFileHash(b.LegacyDir, contentHash)
+			}
+		}
+		items = append(items, item)
+	}
+
+	printJSON(map[string]any{
+		"dry_run":        *dryRun,
+		"source_deleted": false,
+		"note":           "Original .ai_memory/ directories are left untouched; remove them manually after verifying imported notes.",
+		"imported":       items,
+	})
+	return nil
+}
+
+func cmdHook(homeDir string, cfg config.Config, args []string) error {
+	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
+	host := fs.String("host", hook.HostClaude, "Host: claude|codex|antigravity|gemini")
+	event := fs.String("event", hook.EventSessionStart, "Event: session-start|prompt|stop")
+	cwdFlag := fs.String("cwd", "", "Fallback working directory")
+	if err := fs.Parse(args); err != nil {
+		fmt.Println("{}")
+		return nil
+	}
+	cwd := *cwdFlag
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	out, _ := hook.Execute(homeDir, cfg, *host, *event, cwd, os.Stdin)
+	if len(out) == 0 {
+		out = []byte("{}")
+	}
+	fmt.Println(string(out))
+	return nil
+}
+
+func cmdHooks(args []string) error {
+	if len(args) == 0 || args[0] == "status" {
+		printJSON(hook.StatusAll())
+		return nil
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("hooks "+sub, flag.ContinueOnError)
+	hostFlag := fs.String("host", "all", "Host: all|claude|codex|antigravity|gemini")
+	binFlag := fs.String("bin", "", "Path to pro-memory binary (defaults to current executable)")
+	dryRun := fs.Bool("dry-run", false, "Preview changes without modifying host files")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	targets := []string{*hostFlag}
+	if *hostFlag == "all" {
+		targets = hook.AllHosts()
+	}
+
+	binPath := *binFlag
+	if binPath == "" {
+		if exe, err := os.Executable(); err == nil {
+			binPath = filepath.Clean(exe)
+		} else {
+			binPath = "pro-memory"
+		}
+	}
+
+	switch sub {
+	case "install":
+		for _, h := range targets {
+			p, err := hook.Install(h, binPath, *dryRun)
+			if err != nil {
+				return fmt.Errorf("install hook for %s: %w", h, err)
+			}
+			fmt.Printf("[dry_run=%v] installed %s hooks -> %s\n", *dryRun, h, p)
+		}
+		return nil
+	case "uninstall":
+		for _, h := range targets {
+			p, err := hook.Uninstall(h, *dryRun)
+			if err != nil {
+				return fmt.Errorf("uninstall hook for %s: %w", h, err)
+			}
+			fmt.Printf("[dry_run=%v] uninstalled %s hooks <- %s\n", *dryRun, h, p)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown hooks subcommand %q (expected status|install|uninstall)", sub)
+	}
+}
+
+func cmdStatus(homeDir string, args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	projDir := fs.String("project", "", "Project directory (defaults to CWD)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cwd := *projDir
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	proj := project.Resolve(cwd)
+
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	stats, err := st.Stats(proj.Key)
+	if err != nil {
+		return err
+	}
+	projNotesPath, mode := store.ResolveProjectNotesPath(homeDir, proj)
+	printJSON(map[string]any{
+		"home_dir":        homeDir,
+		"current_project": proj,
+		"storage_mode":    mode,
+		"global_profile":  store.GlobalProfilePath(homeDir),
+		"project_notes":   projNotesPath,
+		"stats":           stats,
+	})
+	return nil
+}
+
+func cmdDoctor(homeDir string, cfg config.Config, args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rep := doctor.Run(homeDir, cfg)
+	printJSON(rep)
+	return nil
+}
+
+func printJSON(v any) {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}

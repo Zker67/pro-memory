@@ -1,0 +1,31 @@
+# Project Structure
+
+```text
+pro-memory/
+├── cmd/pro-memory/
+│   └── main.go                   # CLI 子命令路由（setup/config/sync/add/forget/search/show/repo/import-legacy/hook/hooks/status/doctor）
+├── internal/
+│   ├── config/config.go          # ~/.pro-memory/config.json 读写、默认值、参数校验、脱敏视图
+│   ├── project/project.go        # 路径归一化、Git root 解析与稳定 project_key 计算
+│   ├── redact/redact.go          # <pro-memory-context> 注入块剥离 + 常见密钥/token 脱敏
+│   ├── store/
+│   │   ├── store.go              # SQLite WAL + FTS5 trigram 索引、facts/watermarks/queue/inject_state/synced_files、中英文混合检索
+│   │   ├── markdown.go           # 双层硬上限 Markdown（global/profile.md & project notes.md）原子写入与确定性渲染
+│   │   └── reposync.go           # 跨机随行模式（.pro-memory/notes.md + facts.jsonl）、SHA-256 指纹增量同步
+│   ├── collector/
+│   │   ├── collector.go          # 统一 Message 模型与按项目分组
+│   │   ├── wake.go               # Wake SQLite 严格只读增量适配器（messages.id 水位线）
+│   │   ├── hookqueue.go          # 无 Wake 环境下的 Hook 队列适配器
+│   │   └── legacy.go             # 遗留 .ai_memory/ 扫描、空模板过滤与只读提炼
+│   ├── llm/
+│   │   ├── client.go             # 零外部 SDK 多厂商客户端（OpenAI-compatible / Anthropic / Gemini / Ollama）
+│   │   └── consolidator.go       # 后台提炼 Prompt、结构化 JSON 解析、纠错 supersede、硬上限合并
+│   ├── hook/
+│   │   ├── runtime.go            # 毫秒级 Hook 执行器（硬超时熔断、四宿主协议适配、会话去重、防重读声明）
+│   │   └── installer.go          # Claude Code / Codex / Antigravity / Gemini CLI hooks 安装与卸载（自动备份）
+│   └── doctor/doctor.go          # 脱敏健康检查
+├── skills/pro-memory/SKILL.md    # 随仓分发的显式交互 Skill
+└── install/
+    ├── install.ps1               # Windows 编译安装脚本
+    └── install.sh                # macOS / Linux 编译安装脚本
+```

@@ -1,0 +1,781 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+
+	"github.com/Zker67/pro-memory/internal/project"
+	"github.com/Zker67/pro-memory/internal/redact"
+)
+
+const (
+	ScopeGlobal  = "global"
+	ScopeProject = "project"
+
+	StatusActive     = "active"
+	StatusSuperseded = "superseded"
+	StatusDeleted    = "deleted"
+)
+
+type Fact struct {
+	ID           string  `json:"id"`
+	Scope        string  `json:"scope"`
+	ProjectKey   string  `json:"project_key"`
+	Category     string  `json:"category"`
+	Content      string  `json:"content"`
+	Tags         string  `json:"tags"`
+	Status       string  `json:"status"`
+	SupersededBy string  `json:"superseded_by,omitempty"`
+	Source       string  `json:"source"`
+	Confidence   float64 `json:"confidence"`
+	CreatedAt    int64   `json:"created_at"`
+	UpdatedAt    int64   `json:"updated_at"`
+	Score        float64 `json:"score,omitempty"`
+}
+
+type QueuedEvent struct {
+	ID          int64  `json:"id"`
+	Host        string `json:"host"`
+	SessionID   string `json:"session_id"`
+	ProjectKey  string `json:"project_key"`
+	ProjectName string `json:"project_name"`
+	ProjectRoot string `json:"project_root"`
+	Role        string `json:"role"`
+	Text        string `json:"text"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+type Stats struct {
+	GlobalActive    int64            `json:"global_active"`
+	ProjectActive   int64            `json:"project_active"`
+	SupersededCount int64            `json:"superseded_count"`
+	DeletedCount    int64            `json:"deleted_count"`
+	ProjectCount    int64            `json:"project_count"`
+	PendingQueue    int64            `json:"pending_queue"`
+	Watermarks      map[string]string `json:"watermarks"`
+}
+
+type Store struct {
+	db      *sql.DB
+	homeDir string
+}
+
+func Open(homeDir, dbPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create store dir: %w", err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db, homeDir: homeDir}
+	if err := s.initSchema(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) HomeDir() string {
+	return s.homeDir
+}
+
+func (s *Store) initSchema() error {
+	stmts := []string{
+		`PRAGMA journal_mode = WAL;`,
+		`PRAGMA busy_timeout = 120;`,
+		`PRAGMA synchronous = NORMAL;`,
+		`CREATE TABLE IF NOT EXISTS projects (
+			project_key TEXT PRIMARY KEY,
+			name        TEXT NOT NULL,
+			root        TEXT NOT NULL,
+			updated_at  INTEGER NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS facts (
+			id            TEXT PRIMARY KEY,
+			scope         TEXT NOT NULL CHECK (scope IN ('global', 'project')),
+			project_key   TEXT NOT NULL DEFAULT '',
+			category      TEXT NOT NULL DEFAULT 'fact',
+			content       TEXT NOT NULL,
+			tags          TEXT NOT NULL DEFAULT '',
+			status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'deleted')),
+			superseded_by TEXT NOT NULL DEFAULT '',
+			source        TEXT NOT NULL DEFAULT '',
+			confidence    REAL NOT NULL DEFAULT 0.8,
+			created_at    INTEGER NOT NULL,
+			updated_at    INTEGER NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_facts_scope_project_status ON facts(scope, project_key, status, updated_at DESC);`,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
+			content,
+			tags,
+			category,
+			content='facts',
+			content_rowid='rowid',
+			tokenize='trigram case_sensitive 0'
+		);`,
+		`CREATE TRIGGER IF NOT EXISTS facts_ai AFTER INSERT ON facts BEGIN
+			INSERT INTO facts_fts(rowid, content, tags, category) VALUES (new.rowid, new.content, new.tags, new.category);
+		END;`,
+		`CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
+			INSERT INTO facts_fts(facts_fts, rowid, content, tags, category) VALUES ('delete', old.rowid, old.content, old.tags, old.category);
+		END;`,
+		`CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
+			INSERT INTO facts_fts(facts_fts, rowid, content, tags, category) VALUES ('delete', old.rowid, old.content, old.tags, old.category);
+			INSERT INTO facts_fts(rowid, content, tags, category) VALUES (new.rowid, new.content, new.tags, new.category);
+		END;`,
+		`CREATE TABLE IF NOT EXISTS watermarks (
+			source     TEXT PRIMARY KEY,
+			cursor     TEXT NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS capture_queue (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			host         TEXT NOT NULL,
+			session_id   TEXT NOT NULL DEFAULT '',
+			project_key  TEXT NOT NULL DEFAULT '',
+			project_name TEXT NOT NULL DEFAULT '',
+			project_root TEXT NOT NULL DEFAULT '',
+			role         TEXT NOT NULL DEFAULT 'user',
+			text         TEXT NOT NULL,
+			created_at   INTEGER NOT NULL,
+			processed    INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_capture_queue_pending ON capture_queue(processed, id);`,
+		`CREATE TABLE IF NOT EXISTS inject_state (
+			session_id       TEXT PRIMARY KEY,
+			last_prompt_hash TEXT NOT NULL DEFAULT '',
+			session_started  INTEGER NOT NULL DEFAULT 0,
+			updated_at       INTEGER NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS synced_files (
+			path      TEXT PRIMARY KEY,
+			sha256    TEXT NOT NULL,
+			synced_at INTEGER NOT NULL
+		);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("init schema: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) UpsertProject(id project.Identity) error {
+	if id.Key == "" || id.Key == ScopeGlobal {
+		return nil
+	}
+	now := time.Now().Unix()
+	_, err := s.db.Exec(`
+		INSERT INTO projects(project_key, name, root, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(project_key) DO UPDATE SET
+			name = excluded.name,
+			root = excluded.root,
+			updated_at = excluded.updated_at
+	`, id.Key, id.Name, id.Root, now)
+	return err
+}
+
+func (s *Store) ListProjects() ([]project.Identity, error) {
+	rows, err := s.db.Query(`SELECT project_key, name, root FROM projects ORDER BY updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []project.Identity
+	for rows.Next() {
+		var p project.Identity
+		if err := rows.Scan(&p.Key, &p.Name, &p.Root); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddFact(f Fact) (Fact, error) {
+	f.Content = strings.TrimSpace(redact.Sanitize(f.Content))
+	if f.Content == "" {
+		return Fact{}, errors.New("fact content cannot be empty")
+	}
+	if f.Scope != ScopeGlobal && f.Scope != ScopeProject {
+		return Fact{}, fmt.Errorf("invalid scope %q", f.Scope)
+	}
+	if f.Scope == ScopeGlobal {
+		f.ProjectKey = ""
+	} else if f.ProjectKey == "" {
+		return Fact{}, errors.New("project_key is required for project-scoped fact")
+	}
+	if f.Category == "" {
+		f.Category = "fact"
+	}
+	if f.Confidence <= 0 || f.Confidence > 1 {
+		f.Confidence = 0.8
+	}
+
+	// Deduplicate exact active match within same scope + project.
+	var existingID string
+	err := s.db.QueryRow(`
+		SELECT id FROM facts
+		WHERE scope = ? AND project_key = ? AND status = 'active' AND lower(trim(content)) = lower(trim(?))
+		LIMIT 1
+	`, f.Scope, f.ProjectKey, f.Content).Scan(&existingID)
+	if err == nil && existingID != "" {
+		now := time.Now().Unix()
+		_, _ = s.db.Exec(`UPDATE facts SET updated_at = ?, tags = CASE WHEN ? != '' THEN ? ELSE tags END WHERE id = ?`, now, f.Tags, f.Tags, existingID)
+		return s.GetFact(existingID)
+	}
+
+	now := time.Now().Unix()
+	if f.ID == "" {
+		f.ID = "mem_" + uuid.NewString()[:12]
+	}
+	f.Status = StatusActive
+	if f.CreatedAt == 0 {
+		f.CreatedAt = now
+	}
+	f.UpdatedAt = now
+
+	_, err = s.db.Exec(`
+		INSERT INTO facts(id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+	`, f.ID, f.Scope, f.ProjectKey, f.Category, f.Content, f.Tags, f.Status, f.Source, f.Confidence, f.CreatedAt, f.UpdatedAt)
+	if err != nil {
+		return Fact{}, fmt.Errorf("insert fact: %w", err)
+	}
+	return f, nil
+}
+
+func (s *Store) GetFact(id string) (Fact, error) {
+	var f Fact
+	err := s.db.QueryRow(`
+		SELECT id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at
+		FROM facts WHERE id = ?
+	`, id).Scan(
+		&f.ID, &f.Scope, &f.ProjectKey, &f.Category, &f.Content, &f.Tags,
+		&f.Status, &f.SupersededBy, &f.Source, &f.Confidence, &f.CreatedAt, &f.UpdatedAt,
+	)
+	return f, err
+}
+
+func (s *Store) SupersedeFact(oldID, newID string) error {
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`
+		UPDATE facts SET status = 'superseded', superseded_by = ?, updated_at = ?
+		WHERE id = ? AND status = 'active'
+	`, newID, now, oldID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("active fact %q not found", oldID)
+	}
+	return nil
+}
+
+func (s *Store) ForgetFact(idOrPrefix string) (int64, error) {
+	idOrPrefix = strings.TrimSpace(idOrPrefix)
+	if idOrPrefix == "" {
+		return 0, errors.New("fact id cannot be empty")
+	}
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`
+		UPDATE facts SET status = 'deleted', updated_at = ?
+		WHERE status = 'active' AND (id = ? OR id LIKE ?)
+	`, now, idOrPrefix, idOrPrefix+"%")
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *Store) ListFacts(scope, projectKey, status string, limit int) ([]Fact, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var where []string
+	var args []any
+	if scope != "" {
+		where = append(where, "scope = ?")
+		args = append(args, scope)
+	}
+	if scope == ScopeProject && projectKey != "" {
+		where = append(where, "project_key = ?")
+		args = append(args, projectKey)
+	} else if scope == "" && projectKey != "" {
+		where = append(where, "(scope = 'global' OR project_key = ?)")
+		args = append(args, projectKey)
+	}
+	if status != "" {
+		where = append(where, "status = ?")
+		args = append(args, status)
+	}
+	query := `SELECT id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at FROM facts`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY updated_at DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanFacts(rows)
+}
+
+// Search performs millisecond local hybrid retrieval strictly isolated to global + projectKey.
+func (s *Store) Search(ctx context.Context, projectKey, query string, limit int) ([]Fact, error) {
+	if limit <= 0 {
+		limit = 3
+	}
+	tokens := extractQueryTokens(query)
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+
+	candidates := make(map[string]Fact)
+
+	// 1) FTS5 trigram lookup for tokens with >= 3 runes.
+	var ftsTerms []string
+	for _, tok := range tokens {
+		if len([]rune(tok)) >= 3 {
+			escaped := strings.ReplaceAll(tok, `"`, `""`)
+			ftsTerms = append(ftsTerms, `"`+escaped+`"`)
+		}
+	}
+	if len(ftsTerms) > 0 {
+		ftsQuery := strings.Join(ftsTerms, " OR ")
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT f.id, f.scope, f.project_key, f.category, f.content, f.tags, f.status, f.superseded_by, f.source, f.confidence, f.created_at, f.updated_at, bm25(facts_fts)
+			FROM facts_fts
+			JOIN facts f ON f.rowid = facts_fts.rowid
+			WHERE facts_fts MATCH ?
+			  AND f.status = 'active'
+			  AND (f.scope = 'global' OR (f.scope = 'project' AND f.project_key = ?))
+			LIMIT ?
+		`, ftsQuery, projectKey, limit*5)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var f Fact
+				var rank float64
+				if scanErr := rows.Scan(
+					&f.ID, &f.Scope, &f.ProjectKey, &f.Category, &f.Content, &f.Tags,
+					&f.Status, &f.SupersededBy, &f.Source, &f.Confidence, &f.CreatedAt, &f.UpdatedAt, &rank,
+				); scanErr == nil {
+					// bm25 is negative when better; invert into positive score.
+					f.Score = -rank
+					candidates[f.ID] = f
+				}
+			}
+		}
+	}
+
+	// 2) Short-token / CJK 2-char fallback via parameterized LIKE (keeps recall high on Chinese/short terms).
+	if len(candidates) < limit {
+		var likeClauses []string
+		var args []any
+		args = append(args, projectKey)
+		maxLikeTokens := 6
+		if len(tokens) < maxLikeTokens {
+			maxLikeTokens = len(tokens)
+		}
+		for _, tok := range tokens[:maxLikeTokens] {
+			likeClauses = append(likeClauses, "(lower(content) LIKE ? OR lower(tags) LIKE ?)")
+			pat := "%" + strings.ToLower(tok) + "%"
+			args = append(args, pat, pat)
+		}
+		if len(likeClauses) > 0 {
+			sqlStr := `
+				SELECT id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at
+				FROM facts
+				WHERE status = 'active'
+				  AND (scope = 'global' OR (scope = 'project' AND project_key = ?))
+				  AND (` + strings.Join(likeClauses, " OR ") + `)
+				ORDER BY updated_at DESC
+				LIMIT ?
+			`
+			args = append(args, limit*5)
+			rows, err := s.db.QueryContext(ctx, sqlStr, args...)
+			if err == nil {
+				defer rows.Close()
+				if list, scanErr := scanFacts(rows); scanErr == nil {
+					for _, f := range list {
+						if _, exists := candidates[f.ID]; !exists {
+							candidates[f.ID] = f
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3) Re-rank by token overlap + project locality bonus + recency tie-breaker.
+	now := float64(time.Now().Unix())
+	ranked := make([]Fact, 0, len(candidates))
+	for _, f := range candidates {
+		lower := strings.ToLower(f.Content + " " + f.Tags)
+		hit := 0.0
+		for _, tok := range tokens {
+			if strings.Contains(lower, strings.ToLower(tok)) {
+				hit += 1.0
+			}
+		}
+		if hit == 0 && f.Score == 0 {
+			continue
+		}
+		score := f.Score + hit*2.0
+		if f.Scope == ScopeProject && f.ProjectKey == projectKey {
+			score += 1.5
+		}
+		ageDays := (now - float64(f.UpdatedAt)) / 86400.0
+		if ageDays < 0 {
+			ageDays = 0
+		}
+		score += 1.0 / (1.0 + ageDays/30.0)
+		f.Score = score
+		ranked = append(ranked, f)
+	}
+
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].Score != ranked[j].Score {
+			return ranked[i].Score > ranked[j].Score
+		}
+		return ranked[i].UpdatedAt > ranked[j].UpdatedAt
+	})
+	if len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	return ranked, nil
+}
+
+func (s *Store) GetWatermark(source string) (string, error) {
+	var cursor string
+	err := s.db.QueryRow(`SELECT cursor FROM watermarks WHERE source = ?`, source).Scan(&cursor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return cursor, err
+}
+
+func (s *Store) GetFileHash(path string) (string, error) {
+	var hash string
+	err := s.db.QueryRow(`SELECT sha256 FROM synced_files WHERE path = ?`, filepath.Clean(path)).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return hash, err
+}
+
+func (s *Store) SetFileHash(path, hash string) error {
+	now := time.Now().Unix()
+	_, err := s.db.Exec(`
+		INSERT INTO synced_files(path, sha256, synced_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, synced_at = excluded.synced_at
+	`, filepath.Clean(path), hash, now)
+	return err
+}
+
+// UpsertFactFromSync merges a fact imported from a repo-synced .pro-memory/facts.jsonl file
+// using deterministic last-write-wins by updated_at so cross-machine merges stay convergent.
+func (s *Store) UpsertFactFromSync(f Fact) (bool, error) {
+	f.ID = strings.TrimSpace(f.ID)
+	f.Content = strings.TrimSpace(redact.Sanitize(f.Content))
+	if f.ID == "" || f.Content == "" {
+		return false, nil
+	}
+	if f.Scope != ScopeGlobal && f.Scope != ScopeProject {
+		f.Scope = ScopeProject
+	}
+	if f.Status != StatusActive && f.Status != StatusSuperseded && f.Status != StatusDeleted {
+		f.Status = StatusActive
+	}
+	if f.Category == "" {
+		f.Category = "fact"
+	}
+	if f.Confidence <= 0 || f.Confidence > 1 {
+		f.Confidence = 0.8
+	}
+	now := time.Now().Unix()
+	if f.CreatedAt == 0 {
+		f.CreatedAt = now
+	}
+	if f.UpdatedAt == 0 {
+		f.UpdatedAt = f.CreatedAt
+	}
+
+	var existingUpdated int64
+	err := s.db.QueryRow(`SELECT updated_at FROM facts WHERE id = ?`, f.ID).Scan(&existingUpdated)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, insErr := s.db.Exec(`
+			INSERT INTO facts(id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, f.ID, f.Scope, f.ProjectKey, f.Category, f.Content, f.Tags, f.Status, f.SupersededBy, f.Source, f.Confidence, f.CreatedAt, f.UpdatedAt)
+		return insErr == nil, insErr
+	}
+	if err != nil {
+		return false, err
+	}
+	if f.UpdatedAt <= existingUpdated {
+		return false, nil
+	}
+	_, updErr := s.db.Exec(`
+		UPDATE facts
+		SET scope = ?, project_key = ?, category = ?, content = ?, tags = ?, status = ?, superseded_by = ?, source = ?, confidence = ?, updated_at = ?
+		WHERE id = ?
+	`, f.Scope, f.ProjectKey, f.Category, f.Content, f.Tags, f.Status, f.SupersededBy, f.Source, f.Confidence, f.UpdatedAt, f.ID)
+	return updErr == nil, updErr
+}
+
+// ListAllProjectFactsForExport returns all facts for projectKey ordered deterministically by ID
+// so git diffs on .pro-memory/facts.jsonl stay minimal and merge-friendly.
+func (s *Store) ListAllProjectFactsForExport(projectKey string) ([]Fact, error) {
+	rows, err := s.db.Query(`
+		SELECT id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at
+		FROM facts
+		WHERE scope = 'project' AND project_key = ?
+		ORDER BY id ASC
+	`, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanFacts(rows)
+}
+
+func (s *Store) SetWatermark(source, cursor string) error {
+	now := time.Now().Unix()
+	_, err := s.db.Exec(`
+		INSERT INTO watermarks(source, cursor, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(source) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at
+	`, source, cursor, now)
+	return err
+}
+
+func (s *Store) EnqueueCapture(ev QueuedEvent) error {
+	text := strings.TrimSpace(redact.Sanitize(ev.Text))
+	if text == "" {
+		return nil
+	}
+	if ev.CreatedAt == 0 {
+		ev.CreatedAt = time.Now().Unix()
+	}
+	if ev.Role == "" {
+		ev.Role = "user"
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO capture_queue(host, session_id, project_key, project_name, project_root, role, text, created_at, processed)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+	`, ev.Host, ev.SessionID, ev.ProjectKey, ev.ProjectName, ev.ProjectRoot, ev.Role, text, ev.CreatedAt)
+	return err
+}
+
+func (s *Store) PopPendingCaptures(limit int) ([]QueuedEvent, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`
+		SELECT id, host, session_id, project_key, project_name, project_root, role, text, created_at
+		FROM capture_queue
+		WHERE processed = 0
+		ORDER BY id ASC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []QueuedEvent
+	for rows.Next() {
+		var ev QueuedEvent
+		if err := rows.Scan(&ev.ID, &ev.Host, &ev.SessionID, &ev.ProjectKey, &ev.ProjectName, &ev.ProjectRoot, &ev.Role, &ev.Text, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkCapturesProcessed(ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`UPDATE capture_queue SET processed = 1 WHERE id = ?`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+	for _, id := range ids {
+		if _, err := stmt.Exec(id); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// CheckAndMarkPrompt returns true if promptHash is new for sessionID and updates the state.
+func (s *Store) CheckAndMarkPrompt(sessionID, promptHash string) (bool, error) {
+	if sessionID == "" || promptHash == "" {
+		return true, nil
+	}
+	var prev string
+	err := s.db.QueryRow(`SELECT last_prompt_hash FROM inject_state WHERE session_id = ?`, sessionID).Scan(&prev)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return true, err
+	}
+	if prev == promptHash {
+		return false, nil
+	}
+	now := time.Now().Unix()
+	_, err = s.db.Exec(`
+		INSERT INTO inject_state(session_id, last_prompt_hash, session_started, updated_at)
+		VALUES (?, ?, 0, ?)
+		ON CONFLICT(session_id) DO UPDATE SET last_prompt_hash = excluded.last_prompt_hash, updated_at = excluded.updated_at
+	`, sessionID, promptHash, now)
+	return true, err
+}
+
+func (s *Store) Stats(projectKey string) (Stats, error) {
+	st := Stats{Watermarks: make(map[string]string)}
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE scope = 'global' AND status = 'active'`).Scan(&st.GlobalActive)
+	if projectKey != "" {
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE scope = 'project' AND project_key = ? AND status = 'active'`, projectKey).Scan(&st.ProjectActive)
+	} else {
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE scope = 'project' AND status = 'active'`).Scan(&st.ProjectActive)
+	}
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE status = 'superseded'`).Scan(&st.SupersededCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE status = 'deleted'`).Scan(&st.DeletedCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&st.ProjectCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM capture_queue WHERE processed = 0`).Scan(&st.PendingQueue)
+
+	rows, err := s.db.Query(`SELECT source, cursor FROM watermarks`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var src, cur string
+			if rows.Scan(&src, &cur) == nil {
+				st.Watermarks[src] = cur
+			}
+		}
+	}
+	return st, nil
+}
+
+func scanFacts(rows *sql.Rows) ([]Fact, error) {
+	var out []Fact
+	for rows.Next() {
+		var f Fact
+		if err := rows.Scan(
+			&f.ID, &f.Scope, &f.ProjectKey, &f.Category, &f.Content, &f.Tags,
+			&f.Status, &f.SupersededBy, &f.Source, &f.Confidence, &f.CreatedAt, &f.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+var stopWords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "that": true, "this": true,
+	"from": true, "have": true, "what": true, "how": true, "why": true, "can": true,
+	"you": true, "please": true, "帮我": true, "一下": true, "这个": true, "那个": true,
+	"怎么": true, "什么": true, "可以": true, "我们": true, "需要": true, "现在": true,
+}
+
+func extractQueryTokens(query string) []string {
+	query = strings.TrimSpace(redact.StripInjected(query))
+	if query == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	add := func(tok string) {
+		tok = strings.TrimSpace(strings.ToLower(tok))
+		if len([]rune(tok)) < 2 || stopWords[tok] || seen[tok] {
+			return
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+
+	var asciiBuf []rune
+	var cjkBuf []rune
+	flushASCII := func() {
+		if len(asciiBuf) >= 2 {
+			add(string(asciiBuf))
+		}
+		asciiBuf = asciiBuf[:0]
+	}
+	flushCJK := func() {
+		n := len(cjkBuf)
+		if n >= 2 {
+			if n <= 4 {
+				add(string(cjkBuf))
+			} else {
+				// Emit overlapping 2-3 char segments for better Chinese phrase recall.
+				for i := 0; i < n-1 && len(out) < 12; i += 2 {
+					end := i + 3
+					if end > n {
+						end = n
+					}
+					if end-i >= 2 {
+						add(string(cjkBuf[i:end]))
+					}
+				}
+			}
+		}
+		cjkBuf = cjkBuf[:0]
+	}
+
+	for _, r := range query {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			flushASCII()
+			cjkBuf = append(cjkBuf, r)
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.':
+			flushCJK()
+			asciiBuf = append(asciiBuf, r)
+		default:
+			flushASCII()
+			flushCJK()
+		}
+	}
+	flushASCII()
+	flushCJK()
+	if len(out) > 12 {
+		out = out[:12]
+	}
+	return out
+}

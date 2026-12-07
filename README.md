@@ -1,0 +1,152 @@
+<div align="center">
+
+# pro-memory
+
+**本地优先、跨所有 Coding Agent 共享、可按需跨机随行的长期记忆系统**
+
+`Go 单二进制` · `CLI + 极薄 Hook + Skill` · `零 MCP 开销` · `Wake / Hook 双采集` · `硬上限 Markdown` · `跨机 .pro-memory/ 同步`
+
+[核心特性](#核心特性) · [架构与存储](#架构与存储) · [快速开始](#快速开始) · [跨机同步](#跨机随行模式repo-mode) · [迁移旧目录](#迁移遗留的-ai_memory) · [CLI 命令](#cli-命令速查)
+
+</div>
+
+> AI 接手前先读 [AGENTS.md](./AGENTS.md)。
+
+---
+
+## 这是什么
+
+`pro-memory` 是一套放在你自己电脑里的长期记忆引擎，让 Claude Code、Codex、Antigravity、Gemini CLI 共享对你的理解与项目经验：
+
+- **项目记忆严格隔离**：每个项目拥有独立记忆空间，切换仓库绝不串台；个人通用习惯单独存于全局档案。
+- **后台提炼 + 强制“断舍离”**：后台用你自配的低成本模型（OpenAI / Anthropic / Gemini / Ollama 或任意兼容接口）增量提炼；纠错立即把旧记忆标为 `superseded`；核心 Markdown 强制限行（全局默认 25 行、项目默认 40 行），逼迫合并精简、杜绝越攒越乱。
+- **毫秒级无感自动注入（无 MCP）**：通过 `CLI + 极薄 Hook` 自动在会话启动注入静态头（保 Prompt Cache），发消息前按本地 SQLite FTS5 召回最相关 2～3 条，并设 150ms 硬超时熔断，绝不拖慢对话。
+- **本机默认安全 + 按需跨机随行**：默认存在 `~/.pro-memory/` 不污染公开仓库；需要跨电脑共享项目记忆时，执行 `pro-memory repo enable` 即可将精简 `notes.md` 与行级合并友好的 `facts.jsonl` 纳入项目 `.pro-memory/` 随 Git 同步，且带 SHA-256 防重提与防重读机制。
+
+---
+
+## 核心特性
+
+| 能力 | 实现 |
+| --- | --- |
+| **多宿主 Hook 自动注入** | 原生支持 Claude Code、Codex、Antigravity、Gemini CLI；支持一键 `hooks install / uninstall / status`（改前自动 `.bak` 备份）。 |
+| **保缓存 & 防重读** | `SessionStart` 仅注入静态头；`Prompt/PreInvocation` 按会话去重并附加到本轮；注入块显式声明“已同步加载，禁止重复手读 `.pro-memory/` 或 `.ai_memory/`”。 |
+| **双采集源（开源友好）** | 自动检测本机 `Wake` (`wake.db`) 只读增量采集；无 Wake 环境自动使用 `Stop/SessionEnd` Hook 队列兜底。 |
+| **跨机随行模式 (`repo`)** | 项目根目录存在 `.pro-memory/` 时自动识别；另一台机器 `git pull` 后按 SHA-256 增量合并进本机 FTS5，无变化 `<1ms` 跳过。 |
+| **安全边界** | 写入前自动剥离注入块防递归放大，自动脱敏常见 API Key / Bearer / 私钥；凭据仅通过环境变量引用。 |
+| **遗留 `.ai_memory/` 迁移** | `pro-memory import-legacy` 只读扫描并提炼旧项目 `.ai_memory/`（带 SHA-256 防重复导入，绝不自动删除原目录）。 |
+
+---
+
+## 架构与存储
+
+```text
+~/.pro-memory/                     # 每台机器独立的本地引擎层（不进项目 Git）
+├── config.json                    # 整理模型、采集器、行数上限、超时熔断配置（不含明文 Key）
+├── state.db                       # SQLite WAL + FTS5 索引、水位线、Hook 队列、文件 SHA-256 指纹
+└── memory/
+    ├── global/profile.md          # 全局个人习惯（硬上限 25 行）
+    └── projects/<key>/notes.md    # local 模式下的项目核心笔记（硬上限 40 行）
+
+<project-root>/.pro-memory/        # 可选：repo 模式（跨机随行，适合进 Git）
+├── notes.md                       # ≤40 行核心笔记（首行带防重读注释）
+└── facts.jsonl                    # 按 ID 排序的原子记忆（行级 JSONL，Git 合并冲突极低）
+```
+
+---
+
+## 快速开始
+
+### 1. 安装（需要 Go 1.22+，纯 Go 零 CGO）
+
+Windows（PowerShell）：
+```powershell
+.\install\install.ps1
+```
+
+macOS / Linux：
+```bash
+bash install/install.sh
+```
+
+### 2. 初始化配置与健康检查
+
+```bash
+# 示例：配置 OpenAI-compatible 整理模型（API Key 通过环境变量提供）
+pro-memory setup --provider openai --model gpt-4o-mini --api-key-env OPENAI_API_KEY --bootstrap-wake
+
+# 或使用本地 Ollama（零 API 费用）
+pro-memory setup --provider ollama --model qwen2.5:7b
+
+# 脱敏自检
+pro-memory doctor
+```
+
+### 3. 安装多宿主自动注入 Hook
+
+```bash
+# 先预览目标路径
+pro-memory hooks install --host all --dry-run
+
+# 确认无误后安装（自动备份原配置）
+pro-memory hooks install --host all
+```
+
+---
+
+## 跨机随行模式（`repo` mode）
+
+默认情况下所有项目处于 `local` 模式，不会在项目仓库内创建任何文件。需要让某个私有项目跟着 Git 跨电脑共享记忆时：
+
+```bash
+cd /path/to/your-project
+pro-memory repo enable
+```
+
+- 本机写入项目记忆时会自动同步更新 `.pro-memory/notes.md` 与 `.pro-memory/facts.jsonl`。
+- 换一台电脑 `git clone` / `git pull` 后，无需额外配置：`pro-memory` 检测到 `.pro-memory/` 自动识别为 `repo` 模式，并按 SHA-256 指纹把变更同步进新机器的本地 FTS5。
+- 已安装 Hook 的会话会自动注入并提示 AI 不再重复读取 `.pro-memory/`；未安装 Hook 的环境直接阅读 40 行 `notes.md` 即可。
+
+---
+
+## 迁移遗留的 `.ai_memory/`
+
+如果历史项目里还留有旧版手工维护的 `.ai_memory/` 文件夹：
+
+```bash
+# 预览单个项目
+pro-memory import-legacy . --dry-run
+
+# 提炼单个项目（配了模型走 LLM 提炼，未配或加 --no-llm 走确定性提取）
+pro-memory import-legacy .
+
+# 批量扫描整个工作区父目录
+pro-memory import-legacy /path/to/workspace --recursive --dry-run
+```
+
+> 安全约定：`import-legacy` 全程只读，**不会删除**原 `.ai_memory/` 文件夹，并记录内容 SHA-256 防止重复提炼；确认导入结果满意后再自行清理旧目录即可。
+
+---
+
+## CLI 命令速查
+
+| 命令 | 用途 |
+| --- | --- |
+| `pro-memory setup` | 初始化 `~/.pro-memory/config.json`，支持 `--bootstrap-wake` |
+| `pro-memory config list \| set <k> <v>` | 查看（脱敏）或修改配置项 |
+| `pro-memory sync [--dry-run] [--bootstrap]` | 增量读取 Wake / Hook 队列并用自配模型整理 |
+| `pro-memory add "<text>" [--global] [--category ...]` | 手动记录一条记忆并立即刷新硬上限 Markdown |
+| `pro-memory search "<query>" [--limit 5]` | 本地毫秒级混合检索（严格隔离为全局 + 当前项目） |
+| `pro-memory list [--global] [--status active]` | 列出当前记忆条目与 ID |
+| `pro-memory forget <id-prefix>` | 将过时/错误记忆标记删除并刷新笔记 |
+| `pro-memory show` | 查看当前的全局 `profile.md` 和项目 `notes.md` |
+| `pro-memory repo enable \| sync \| status \| disable` | 管理项目级跨机随行 `.pro-memory/` |
+| `pro-memory import-legacy [path] [--recursive]` | 提炼迁移旧 `.ai_memory/` 目录 |
+| `pro-memory hooks status \| install \| uninstall` | 管理 Claude Code / Codex / Antigravity / Gemini CLI Hooks |
+| `pro-memory status` / `pro-memory doctor` | 查看记忆统计与健康自检 |
+
+---
+
+## 许可
+
+[MIT](./LICENSE)

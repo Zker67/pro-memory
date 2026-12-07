@@ -1,0 +1,211 @@
+package store
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Zker67/pro-memory/internal/project"
+	"github.com/Zker67/pro-memory/internal/redact"
+)
+
+func TestStoreIsolationSearchAndSupersede(t *testing.T) {
+	home := t.TempDir()
+	st, err := Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	projA := project.Identity{Key: "alpha-11111111", Name: "alpha", Root: "/tmp/alpha"}
+	projB := project.Identity{Key: "beta-22222222", Name: "beta", Root: "/tmp/beta"}
+
+	if _, err := st.AddFact(Fact{
+		Scope:    ScopeGlobal,
+		Category: "preference",
+		Content:  "默认使用简体中文回答，先给结论再给依据",
+		Tags:     "language,style",
+	}); err != nil {
+		t.Fatalf("add global fact: %v", err)
+	}
+
+	oldA, err := st.AddFact(Fact{
+		Scope:      ScopeProject,
+		ProjectKey: projA.Key,
+		Category:   "decision",
+		Content:    "数据库端口使用 5432，采用 PostgreSQL",
+		Tags:       "db,port",
+	})
+	if err != nil {
+		t.Fatalf("add oldA: %v", err)
+	}
+
+	if _, err := st.AddFact(Fact{
+		Scope:      ScopeProject,
+		ProjectKey: projB.Key,
+		Category:   "decision",
+		Content:    "beta 项目专用数据库端口 6432，千万不要串台",
+		Tags:       "db,port",
+	}); err != nil {
+		t.Fatalf("add projB: %v", err)
+	}
+
+	newA, err := st.AddFact(Fact{
+		Scope:      ScopeProject,
+		ProjectKey: projA.Key,
+		Category:   "decision",
+		Content:    "数据库已改用 SQLite WAL 模式，不再需要 5432 端口",
+		Tags:       "db,sqlite",
+	})
+	if err != nil {
+		t.Fatalf("add newA: %v", err)
+	}
+	if err := st.SupersedeFact(oldA.ID, newA.ID); err != nil {
+		t.Fatalf("supersede: %v", err)
+	}
+
+	results, err := st.Search(context.Background(), projA.Key, "数据库怎么配置的", 5)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(results) == 0 {
+		t.Fatalf("expected search results for Chinese query, got none")
+	}
+	for _, f := range results {
+		if f.ID == oldA.ID {
+			t.Fatalf("superseded fact %s should never be recalled", oldA.ID)
+		}
+		if f.ProjectKey == projB.Key {
+			t.Fatalf("project B fact leaked into project A search: %+v", f)
+		}
+	}
+	if results[0].ID != newA.ID {
+		t.Fatalf("expected newest project A fact %s first, got %s", newA.ID, results[0].ID)
+	}
+}
+
+func TestWriteBoundedMarkdownAndRedaction(t *testing.T) {
+	home := t.TempDir()
+	path := GlobalProfilePath(home)
+
+	var lines []string
+	lines = append(lines, "# Global Profile")
+	lines = append(lines, redact.InjectOpenTag+"\ninjected loop noise\n"+redact.InjectCloseTag)
+	lines = append(lines, "- secret test: sk-1234567890abcdefghijklmnop")
+	for i := 0; i < 40; i++ {
+		lines = append(lines, "- durable rule line")
+	}
+
+	n, err := WriteBoundedMarkdown(path, strings.Join(lines, "\n"), 10)
+	if err != nil {
+		t.Fatalf("write bounded markdown: %v", err)
+	}
+	if n > 10 {
+		t.Fatalf("expected <= 10 lines, got %d", n)
+	}
+	got, err := ReadMarkdown(path)
+	if err != nil {
+		t.Fatalf("read markdown: %v", err)
+	}
+	if strings.Contains(got, "injected loop noise") {
+		t.Fatalf("injected block was not stripped: %s", got)
+	}
+	if strings.Contains(got, "sk-1234567890") {
+		t.Fatalf("secret was not redacted: %s", got)
+	}
+}
+
+func TestCrossMachineRepoSyncAndFingerprintDedup(t *testing.T) {
+	// Machine A exports project memories into <repo>/.pro-memory/
+	homeA := t.TempDir()
+	repoA := t.TempDir()
+	projA := project.Resolve(repoA)
+
+	stA, err := Open(homeA, filepath.Join(homeA, "state.db"))
+	if err != nil {
+		t.Fatalf("open store A: %v", err)
+	}
+	defer stA.Close()
+
+	if _, err := stA.AddFact(Fact{
+		Scope:      ScopeProject,
+		ProjectKey: projA.Key,
+		Category:   "workflow",
+		Content:    "发布前必须执行 go test ./... 并校验跨平台编译",
+		Tags:       "release,test",
+	}); err != nil {
+		t.Fatalf("add fact on A: %v", err)
+	}
+
+	expRes, err := stA.ExportProjectToRepo(projA, 40)
+	if err != nil {
+		t.Fatalf("export to repo: %v", err)
+	}
+	if expRes.ExportedFacts != 1 {
+		t.Fatalf("expected 1 exported fact, got %d", expRes.ExportedFacts)
+	}
+	notesBody, err := ReadMarkdown(RepoNotesPath(repoA))
+	if err != nil {
+		t.Fatalf("read repo notes: %v", err)
+	}
+	if !strings.Contains(notesBody, NotesManagedHeader) {
+		t.Fatalf("expected anti-reread managed header in repo notes.md, got: %s", notesBody)
+	}
+
+	// Simulate cloning the same repo to a different path on Machine B
+	homeB := t.TempDir()
+	repoB := filepath.Join(t.TempDir(), "cloned-different-path")
+	if err := os.MkdirAll(RepoMemoryDir(repoB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawFacts, err := os.ReadFile(RepoFactsPath(repoA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(RepoFactsPath(repoB), rawFacts, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rawNotes, err := os.ReadFile(RepoNotesPath(repoA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(RepoNotesPath(repoB), rawNotes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	projB := project.Resolve(repoB)
+	stB, err := Open(homeB, filepath.Join(homeB, "state.db"))
+	if err != nil {
+		t.Fatalf("open store B: %v", err)
+	}
+	defer stB.Close()
+
+	// First pull on Machine B must detect hash change and import fact into Machine B's local FTS5
+	pull1, err := stB.PullRepoIntoStore(projB)
+	if err != nil {
+		t.Fatalf("pull1 err: %v", err)
+	}
+	if !pull1.Changed || pull1.ImportedFacts != 1 {
+		t.Fatalf("expected Changed=true and ImportedFacts=1, got %+v", pull1)
+	}
+
+	// Second pull without file changes must be skipped via SHA-256 fingerprint
+	pull2, err := stB.PullRepoIntoStore(projB)
+	if err != nil {
+		t.Fatalf("pull2 err: %v", err)
+	}
+	if pull2.Changed || pull2.ImportedFacts != 0 {
+		t.Fatalf("expected second pull to skip via fingerprint, got %+v", pull2)
+	}
+
+	// Search on Machine B immediately recalls the imported fact
+	hits, err := stB.Search(context.Background(), projB.Key, "跨平台编译发布", 3)
+	if err != nil {
+		t.Fatalf("search on B: %v", err)
+	}
+	if len(hits) != 1 || !strings.Contains(hits[0].Content, "go test") {
+		t.Fatalf("expected imported fact on Machine B, got %+v", hits)
+	}
+}
