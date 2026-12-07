@@ -350,3 +350,108 @@ func TestJevWriteTargetConfirmationAllowsDecisionAndBlocksReferenceOnly(t *testi
 	}
 }
 
+func TestSingleSessionDistinctChangesAcrossMultipleProjectsAndBatchCap(t *testing.T) {
+	home := t.TempDir()
+	st, err := store.Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ws := t.TempDir()
+	hubDir := filepath.Join(ws, "workspace-hub")
+	_ = os.MkdirAll(filepath.Join(hubDir, ".git"), 0o755)
+	hubID := project.Resolve(hubDir)
+	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: hubID.Key, Name: hubID.Name, Root: hubID.Root, Role: project.RoleHub, Status: project.StatusActive})
+
+	// Register 8 distinct projects (exceeding the old 6-project cap) to verify batch/multi-target routing & fact loading.
+	var projects []project.Identity
+	var mentionNames []string
+	for i := 0; i < 8; i++ {
+		name := "svc-app-" + string(rune('a'+i))
+		dir := filepath.Join(ws, "external", name)
+		_ = os.MkdirAll(filepath.Join(dir, ".git"), 0o755)
+		pid := project.Resolve(dir)
+		_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: pid.Key, Name: name, Root: pid.Root, Role: project.RoleProject, Status: project.StatusActive})
+		_, _ = st.AddFact(store.Fact{Scope: store.ScopeProject, ProjectKey: pid.Key, Category: "fact", Content: name + " legacy v0 config"})
+		projects = append(projects, pid)
+		mentionNames = append(mentionNames, name)
+	}
+
+	var capturedSys, capturedUser string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		for _, m := range req.Messages {
+			if m.Role == "system" {
+				capturedSys = m.Content
+			}
+			if m.Role == "user" {
+				capturedUser = m.Content
+			}
+		}
+		outJSON := ConsolidationOutput{
+			AddFacts: []FactProposal{
+				// Project 0: added integration entry point
+				{Scope: "project", Category: "decision", Content: "svc-app-a added new webhook ingestion entry point", Tags: "entry", TargetProjectKey: projects[0].Key},
+				// Project 7 (8th project, beyond old cap of 6): changed notification behavior
+				{Scope: "project", Category: "decision", Content: "svc-app-h switched notification channel to plain text", Tags: "notify", TargetProjectKey: projects[7].Key},
+				// Shared batch finding across all 8 apps -> stays ONCE in hub rather than duplicated 8 times
+				{Scope: "project", Category: "fact", Content: "All 8 svc-app services verified compatible with runtime v1.0", Tags: "upgrade"},
+			},
+		}
+		rawOut, _ := json.Marshal(outJSON)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(rawOut)}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	cfg := config.Default()
+	cfg.LLM.Provider = "openai"
+	cfg.LLM.BaseURL = llmSrv.URL
+	cfg.LLM.Model = "mock-model"
+	cfg.Sync.RouteFromHub = true
+	_ = config.SaveAPIKey(home, "mock-key")
+
+	cons := NewConsolidator(cfg, st)
+	msgs := []collector.Message{
+		{
+			AgentID: "claude",
+			Role:    "assistant",
+			Project: hubID,
+			Text:    "Checked all 8 apps (" + strings.Join(mentionNames, ", ") + "): added entry point in svc-app-a and updated notifications in svc-app-h.",
+			ModifiedFiles: []string{
+				filepath.Join(projects[0].Root, "internal", "entry.go"),
+				filepath.Join(projects[7].Root, "internal", "notify.go"),
+			},
+		},
+	}
+
+	_, sum, err := cons.ConsolidateMessages(context.Background(), hubID, msgs, false)
+	if err != nil {
+		t.Fatalf("ConsolidateMessages: %v", err)
+	}
+	if !strings.Contains(capturedSys, "Evaluate ownership PER FACT") || !strings.Contains(capturedSys, "NEVER copy-paste the same generic bullet") {
+		t.Fatalf("expected unified fact-level ownership & anti-duplication guidance in system prompt, got:\n%s", capturedSys)
+	}
+	// Verify all 8 projects (including the 8th, svc-app-h) entered the allow-list and had existing facts loaded.
+	if !strings.Contains(capturedUser, projects[7].Key) || !strings.Contains(capturedUser, "svc-app-h legacy v0 config") {
+		t.Fatalf("expected 8th project and its existing fact in user prompt, got:\n%s", capturedUser)
+	}
+	if sum.RoutedTargets[projects[0].Key] != 1 || sum.RoutedTargets[projects[7].Key] != 1 {
+		t.Fatalf("expected independent routing to both svc-app-a and svc-app-h, got %+v", sum.RoutedTargets)
+	}
+	p0Notes, _ := store.ReadMarkdown(store.ProjectNotesPath(home, projects[0].Key))
+	p7Notes, _ := store.ReadMarkdown(store.ProjectNotesPath(home, projects[7].Key))
+	if !strings.Contains(p0Notes, "entry point") || !strings.Contains(p7Notes, "notification channel") {
+		t.Fatalf("expected each project's notes.md refreshed independently:\np0=%s\np7=%s", p0Notes, p7Notes)
+	}
+}
+

@@ -334,6 +334,13 @@ func (c *Consolidator) consolidateRawTextWithFiles(ctx context.Context, proj pro
 	return parsed, summary, nil
 }
 
+const (
+	maxTextMatchedRouteProjects  = 24
+	maxHubChildRouteProjects     = 50
+	maxRoutedFactContextProjects = 12
+	maxRoutedFactContextLimit    = 60
+)
+
 type routingPlan struct {
 	Mode            string // "" | "hub" | "cross_project"
 	AllowedByKey    map[string]store.ProjectRecord
@@ -395,7 +402,7 @@ func (c *Consolidator) collectWritableRoutingTargets(ctx context.Context, proj p
 	}
 
 	isHub := hasCur && curRec.Role == project.RoleHub
-	textMatches, _ := c.store.MatchProjectsInTextScored(rawInput, proj.Key, 6)
+	textMatches, _ := c.store.MatchProjectsInTextScored(rawInput, proj.Key, maxTextMatchedRouteProjects)
 
 	if isHub {
 		if c.cfg.Sync.RouteFromHub {
@@ -409,7 +416,7 @@ func (c *Consolidator) collectWritableRoutingTargets(ctx context.Context, proj p
 			if children, err := c.store.ListChildProjects(proj.Key, true); err == nil {
 				for _, ch := range children {
 					addTarget(ch, "hub_child")
-					if len(plan.Ordered) >= 20 {
+					if len(plan.Ordered) >= maxHubChildRouteProjects {
 						break
 					}
 				}
@@ -500,12 +507,13 @@ func (c *Consolidator) collectWritableRoutingTargets(ctx context.Context, proj p
 		return plan
 	}
 
-	// Load existing active facts for up to the top 6 candidate target projects so corrections can supersede cleanly.
+	// Load existing active facts for the highest-priority target projects (modified files & text hits first)
+	// so multi-project changes can supersede stale facts cleanly across all affected targets.
 	var targetKeys []string
-	for i := 0; i < len(plan.Ordered) && i < 6; i++ {
+	for i := 0; i < len(plan.Ordered) && i < maxRoutedFactContextProjects; i++ {
 		targetKeys = append(targetKeys, plan.Ordered[i].Key)
 	}
-	plan.RoutedFacts, _ = c.store.ListActiveFactsForProjects(targetKeys, false, 40)
+	plan.RoutedFacts, _ = c.store.ListActiveFactsForProjects(targetKeys, false, maxRoutedFactContextLimit)
 	return plan
 }
 
@@ -642,23 +650,16 @@ func buildSystemPromptWithRouting(globalMaxLines, projectMaxLines int, allowRout
 func buildSystemPromptWithRoutingMode(globalMaxLines, projectMaxLines int, routingMode string) string {
 	routingRule := ""
 	routingSchemaNote := ""
-	switch routingMode {
-	case "hub":
+	if routingMode != "" {
 		routingRule = `
-6. Multi-project / Hub routing (STRICT ALLOW-LIST):
-   - Primary rule (modified files win): if "Files Actually Modified In This Batch" lists modified files under an allow-listed target project, attribute decisions/pitfalls/conventions/plans from those changes to that exact "target_project_key" (if multiple projects were modified, route each fact to the project it actually belongs to).
-   - Fallback when no files were modified: if the discussion/planning in this hub clearly establishes a durable decision, pitfall, workflow, or planned item for a SPECIFIC allow-listed child project, set "target_project_key" to that exact allow-listed key.
-   - NEVER invent new project keys or route into unlisted/reference projects. If a project is only cited as a reference/comparison or when a fact is workspace-wide/uncertain, omit "target_project_key" so it stays in the current project.
+6. Fact-level multi-project ownership & routing (STRICT ALLOW-LIST):
+   - Evaluate ownership PER FACT (not one project for the whole session): for every durable decision, pitfall, convention, or plan, set "target_project_key" to the exact allow-listed project it actually modifies, fixes, configures, or governs (when one session changes different features across multiple projects, route each project's facts independently to that project).
+   - Primary rule (modified files win): when "Files Actually Modified In This Batch" shows actual file changes in an allow-listed project, treat that as the strongest ownership evidence for facts arising from those changes; when no files were modified (discussion, planning, or bash/subagent batch summary), rely on the explicit project intent in the conversation.
+   - Shared facts vs. batch operations (NEVER spam-duplicate):
+     * For a concrete bilateral/trilateral interface contract between 2-3 projects, you may record a concise project-specific fact in each directly affected project (or once in their shared hub).
+     * For a batch operation/common finding across 4+ projects (e.g., upgrading many apps at once), record the shared conclusion ONCE in the current hub/workspace (or "global" if universal) — NEVER copy-paste the same generic bullet into every subproject; route to an individual "target_project_key" ONLY for project-specific exceptions, divergences, or unique state changes.
+   - Strict no-pollution guardrail: if an allow-listed project had NO modified files and is only cited for inspiration, comparison, style reference, or as an upstream dependency while working on another project, you MUST omit "target_project_key" so the fact stays in the current project. NEVER invent keys or route into unlisted/reference projects; when uncertain, omit "target_project_key".
    - Optionally include updated notes for any routed project inside "routed_project_notes_md": {"<project_key>": "..."} (each <= project line budget).`
-		routingSchemaNote = `,
-  "routed_project_notes_md": {}`
-	case "cross_project":
-		routingRule = `
-6. Conditional cross-project routing (STRICT ALLOW-LIST):
-   - Primary rule (modified files win): if "Files Actually Modified In This Batch" shows files were actually modified inside an allow-listed target project, route facts arising from those changes to that exact "target_project_key" (and if both the current project and another project were modified, attribute each fact to the project it actually belongs to).
-   - Fallback when no files were modified: route to an allow-listed "target_project_key" ONLY when the conversation/assistant summary clearly modifies, debugs, plans, or establishes durable decisions specifically for that target project.
-   - Strict no-pollution guardrail: if a target project had NO modified files and is only cited for inspiration, architecture comparison, style reference, or as an upstream dependency while working on the current project (e.g., "follow B's style when changing A"), you MUST omit "target_project_key" so the fact stays in the current project. When uncertain, always leave it in the current project.
-   - NEVER invent new project keys or route into unlisted/reference projects. Optionally include updated notes for any routed project inside "routed_project_notes_md": {"<project_key>": "..."} (each <= project line budget).`
 		routingSchemaNote = `,
   "routed_project_notes_md": {}`
 	}

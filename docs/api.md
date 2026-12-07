@@ -76,10 +76,10 @@
 - 跨项目按需调取（`recall.cross_project=true`，默认）：
   - 高置信度项目键/专属名称/3 字以上别名命中走本地 0 延迟快路径直达；`decision` 模式下遇到易歧义短词（如 `api`/`sync`/`notion` 等）不盲目短路，而是附 `local_match_hint=true` 交由 Jev 确认；`hub` 目录在 `decision` 模式下默认启用 Jev 语义路由锁定 1～2 个目标项目（`recall.hub_route_all=true`）；
   - 跨项目卡片注入强制带 `(ref:<project>/<category>)` 前缀与防串台警示头；未聊过的 `reference` 只读仓或冷启动项目命中后输出 `(ref-project:<name> | <role>) path=...` 定位提示（按会话去重）。
-- 跨项目与 Hub 后台归属分流（四层漏斗，严守可写白名单）：
+- 跨项目与 Hub 后台归属分流（统一候选集 + 按事实作用范围归属）：
   - **第一层（最优先，本轮实际改动文件）**：从 Wake 关联的会话 JSONL 尾部有界扫描真实写操作工具（Antigravity `edit_file`/`write_file`、Claude/Factory `Edit`/`Write`/`MultiEdit`/`NotebookEdit`、Codex `apply_patch`，严格忽略只读工具），经最长前缀匹配定位到活跃可写项目并作为一级归属证据送入整理模型（即使 `sync.allow_cross_project_write=false` 也自动放行）；
-  - **第二层与第三层（无文件改动时的判断回落）**：当本轮为纯讨论/规划/排障时，`role='hub'` 目录走 `sync.route_from_hub=true` 子项目白名单；普通项目结合文本路径最长前缀匹配与决策模型 Jev 写归属复核（`ConfirmWriteTargetsWithJev`，自动放行明确为目标项目制定的方案/改造并拦掉“仅作参考/对比”的误写；无决策模型时优雅降级为路径强证据 + 可选高置信度名称匹配）；
-  - **第四层（安全底线）**：模型可在白名单内指定 `target_project_key` 将事实精准落库至目标项目，自动留快照刷新目标 `notes.md` 并在 `repo` 模式下联动导出 `.pro-memory/`；未登记、`reference` 只读仓、`archived`、仅参考对比或不确定项一律安全回落当前项目；
+  - **第二层与第三层（无文件改动或批量操作的统一候选集）**：结合文本路径/名称/别名匹配（上限 24 个项目）、`role='hub'` 子项目清单（`sync.route_from_hub=true`，上限 50 个）与普通项目侧 Jev 写归属复核（`ConfirmWriteTargetsWithJev`，放行明确改造/规划并拦掉“仅作参考/对比”的误写；无决策模型时优雅降级为路径强证据 + 可选高置信度名称匹配），并为排名前 12 的直接命中目标加载已有旧卡（上限 60 条）；
+  - **按事实独立归属（Fact-level ownership）与防复制底线**：每条原子事实独立判定 `target_project_key`（一场会话同时修改多个项目的不同功能时各自落库并独立刷新对应 `notes.md` / `.pro-memory/`）；2～3 个项目的双边联调契约可分别记录各自视角，4 个以上/整批应用的共性结论只在当前 Hub（或 `global`）保留 1 条而绝不复制到每个子项目，仅把单项目专属特例路由给对应子项目；未登记、`reference` 只读仓、`archived`、仅参考对比或不确定项一律安全回落当前项目；
   - 项目首次整理（`notes.md` 为空）时自动附带通用冷启动定位线索（≤2KB），0 额外 LLM 调用生成带 2～3 行定位的首版笔记与 `summary`。
 
 ## 4. LLM 整理协议与采集降噪（`internal/collector` + `internal/llm`）
