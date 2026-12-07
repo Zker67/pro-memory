@@ -50,7 +50,7 @@ type Consolidator struct {
 
 func NewConsolidator(cfg config.Config, st *store.Store) *Consolidator {
 	return &Consolidator{
-		client: NewClient(cfg),
+		client: NewClient(st.HomeDir(), cfg),
 		cfg:    cfg,
 		store:  st,
 	}

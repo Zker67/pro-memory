@@ -14,7 +14,7 @@
 4. **物理硬上限与脱敏**：
    - 所有 Markdown 写入必须经 `store.WriteBoundedMarkdown` 强制截断在预算行数内；
    - 所有文本写入前必须经 `redact.Sanitize` 剥离 `<pro-memory-context>` 注入块并脱敏密钥；
-   - 配置文件严禁保存 API Key 明文，一律通过 `llm.api_key_env` 引用环境变量。
+   - `config.json` 严禁保存 API Key 明文；凭据优先通过 `llm.api_key_env` 引用环境变量，或隔离保存在 `0600` 权限的 `~/.pro-memory/credentials.json` 中（且所有 CLI 输出必须脱敏）。
 5. **只读保护**：
    - 读取外部 `wake.db` 必须严格只读（`mode=ro`）；
    - `import-legacy` 绝不自动删除用户原有的 `.ai_memory/` 目录。

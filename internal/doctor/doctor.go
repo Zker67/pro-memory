@@ -76,7 +76,7 @@ func Run(homeDir string, cfg config.Config) Report {
 	}
 
 	// 4. LLM consolidator readiness (secret-safe)
-	client := llm.NewClient(cfg)
+	client := llm.NewClient(homeDir, cfg)
 	if err := client.Ready(); err != nil {
 		rep.Checks = append(rep.Checks, Check{
 			Name:   "llm_consolidator",
@@ -87,7 +87,7 @@ func Run(homeDir string, cfg config.Config) Report {
 		rep.Checks = append(rep.Checks, Check{
 			Name:   "llm_consolidator",
 			Status: "ok",
-			Detail: fmt.Sprintf("ready (provider=%s, model=%s, key_env=%s)", cfg.LLM.Provider, cfg.LLM.Model, cfg.LLM.APIKeyEnv),
+			Detail: fmt.Sprintf("ready (provider=%s, model=%s, thinking=%s, key=%s)", cfg.LLM.Provider, cfg.LLM.Model, cfg.LLM.Thinking, client.KeySource()),
 		})
 	}
 

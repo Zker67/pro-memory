@@ -17,6 +17,7 @@ const (
 	DefaultInjectTimeoutMS = 150
 	DefaultRecallLimit     = 3
 	DefaultBatchSize       = 40
+	DefaultLLMTimeoutS     = 60
 	EnvHome                = "PRO_MEMORY_HOME"
 )
 
@@ -40,7 +41,13 @@ type LLMConfig struct {
 	BaseURL   string `json:"base_url,omitempty"`
 	Model     string `json:"model,omitempty"`
 	APIKeyEnv string `json:"api_key_env,omitempty"`
+	Thinking  string `json:"thinking,omitempty"` // default | enabled | disabled
+	JSONMode  bool   `json:"json_mode,omitempty"`
 	TimeoutS  int    `json:"timeout_s"`
+}
+
+type localCredentials struct {
+	LLMAPIKey string `json:"llm_api_key,omitempty"`
 }
 
 type LimitsConfig struct {
@@ -67,7 +74,9 @@ func Default() Config {
 			BaseURL:   "https://api.openai.com/v1",
 			Model:     "gpt-4o-mini",
 			APIKeyEnv: "OPENAI_API_KEY",
-			TimeoutS:  45,
+			Thinking:  "default",
+			JSONMode:  false,
+			TimeoutS:  DefaultLLMTimeoutS,
 		},
 		Limits: LimitsConfig{
 			GlobalProfileMaxLines: DefaultGlobalMaxLines,
@@ -95,6 +104,10 @@ func HomeDir() (string, error) {
 
 func ConfigPath(homeDir string) string {
 	return filepath.Join(homeDir, "config.json")
+}
+
+func CredentialsPath(homeDir string) string {
+	return filepath.Join(homeDir, "credentials.json")
 }
 
 func StateDBPath(homeDir string) string {
@@ -178,8 +191,11 @@ func (c *Config) Normalize() {
 	if c.LLM.Provider == "" {
 		c.LLM.Provider = "openai"
 	}
+	if c.LLM.Thinking == "" {
+		c.LLM.Thinking = "default"
+	}
 	if c.LLM.TimeoutS <= 0 {
-		c.LLM.TimeoutS = 45
+		c.LLM.TimeoutS = DefaultLLMTimeoutS
 	}
 	if c.Limits.GlobalProfileMaxLines <= 0 {
 		c.Limits.GlobalProfileMaxLines = DefaultGlobalMaxLines
@@ -198,11 +214,61 @@ func (c *Config) Normalize() {
 	}
 }
 
-func (c Config) ResolveAPIKey() string {
-	if c.LLM.APIKeyEnv == "" {
+// SaveAPIKey stores the API key in an isolated 0600 credentials.json file (never inside config.json).
+func SaveAPIKey(homeDir, apiKey string) error {
+	apiKey = strings.TrimSpace(apiKey)
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return fmt.Errorf("create home dir %s: %w", homeDir, err)
+	}
+	path := CredentialsPath(homeDir)
+	if apiKey == "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	data, err := json.MarshalIndent(localCredentials{LLMAPIKey: apiKey}, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("write temp credentials: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("commit credentials: %w", err)
+	}
+	return nil
+}
+
+func LoadSavedAPIKey(homeDir string) string {
+	if strings.TrimSpace(homeDir) == "" {
 		return ""
 	}
-	return strings.TrimSpace(os.Getenv(c.LLM.APIKeyEnv))
+	raw, err := os.ReadFile(CredentialsPath(homeDir))
+	if err != nil {
+		return ""
+	}
+	var creds localCredentials
+	if err := json.Unmarshal(raw, &creds); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(creds.LLMAPIKey)
+}
+
+// ResolveAPIKey returns the effective API key (environment variable takes precedence over local credentials.json).
+func (c Config) ResolveAPIKey(homeDir string) (key string, source string) {
+	if c.LLM.APIKeyEnv != "" {
+		if v := strings.TrimSpace(os.Getenv(c.LLM.APIKeyEnv)); v != "" {
+			return v, "env:" + c.LLM.APIKeyEnv
+		}
+	}
+	if saved := LoadSavedAPIKey(homeDir); saved != "" {
+		return saved, "credentials.json"
+	}
+	return "", ""
 }
 
 // SetKey updates a dotted configuration field cleanly and validates its value.
@@ -250,6 +316,18 @@ func (c *Config) SetKey(key, value string) error {
 		c.LLM.Model = value
 	case "llm.api_key_env":
 		c.LLM.APIKeyEnv = value
+	case "llm.thinking":
+		v := strings.ToLower(value)
+		if v != "default" && v != "enabled" && v != "disabled" {
+			return fmt.Errorf("invalid llm.thinking %q (expected default|enabled|disabled)", value)
+		}
+		c.LLM.Thinking = v
+	case "llm.json_mode":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid llm.json_mode %q (expected true|false)", value)
+		}
+		c.LLM.JSONMode = b
 	case "llm.timeout_s":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 5 || n > 600 {
@@ -299,13 +377,15 @@ func (c *Config) SetKey(key, value string) error {
 }
 
 // SanitizedMap returns a secret-safe view of configuration for printing.
-func (c Config) SanitizedMap() map[string]any {
+func (c Config) SanitizedMap(homeDir string) map[string]any {
 	keyStatus := "not-required"
-	if c.LLM.APIKeyEnv != "" {
-		if c.ResolveAPIKey() != "" {
-			keyStatus = "set (via " + c.LLM.APIKeyEnv + ")"
+	if c.LLM.Provider != "ollama" && c.LLM.Provider != "none" {
+		if _, src := c.ResolveAPIKey(homeDir); src != "" {
+			keyStatus = "set (" + src + ")"
+		} else if c.LLM.APIKeyEnv != "" {
+			keyStatus = "missing (set env " + c.LLM.APIKeyEnv + " or run `pro-memory setup --api-key <key>`)"
 		} else {
-			keyStatus = "missing (env " + c.LLM.APIKeyEnv + ")"
+			keyStatus = "missing (run `pro-memory setup --api-key <key>`)"
 		}
 	}
 	return map[string]any{
@@ -320,6 +400,8 @@ func (c Config) SanitizedMap() map[string]any {
 			"model":          c.LLM.Model,
 			"api_key_env":    c.LLM.APIKeyEnv,
 			"api_key_status": keyStatus,
+			"thinking":       c.LLM.Thinking,
+			"json_mode":      c.LLM.JSONMode,
 			"timeout_s":      c.LLM.TimeoutS,
 		},
 		"limits":    c.Limits,

@@ -10,7 +10,7 @@
 
 </div>
 
-> AI 接手前先读 [AGENTS.md](./AGENTS.md)。
+> AI 接手前先读 [AGENTS.md](./AGENTS.md)；长期技术文档与接口契约见 [docs/README.md](./docs/README.md) 与 [docs/api.md](./docs/api.md)。
 
 ---
 
@@ -43,6 +43,7 @@
 ```text
 ~/.pro-memory/                     # 每台机器独立的本地引擎层（不进项目 Git）
 ├── config.json                    # 整理模型、采集器、行数上限、超时熔断配置（不含明文 Key）
+├── credentials.json               # 可选：0600 权限本机隔离凭据文件（优先级低于环境变量）
 ├── state.db                       # SQLite WAL + FTS5 索引、水位线、Hook 队列、文件 SHA-256 指纹
 └── memory/
     ├── global/profile.md          # 全局个人习惯（硬上限 25 行）
@@ -57,7 +58,7 @@
 
 ## 快速开始
 
-### 1. 安装（需要 Go 1.22+，纯 Go 零 CGO）
+### 1. 安装（需要 Go 1.26+，纯 Go 零 CGO）
 
 Windows（PowerShell）：
 ```powershell
@@ -71,11 +72,23 @@ bash install/install.sh
 
 ### 2. 初始化配置与健康检查
 
-```bash
-# 示例：配置 OpenAI-compatible 整理模型（API Key 通过环境变量提供）
-pro-memory setup --provider openai --model gpt-4o-mini --api-key-env OPENAI_API_KEY --bootstrap-wake
+支持任意 OpenAI-compatible、Anthropic、Gemini 或本地 Ollama 接口，可自定义地址（`--base-url`）、模型号（`--model`）、API Key（环境变量 `--api-key-env` 或直接存入本机隔离 `credentials.json` 的 `--api-key`）、思考开关（`--thinking`）与 JSON 模式（`--json-mode`）：
 
-# 或使用本地 Ollama（零 API 费用）
+```bash
+# 示例 A：DeepSeek 官方或第三方兼容接口（推荐关闭 thinking 加速后台 JSON 整理）
+pro-memory setup \
+  --provider openai \
+  --base-url "https://api.deepseek.com/v1" \
+  --model "deepseek-flash" \
+  --api-key "<your-api-key>" \
+  --thinking disabled \
+  --json-mode true \
+  --bootstrap-wake
+
+# 示例 B：通过环境变量提供 Key（不落盘 credentials.json）
+pro-memory setup --provider openai --base-url "https://your-gateway/v1" --model "deepseek-v4.1-flash" --api-key-env DEEPSEEK_API_KEY --thinking disabled --bootstrap-wake
+
+# 示例 C：本地 Ollama（零 API 费用）
 pro-memory setup --provider ollama --model qwen2.5:7b
 
 # 脱敏自检
@@ -133,7 +146,7 @@ pro-memory import-legacy /path/to/workspace --recursive --dry-run
 | 命令 | 用途 |
 | --- | --- |
 | `pro-memory setup` | 初始化 `~/.pro-memory/config.json`，支持 `--bootstrap-wake` |
-| `pro-memory config list \| set <k> <v>` | 查看（脱敏）或修改配置项 |
+| `pro-memory config list \| set <k> <v> \| unset llm.api_key` | 查看（脱敏）或修改配置与本机隔离凭据 |
 | `pro-memory sync [--dry-run] [--bootstrap]` | 增量读取 Wake / Hook 队列并用自配模型整理 |
 | `pro-memory add "<text>" [--global] [--category ...]` | 手动记录一条记忆并立即刷新硬上限 Markdown |
 | `pro-memory search "<query>" [--limit 5]` | 本地毫秒级混合检索（严格隔离为全局 + 当前项目） |

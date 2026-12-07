@@ -18,19 +18,26 @@ import (
 type Client struct {
 	cfg        config.LLMConfig
 	apiKey     string
+	keySource  string
 	httpClient *http.Client
 }
 
-func NewClient(cfg config.Config) *Client {
+func NewClient(homeDir string, cfg config.Config) *Client {
 	timeout := time.Duration(cfg.LLM.TimeoutS) * time.Second
 	if timeout <= 0 {
-		timeout = 45 * time.Second
+		timeout = config.DefaultLLMTimeoutS * time.Second
 	}
+	key, src := cfg.ResolveAPIKey(homeDir)
 	return &Client{
 		cfg:        cfg.LLM,
-		apiKey:     cfg.ResolveAPIKey(),
+		apiKey:     key,
+		keySource:  src,
 		httpClient: &http.Client{Timeout: timeout},
 	}
+}
+
+func (c *Client) KeySource() string {
+	return c.keySource
 }
 
 func (c *Client) Ready() error {
@@ -41,7 +48,7 @@ func (c *Client) Ready() error {
 		return errors.New("llm.model is not configured")
 	}
 	if c.cfg.Provider != "ollama" && c.apiKey == "" {
-		return fmt.Errorf("missing API key in env %q (set it or run `pro-memory config set llm.provider ollama`)", c.cfg.APIKeyEnv)
+		return fmt.Errorf("missing API key (set env %q or run `pro-memory setup --api-key <key>`)", c.cfg.APIKeyEnv)
 	}
 	return nil
 }
@@ -71,12 +78,20 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt, userPrompt st
 	}
 	endpoint := base + "/chat/completions"
 	payload := map[string]any{
-		"model":       c.cfg.Model,
-		"temperature": 0.1,
+		"model": c.cfg.Model,
 		"messages": []map[string]string{
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": userPrompt},
 		},
+	}
+	if c.cfg.Thinking != "enabled" {
+		payload["temperature"] = 0.1
+	}
+	if c.cfg.Thinking == "enabled" || c.cfg.Thinking == "disabled" {
+		payload["thinking"] = map[string]string{"type": c.cfg.Thinking}
+	}
+	if c.cfg.JSONMode {
+		payload["response_format"] = map[string]string{"type": "json_object"}
 	}
 	body, err := c.postJSON(ctx, endpoint, map[string]string{
 		"Authorization": "Bearer " + c.apiKey,
@@ -107,13 +122,18 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt, userPrompt
 	}
 	endpoint := base + "/v1/messages"
 	payload := map[string]any{
-		"model":       c.cfg.Model,
-		"max_tokens":  2048,
-		"temperature": 0.1,
-		"system":      systemPrompt,
+		"model":      c.cfg.Model,
+		"max_tokens": 2048,
+		"system":     systemPrompt,
 		"messages": []map[string]string{
 			{"role": "user", "content": userPrompt},
 		},
+	}
+	if c.cfg.Thinking != "enabled" {
+		payload["temperature"] = 0.1
+	}
+	if c.cfg.Thinking == "enabled" || c.cfg.Thinking == "disabled" {
+		payload["thinking"] = map[string]string{"type": c.cfg.Thinking}
 	}
 	body, err := c.postJSON(ctx, endpoint, map[string]string{
 		"x-api-key":         c.apiKey,

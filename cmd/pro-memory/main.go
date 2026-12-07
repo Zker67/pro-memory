@@ -115,7 +115,10 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 	provider := fs.String("provider", "", "LLM provider: openai|anthropic|gemini|ollama|none")
 	baseURL := fs.String("base-url", "", "LLM API base URL")
 	model := fs.String("model", "", "Consolidation model name")
+	apiKey := fs.String("api-key", "", "API key to save into isolated ~/.pro-memory/credentials.json (0600)")
 	apiKeyEnv := fs.String("api-key-env", "", "Environment variable name holding the API key")
+	thinking := fs.String("thinking", "", "Thinking mode toggle: default|enabled|disabled")
+	jsonMode := fs.String("json-mode", "", "Force response_format=json_object on OpenAI-compatible APIs: true|false")
 	colMode := fs.String("collector", "", "Collector mode: auto|wake|hook")
 	wakeDB := fs.String("wake-db", "", "Path to wake.db")
 	bootstrapWake := fs.Bool("bootstrap-wake", false, "Set Wake watermark to latest message id so only future chats are synced")
@@ -137,6 +140,16 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 	if *apiKeyEnv != "" {
 		_ = cfg.SetKey("llm.api_key_env", *apiKeyEnv)
 	}
+	if *thinking != "" {
+		if err := cfg.SetKey("llm.thinking", *thinking); err != nil {
+			return err
+		}
+	}
+	if *jsonMode != "" {
+		if err := cfg.SetKey("llm.json_mode", *jsonMode); err != nil {
+			return err
+		}
+	}
 	if *colMode != "" {
 		if err := cfg.SetKey("collector.mode", *colMode); err != nil {
 			return err
@@ -148,6 +161,11 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 
 	if err := config.Save(homeDir, cfg); err != nil {
 		return err
+	}
+	if *apiKey != "" {
+		if err := config.SaveAPIKey(homeDir, *apiKey); err != nil {
+			return err
+		}
 	}
 	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
 	if err != nil {
@@ -170,18 +188,26 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 	}
 
 	fmt.Printf("Saved config: %s\n", config.ConfigPath(homeDir))
-	printJSON(cfg.SanitizedMap())
+	printJSON(cfg.SanitizedMap(homeDir))
 	return nil
 }
 
 func cmdConfig(homeDir string, cfg config.Config, args []string) error {
 	if len(args) == 0 || args[0] == "list" {
-		printJSON(cfg.SanitizedMap())
+		printJSON(cfg.SanitizedMap(homeDir))
 		return nil
 	}
 	if args[0] == "set" {
 		if len(args) != 3 {
 			return errors.New("usage: pro-memory config set <key> <value>")
+		}
+		if strings.EqualFold(strings.TrimSpace(args[1]), "llm.api_key") {
+			if err := config.SaveAPIKey(homeDir, args[2]); err != nil {
+				return err
+			}
+			fmt.Println("Saved API key into isolated credentials.json (not stored in config.json)")
+			printJSON(cfg.SanitizedMap(homeDir))
+			return nil
 		}
 		if err := cfg.SetKey(args[1], args[2]); err != nil {
 			return err
@@ -190,10 +216,21 @@ func cmdConfig(homeDir string, cfg config.Config, args []string) error {
 			return err
 		}
 		fmt.Printf("Updated %s\n", args[1])
-		printJSON(cfg.SanitizedMap())
+		printJSON(cfg.SanitizedMap(homeDir))
 		return nil
 	}
-	return fmt.Errorf("unknown config subcommand %q (expected list|set)", args[0])
+	if args[0] == "unset" {
+		if len(args) == 2 && strings.EqualFold(strings.TrimSpace(args[1]), "llm.api_key") {
+			if err := config.SaveAPIKey(homeDir, ""); err != nil {
+				return err
+			}
+			fmt.Println("Cleared saved API key from credentials.json")
+			printJSON(cfg.SanitizedMap(homeDir))
+			return nil
+		}
+		return errors.New("usage: pro-memory config unset llm.api_key")
+	}
+	return fmt.Errorf("unknown config subcommand %q (expected list|set|unset)", args[0])
 }
 
 func cmdAdd(homeDir string, cfg config.Config, args []string) error {
