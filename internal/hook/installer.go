@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
 
-const hookMarker = "pro-memory hook"
+var proMemoryHookRe = regexp.MustCompile(`(?i)pro-memory(?:\.exe)?(?:\\?["'])?\s+hook\b`)
 
 type HostStatus struct {
 	Host       string `json:"host"`
@@ -67,7 +68,7 @@ func Status(host string) HostStatus {
 		return st
 	}
 	st.Exists = true
-	st.Installed = strings.Contains(string(raw), hookMarker)
+	st.Installed = hasProMemoryHookMarker(string(raw))
 	return st
 }
 
@@ -89,7 +90,7 @@ func Install(host, binPath string, dryRun bool) (string, error) {
 				{"type": "command", "command": cmdBin + " hook --host antigravity --event session-start", "timeout": 2},
 			},
 			"PreInvocation": []map[string]any{
-				{"type": "command", "command": cmdBin + " hook --host antigravity --event prompt", "timeout": 2},
+				{"type": "command", "command": cmdBin + " hook --host antigravity --event prompt", "timeout": 3},
 			},
 			"Stop": []map[string]any{
 				{"type": "command", "command": cmdBin + " hook --host antigravity --event stop", "timeout": 2},
@@ -107,7 +108,7 @@ func Install(host, binPath string, dryRun bool) (string, error) {
 		upsertGroupedHook(hooksObj, "UserPromptSubmit", map[string]any{
 			"matcher": "",
 			"hooks": []map[string]any{
-				{"type": "command", "command": cmdBin + " hook --host claude --event prompt", "timeout": 2},
+				{"type": "command", "command": cmdBin + " hook --host claude --event prompt", "timeout": 3},
 			},
 		})
 		upsertGroupedHook(hooksObj, "Stop", map[string]any{
@@ -129,7 +130,7 @@ func Install(host, binPath string, dryRun bool) (string, error) {
 		})
 		upsertGroupedHook(target, "UserPromptSubmit", map[string]any{
 			"hooks": []map[string]any{
-				{"type": "command", "command": cmdBin + " hook --host codex --event prompt", "timeout": 2},
+				{"type": "command", "command": cmdBin + " hook --host codex --event prompt", "timeout": 3},
 			},
 		})
 		upsertGroupedHook(target, "Stop", map[string]any{
@@ -238,7 +239,11 @@ func containsProMemory(v any) bool {
 	if err != nil {
 		return false
 	}
-	return strings.Contains(string(b), hookMarker)
+	return hasProMemoryHookMarker(string(b))
+}
+
+func hasProMemoryHookMarker(s string) bool {
+	return proMemoryHookRe.MatchString(s)
 }
 
 func ensureMap(parent map[string]any, key string) map[string]any {

@@ -445,3 +445,20 @@ func TestSessionStartFooterDigestPreservesPrefixOnTailEdit(t *testing.T) {
 		t.Fatalf("expected sha256 digest in footer after notes body, got:\n%s", ctx2)
 	}
 }
+
+func TestHasProMemoryHookMarkerCrossPlatform(t *testing.T) {
+	positives := []string{
+		`pro-memory hook --host claude --event prompt`,
+		`C:\Users\Windows\.local\bin\pro-memory.exe hook --host claude --event prompt`,
+		`"C:\Program Files\pro-memory.exe" hook --host codex --event stop`,
+		`{"command":"\"C:\\Program Files\\pro-memory.exe\" hook --host gemini --event prompt"}`,
+	}
+	for _, s := range positives {
+		if !hasProMemoryHookMarker(s) {
+			t.Fatalf("expected marker match for %q", s)
+		}
+	}
+	if hasProMemoryHookMarker(`{"command":"other-tool hook --event prompt"}`) {
+		t.Fatalf("unexpected match for unrelated command")
+	}
+}
