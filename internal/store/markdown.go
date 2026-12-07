@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
@@ -18,6 +20,75 @@ func GlobalProfilePath(homeDir string) string {
 
 func ProjectNotesPath(homeDir, projectKey string) string {
 	return filepath.Join(config.MemoryRoot(homeDir), "projects", projectKey, "notes.md")
+}
+
+func SnapshotsDir(homeDir string) string {
+	return filepath.Join(homeDir, "snapshots")
+}
+
+// SnapshotFile saves a rolling local backup of srcPath under ~/.pro-memory/snapshots/ (never inside project repos)
+// before LLM consolidation overwrites Markdown notes, keeping at most maxKeep recent snapshots per label.
+func SnapshotFile(homeDir, label, srcPath string, maxKeep int) error {
+	if strings.TrimSpace(homeDir) == "" || strings.TrimSpace(srcPath) == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	if maxKeep <= 0 {
+		maxKeep = 5
+	}
+	safeLabel := sanitizeSnapshotLabel(label)
+	dir := SnapshotsDir(homeDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	name := fmt.Sprintf("%s-%s.md", safeLabel, time.Now().Format("20060102-150405.000000000"))
+	if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
+		return err
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	prefix := safeLabel + "-"
+	var matched []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), ".md") {
+			matched = append(matched, e.Name())
+		}
+	}
+	sort.Strings(matched)
+	if len(matched) > maxKeep {
+		for _, old := range matched[:len(matched)-maxKeep] {
+			_ = os.Remove(filepath.Join(dir, old))
+		}
+	}
+	return nil
+}
+
+func sanitizeSnapshotLabel(label string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(label)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "note"
+	}
+	return out
 }
 
 func ReadMarkdown(path string) (string, error) {

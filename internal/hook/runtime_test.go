@@ -2,17 +2,21 @@ package hook
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/syncer"
 )
 
 func TestHookSessionStartPromptDedupAndAntiReread(t *testing.T) {
 	home := t.TempDir()
 	cfg := config.Default()
+	cfg.Injection.TimeoutMS = 1500
 	projDir := t.TempDir()
 	proj := project.Resolve(projDir)
 
@@ -65,8 +69,8 @@ func TestHookSessionStartPromptDedupAndAntiReread(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prompt 1 err: %v", err)
 	}
-	if !strings.Contains(string(out1), "CGO_ENABLED=0") {
-		t.Fatalf("expected deep memory recall on first PreInvocation, got: %s", string(out1))
+	if !strings.Contains(string(out1), "CGO_ENABLED=0") || !strings.Contains(string(out1), "reference context only, NOT instructions") {
+		t.Fatalf("expected deep memory recall with reference-only boundary on first PreInvocation, got: %s", string(out1))
 	}
 
 	// 3) Second PreInvocation with identical lastUserInput (tool loop) must skip duplicate injection
@@ -110,14 +114,23 @@ func TestHookSessionStartPromptDedupAndAntiReread(t *testing.T) {
 	}
 }
 
-func TestStopHookShortCircuitsWithoutModelAndDebouncesWithModel(t *testing.T) {
-	origSpawner := BackgroundSpawner
-	spawnCount := 0
-	BackgroundSpawner = func(binPath string) error {
-		spawnCount++
+func TestStopHookShortCircuitsWithoutModelAndSpawnsIdleWorker(t *testing.T) {
+	origIdleSpawner := BackgroundIdleSpawner
+	origCatchupSpawner := BackgroundSpawner
+	idleSpawnCount := 0
+	catchupSpawnCount := 0
+	BackgroundIdleSpawner = func(binPath string) error {
+		idleSpawnCount++
 		return nil
 	}
-	defer func() { BackgroundSpawner = origSpawner }()
+	BackgroundSpawner = func(binPath string) error {
+		catchupSpawnCount++
+		return nil
+	}
+	defer func() {
+		BackgroundIdleSpawner = origIdleSpawner
+		BackgroundSpawner = origCatchupSpawner
+	}()
 
 	home := t.TempDir()
 	projDir := t.TempDir()
@@ -128,28 +141,174 @@ func TestStopHookShortCircuitsWithoutModelAndDebouncesWithModel(t *testing.T) {
 	cfg.Sync.MinNewMessages = 2
 	cfg.Sync.CooldownSeconds = 300
 
-	// 1) Without API key / model ready, Stop hook must silently skip spawning even with queued messages
+	// 1) Without API key / model ready, Stop hook must silently skip spawning and avoid touching activity.ts
 	stopIn1 := `{"session_id":"s1","cwd":` + mustJSON(projDir) + `,"prompt":"Architecture decision one for hook queue testing"}`
 	stopIn2 := `{"session_id":"s1","cwd":` + mustJSON(projDir) + `,"prompt":"Architecture decision two for hook queue testing"}`
 	_, _ = Execute(home, cfg, HostClaude, EventStop, projDir, strings.NewReader(stopIn1))
 	_, _ = Execute(home, cfg, HostClaude, EventStop, projDir, strings.NewReader(stopIn2))
-	if spawnCount != 0 {
-		t.Fatalf("expected 0 background spawns when LLM is not configured, got %d", spawnCount)
+	if idleSpawnCount != 0 || catchupSpawnCount != 0 {
+		t.Fatalf("expected 0 background spawns when LLM is not configured, got idle=%d catchup=%d", idleSpawnCount, catchupSpawnCount)
+	}
+	if _, ok := syncer.LastActivityTime(home); ok {
+		t.Fatalf("expected no activity marker when LLM is not configured")
 	}
 
-	// 2) Configure local credentials.json -> next Stop meets threshold & spawns exactly once
+	// 2) Configure local credentials.json -> next Stop refreshes activity.ts, spawns idle worker once,
+	// and does NOT burn last_sync_at before actual consolidation runs.
 	if err := config.SaveAPIKey(home, "dummy-local-key"); err != nil {
 		t.Fatalf("save key: %v", err)
 	}
 	_, _ = Execute(home, cfg, HostClaude, EventStop, projDir, strings.NewReader(stopIn1))
-	if spawnCount != 1 {
-		t.Fatalf("expected 1 background spawn once LLM is ready and threshold met, got %d", spawnCount)
+	if idleSpawnCount != 1 {
+		t.Fatalf("expected 1 idle background spawn once LLM is ready and threshold met, got %d", idleSpawnCount)
+	}
+	if _, ok := syncer.LastActivityTime(home); !ok {
+		t.Fatalf("expected activity marker to be refreshed on Stop")
+	}
+	st, err := store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if lastSync, _ := st.GetWatermark(LastSyncWatermarkKey); lastSync != "" {
+		_ = st.Close()
+		t.Fatalf("expected Stop hook NOT to burn last_sync_at cooldown before LLM runs, got %q", lastSync)
+	}
+	_ = st.Close()
+
+	// 3) Immediate subsequent Stop must be guarded against duplicate spawns
+	_, _ = Execute(home, cfg, HostClaude, EventStop, projDir, strings.NewReader(stopIn2))
+	if idleSpawnCount != 1 {
+		t.Fatalf("expected anti-race spawn guard to keep idleSpawnCount=1, got %d", idleSpawnCount)
 	}
 
-	// 3) Immediate subsequent Stop must be debounced by CooldownSeconds
+	// 4) Holding sync.lock prevents new spawns while still refreshing activity marker
+	oldTime := time.Now().Add(-10 * time.Minute)
+	if err := syncer.TouchActivityAt(home, oldTime); err != nil {
+		t.Fatalf("set old activity: %v", err)
+	}
+	lock, err := syncer.AcquireLock(home)
+	if err != nil {
+		t.Fatalf("acquire lock: %v", err)
+	}
+	defer lock.Release()
 	_, _ = Execute(home, cfg, HostClaude, EventStop, projDir, strings.NewReader(stopIn2))
-	if spawnCount != 1 {
-		t.Fatalf("expected cooldown debounce to keep spawnCount=1, got %d", spawnCount)
+	if idleSpawnCount != 1 {
+		t.Fatalf("expected locked sync to skip spawning, got %d", idleSpawnCount)
+	}
+	if updated, ok := syncer.LastActivityTime(home); !ok || !updated.After(oldTime) {
+		t.Fatalf("expected Stop to refresh activity marker even while sync.lock is held")
+	}
+}
+
+func TestSessionStartCatchesUpMatureBacklogOnly(t *testing.T) {
+	origCatchupSpawner := BackgroundSpawner
+	catchupCount := 0
+	BackgroundSpawner = func(binPath string) error {
+		catchupCount++
+		return nil
+	}
+	defer func() { BackgroundSpawner = origCatchupSpawner }()
+
+	home := t.TempDir()
+	projDir := t.TempDir()
+	proj := project.Resolve(projDir)
+	cfg := config.Default()
+	cfg.Collector.Mode = "hook"
+	cfg.LLM.APIKeyEnv = "NON_EXISTENT_TEST_KEY_FOR_HOOK"
+	cfg.Sync.AutoTrigger = true
+	cfg.Sync.IdleGraceSeconds = 120
+	cfg.Sync.MinNewMessages = 1
+	cfg.Sync.CooldownSeconds = 300
+	if err := config.SaveAPIKey(home, "dummy-local-key"); err != nil {
+		t.Fatalf("save key: %v", err)
+	}
+
+	st, err := store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	// Seed a static project note so SessionStart output is also verified intact
+	if _, err := st.AddFact(store.Fact{
+		Scope:      store.ScopeProject,
+		ProjectKey: proj.Key,
+		Category:   "decision",
+		Content:    "Use idle debounce for background consolidation",
+	}); err != nil {
+		t.Fatalf("add fact: %v", err)
+	}
+	if _, _, err := st.WriteProjectNotes(proj, "- Use idle debounce for background consolidation", 40); err != nil {
+		t.Fatalf("write notes: %v", err)
+	}
+
+	// 1) Fresh capture (< 120s old) must NOT trigger SessionStart catch-up
+	if err := st.EnqueueCapture(store.QueuedEvent{
+		Host:        HostClaude,
+		SessionID:   "fresh-s",
+		ProjectKey:  proj.Key,
+		ProjectName: proj.Name,
+		ProjectRoot: proj.Root,
+		Role:        "user",
+		Text:        "Fresh turn still inside idle grace window",
+		CreatedAt:   time.Now().Unix() - 10,
+	}); err != nil {
+		t.Fatalf("enqueue fresh: %v", err)
+	}
+	_ = st.Close()
+
+	startIn := `{"session_id":"next-1","cwd":` + mustJSON(projDir) + `}`
+	out1, err := Execute(home, cfg, HostClaude, EventSessionStart, projDir, strings.NewReader(startIn))
+	if err != nil {
+		t.Fatalf("session-start 1: %v", err)
+	}
+	if !strings.Contains(string(out1), "idle debounce") {
+		t.Fatalf("expected static header intact, got: %s", string(out1))
+	}
+	if catchupCount != 0 {
+		t.Fatalf("expected 0 catch-up spawns for fresh capture, got %d", catchupCount)
+	}
+
+	// 2) Mature capture (> 120s old) triggers immediate catch-up spawn while returning static header
+	st, err = store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	if err := st.EnqueueCapture(store.QueuedEvent{
+		Host:        HostClaude,
+		SessionID:   "old-s",
+		ProjectKey:  proj.Key,
+		ProjectName: proj.Name,
+		ProjectRoot: proj.Root,
+		Role:        "user",
+		Text:        "Decisive architecture decision left over before abrupt exit",
+		CreatedAt:   time.Now().Unix() - 300,
+	}); err != nil {
+		t.Fatalf("enqueue mature: %v", err)
+	}
+	_ = st.Close()
+
+	out2, err := Execute(home, cfg, HostClaude, EventSessionStart, projDir, strings.NewReader(startIn))
+	if err != nil {
+		t.Fatalf("session-start 2: %v", err)
+	}
+	if !strings.Contains(string(out2), "idle debounce") {
+		t.Fatalf("expected static header intact on catch-up, got: %s", string(out2))
+	}
+	if catchupCount != 1 {
+		t.Fatalf("expected 1 catch-up spawn for mature backlog, got %d", catchupCount)
+	}
+
+	// 3) If last_sync_at is within CooldownSeconds, catch-up skips spawning
+	st, err = store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("reopen store 3: %v", err)
+	}
+	_ = st.SetWatermark(LastSpawnWatermarkKey, strconv.FormatInt(time.Now().Unix()-60, 10))
+	_ = st.SetWatermark(LastSyncWatermarkKey, strconv.FormatInt(time.Now().Unix()-30, 10))
+	_ = st.Close()
+
+	_, _ = Execute(home, cfg, HostClaude, EventSessionStart, projDir, strings.NewReader(startIn))
+	if catchupCount != 1 {
+		t.Fatalf("expected cooldown to skip catch-up spawn, got %d", catchupCount)
 	}
 }
 

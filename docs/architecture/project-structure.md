@@ -15,8 +15,8 @@ pro-memory/
 │   ├── collector/
 │   │   ├── collector.go          # 统一 Message 模型与按项目分组
 │   │   ├── filter.go             # 本地噪音预过滤（跳过 tool/寒暄短句、折叠长代码块）
-│   │   ├── wake.go               # Wake SQLite 严格只读增量适配器（messages.id 水位线 + 静默期窗口）
-│   │   ├── hookqueue.go          # 无 Wake 环境下的 Hook 队列适配器
+│   │   ├── wake.go               # Wake SQLite 严格只读增量适配器（messages.id 水位线 + 静默期窗口与成熟计数）
+│   │   ├── hookqueue.go          # 无 Wake 环境下的 Hook 队列适配器（支持静默期过滤）
 │   │   └── legacy.go             # 遗留 .ai_memory/ 扫描、空模板过滤与只读提炼
 │   ├── llm/
 │   │   ├── client.go             # 零外部 SDK 多厂商客户端（OpenAI-compatible / Anthropic / Gemini / Ollama）
@@ -24,11 +24,13 @@ pro-memory/
 │   ├── recall/
 │   │   └── jev.go                # 双模式翻卡片引擎（local 程序化 vs TypeSafe Jev 决策模型 + 自动降级）
 │   ├── syncer/
-│   │   ├── lock.go               # ~/.pro-memory/sync.lock 原子防重入文件锁（15 分钟陈旧锁自动接管）
+│   │   ├── activity.go           # ~/.pro-memory/activity.ts 轻量活跃时间戳（零 SQLite 锁竞争）
+│   │   ├── wait.go               # 脱离式空闲防抖等待循环（idle_grace_seconds / max_wait_seconds / cooldown）
+│   │   ├── lock.go               # ~/.pro-memory/sync.lock 原子防重入文件锁（支持 Touch 续期与陈旧锁接管）
 │   │   ├── spawn_windows.go      # Windows 无黑框脱离终端后台派生（CREATE_NO_WINDOW | DETACHED_PROCESS）
 │   │   └── spawn_unix.go         # macOS / Linux 脱离会话后台派生（Setsid）
 │   ├── hook/
-│   │   ├── runtime.go            # 毫秒级 Hook 执行器（硬超时熔断、四宿主协议适配、会话/fact 去重、Stop 防抖触发）
+│   │   ├── runtime.go            # 毫秒级 Hook 执行器（硬超时熔断、四宿主协议适配、空闲防抖触发与 SessionStart 补扫）
 │   │   └── installer.go          # Claude Code / Codex / Antigravity / Gemini CLI hooks 安装与卸载（自动备份）
 │   └── doctor/doctor.go          # 脱敏健康检查
 ├── skills/pro-memory/SKILL.md    # 随仓分发的显式交互 Skill

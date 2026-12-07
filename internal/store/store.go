@@ -613,16 +613,35 @@ func (s *Store) EnqueueCapture(ev QueuedEvent) error {
 }
 
 func (s *Store) PopPendingCaptures(limit int) ([]QueuedEvent, error) {
+	return s.PopPendingCapturesWithGrace(limit, 0)
+}
+
+func (s *Store) PopPendingCapturesWithGrace(limit int, idleGraceSec int) ([]QueuedEvent, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`
-		SELECT id, host, session_id, project_key, project_name, project_root, role, text, created_at
-		FROM capture_queue
-		WHERE processed = 0
-		ORDER BY id ASC
-		LIMIT ?
-	`, limit)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if idleGraceSec > 0 {
+		cutoff := time.Now().Unix() - int64(idleGraceSec)
+		rows, err = s.db.Query(`
+			SELECT id, host, session_id, project_key, project_name, project_root, role, text, created_at
+			FROM capture_queue
+			WHERE processed = 0 AND created_at <= ?
+			ORDER BY id ASC
+			LIMIT ?
+		`, cutoff, limit)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT id, host, session_id, project_key, project_name, project_root, role, text, created_at
+			FROM capture_queue
+			WHERE processed = 0
+			ORDER BY id ASC
+			LIMIT ?
+		`, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -733,6 +752,16 @@ func (s *Store) RecordInjectedFactIDs(sessionID string, newIDs []string) error {
 func (s *Store) PendingCaptureCount() (int64, error) {
 	var n int64
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM capture_queue WHERE processed = 0`).Scan(&n)
+	return n, err
+}
+
+func (s *Store) PendingMatureCaptureCount(idleGraceSec int) (int64, error) {
+	if idleGraceSec <= 0 {
+		return s.PendingCaptureCount()
+	}
+	cutoff := time.Now().Unix() - int64(idleGraceSec)
+	var n int64
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM capture_queue WHERE processed = 0 AND created_at <= ?`, cutoff).Scan(&n)
 	return n, err
 }
 

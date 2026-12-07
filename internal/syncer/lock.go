@@ -59,6 +59,14 @@ func AcquireLock(homeDir string) (*Lock, error) {
 	return nil, ErrAlreadyRunning
 }
 
+func (l *Lock) Touch() error {
+	if l == nil || l.path == "" {
+		return nil
+	}
+	now := time.Now()
+	return os.Chtimes(l.path, now, now)
+}
+
 func (l *Lock) Release() {
 	if l == nil || l.path == "" {
 		return

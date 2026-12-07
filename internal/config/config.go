@@ -20,9 +20,11 @@ const (
 	DefaultBatchSize         = 40
 	DefaultLLMTimeoutS       = 60
 	DefaultSyncCooldownS     = 300
-	DefaultSyncMinMessages   = 6
+	DefaultSyncMinMessages   = 1
 	DefaultSyncIdleGraceS    = 120
+	DefaultSyncMaxWaitS      = 600
 	DefaultSyncMaxBatches    = 5
+	DefaultMaxMessageAgeDays = 14
 	DefaultDecisionTimeoutMS = 450
 	DefaultMaxCandidates     = 80
 	DefaultMinNoul           = 0.45
@@ -42,8 +44,11 @@ type Config struct {
 }
 
 type CollectorConfig struct {
-	Mode       string `json:"mode"` // auto | wake | hook
-	WakeDBPath string `json:"wake_db_path,omitempty"`
+	Mode               string `json:"mode"` // auto | wake | hook
+	WakeDBPath         string `json:"wake_db_path,omitempty"`
+	SkipSubagents      bool   `json:"skip_subagents"`
+	FinalAssistantOnly bool   `json:"final_assistant_only"`
+	MaxMessageAgeDays  int    `json:"max_message_age_days"`
 }
 
 type LLMConfig struct {
@@ -92,6 +97,7 @@ type SyncConfig struct {
 	CooldownSeconds  int  `json:"cooldown_seconds"`
 	MinNewMessages   int  `json:"min_new_messages"`
 	IdleGraceSeconds int  `json:"idle_grace_seconds"`
+	MaxWaitSeconds   int  `json:"max_wait_seconds"`
 	MaxBatchesPerRun int  `json:"max_batches_per_run"`
 }
 
@@ -99,8 +105,11 @@ func Default() Config {
 	return Config{
 		Version: 1,
 		Collector: CollectorConfig{
-			Mode:       "auto",
-			WakeDBPath: DetectDefaultWakeDB(),
+			Mode:               "auto",
+			WakeDBPath:         DetectDefaultWakeDB(),
+			SkipSubagents:      true,
+			FinalAssistantOnly: true,
+			MaxMessageAgeDays:  DefaultMaxMessageAgeDays,
 		},
 		LLM: LLMConfig{
 			Provider:  "openai",
@@ -139,6 +148,7 @@ func Default() Config {
 			CooldownSeconds:  DefaultSyncCooldownS,
 			MinNewMessages:   DefaultSyncMinMessages,
 			IdleGraceSeconds: DefaultSyncIdleGraceS,
+			MaxWaitSeconds:   DefaultSyncMaxWaitS,
 			MaxBatchesPerRun: DefaultSyncMaxBatches,
 		},
 	}
@@ -241,6 +251,9 @@ func (c *Config) Normalize() {
 	if c.Collector.WakeDBPath == "" {
 		c.Collector.WakeDBPath = DetectDefaultWakeDB()
 	}
+	if c.Collector.MaxMessageAgeDays < 0 {
+		c.Collector.MaxMessageAgeDays = DefaultMaxMessageAgeDays
+	}
 	if c.LLM.Provider == "" {
 		c.LLM.Provider = "openai"
 	}
@@ -295,7 +308,7 @@ func (c *Config) Normalize() {
 	if c.Injection.MinScore <= 0 {
 		c.Injection.MinScore = DefaultRecallMinScore
 	}
-	if c.Sync.CooldownSeconds <= 0 {
+	if c.Sync.CooldownSeconds < 0 {
 		c.Sync.CooldownSeconds = DefaultSyncCooldownS
 	}
 	if c.Sync.MinNewMessages <= 0 {
@@ -303,6 +316,9 @@ func (c *Config) Normalize() {
 	}
 	if c.Sync.IdleGraceSeconds < 0 {
 		c.Sync.IdleGraceSeconds = DefaultSyncIdleGraceS
+	}
+	if c.Sync.MaxWaitSeconds <= 0 {
+		c.Sync.MaxWaitSeconds = DefaultSyncMaxWaitS
 	}
 	if c.Sync.MaxBatchesPerRun <= 0 {
 		c.Sync.MaxBatchesPerRun = DefaultSyncMaxBatches
@@ -409,6 +425,24 @@ func (c *Config) SetKey(key, value string) error {
 		c.Collector.Mode = value
 	case "collector.wake_db_path":
 		c.Collector.WakeDBPath = value
+	case "collector.skip_subagents":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid collector.skip_subagents %q (expected true|false)", value)
+		}
+		c.Collector.SkipSubagents = b
+	case "collector.final_assistant_only":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid collector.final_assistant_only %q (expected true|false)", value)
+		}
+		c.Collector.FinalAssistantOnly = b
+	case "collector.max_message_age_days":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 || n > 365 {
+			return fmt.Errorf("invalid collector.max_message_age_days %q (expected integer 0..365)", value)
+		}
+		c.Collector.MaxMessageAgeDays = n
 	case "llm.provider":
 		if value != "openai" && value != "anthropic" && value != "gemini" && value != "ollama" && value != "none" {
 			return fmt.Errorf("invalid llm.provider %q (expected openai|anthropic|gemini|ollama|none)", value)
@@ -558,8 +592,8 @@ func (c *Config) SetKey(key, value string) error {
 		c.Sync.AutoTrigger = b
 	case "sync.cooldown_seconds":
 		n, err := strconv.Atoi(value)
-		if err != nil || n < 30 || n > 86400 {
-			return fmt.Errorf("invalid sync.cooldown_seconds %q (expected integer 30..86400)", value)
+		if err != nil || n < 0 || n > 86400 {
+			return fmt.Errorf("invalid sync.cooldown_seconds %q (expected integer 0..86400)", value)
 		}
 		c.Sync.CooldownSeconds = n
 	case "sync.min_new_messages":
@@ -574,6 +608,12 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid sync.idle_grace_seconds %q (expected integer 0..3600)", value)
 		}
 		c.Sync.IdleGraceSeconds = n
+	case "sync.max_wait_seconds":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 10 || n > 7200 {
+			return fmt.Errorf("invalid sync.max_wait_seconds %q (expected integer 10..7200)", value)
+		}
+		c.Sync.MaxWaitSeconds = n
 	case "sync.max_batches_per_run":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 1 || n > 50 {
@@ -609,8 +649,11 @@ func (c Config) SanitizedMap(homeDir string) map[string]any {
 	return map[string]any{
 		"version": c.Version,
 		"collector": map[string]any{
-			"mode":         c.Collector.Mode,
-			"wake_db_path": c.Collector.WakeDBPath,
+			"mode":                 c.Collector.Mode,
+			"wake_db_path":         c.Collector.WakeDBPath,
+			"skip_subagents":       c.Collector.SkipSubagents,
+			"final_assistant_only": c.Collector.FinalAssistantOnly,
+			"max_message_age_days": c.Collector.MaxMessageAgeDays,
 		},
 		"llm": map[string]any{
 			"provider":       c.LLM.Provider,

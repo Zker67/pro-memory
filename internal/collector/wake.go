@@ -12,6 +12,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 )
 
@@ -21,7 +22,18 @@ const (
 
 // WakeAdapter incrementally reads conversations from a local Wake SQLite index in strict read-only mode.
 type WakeAdapter struct {
-	DBPath string
+	DBPath        string
+	SkipSubagents bool
+	MaxAgeDays    int
+}
+
+// NewWakeAdapter constructs a WakeAdapter wired to CollectorConfig (all filtering thresholds configurable).
+func NewWakeAdapter(cfg config.CollectorConfig) WakeAdapter {
+	return WakeAdapter{
+		DBPath:        cfg.WakeDBPath,
+		SkipSubagents: cfg.SkipSubagents,
+		MaxAgeDays:    cfg.MaxMessageAgeDays,
+	}
 }
 
 func (w WakeAdapter) Available() bool {
@@ -86,20 +98,22 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`
+	extraWhere := w.subagentWhereClauses(db)
+	query := `
 		SELECT m.id, m.session_key, COALESCE(s.agent_id, ''), COALESCE(s.project_path, ''), COALESCE(m.role, 'user'), COALESCE(m.text, ''), COALESCE(m.ts, 0)
 		FROM messages m
 		LEFT JOIN sessions s ON s.key = m.session_key
-		WHERE m.id > ?
+		WHERE m.id > ?` + extraWhere + `
 		ORDER BY m.id ASC
-		LIMIT ?
-	`, lastID, limit)
+		LIMIT ?`
+	rows, err := db.Query(query, lastID, limit)
 	if err != nil {
 		return nil, lastID, fmt.Errorf("query wake messages: %w", err)
 	}
 	defer rows.Close()
 
 	nowSec := time.Now().Unix()
+	maxAgeSec := int64(w.MaxAgeDays) * 86400
 	var msgs []Message
 	maxID := lastID
 	for rows.Next() {
@@ -108,11 +122,8 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 		if err := rows.Scan(&id, &sessKey, &agentID, &projPath, &role, &text, &ts); err != nil {
 			return nil, maxID, err
 		}
-		if idleGraceSec > 0 && ts > 0 {
-			msgSec := ts
-			if msgSec >= 1_000_000_000_000 {
-				msgSec = msgSec / 1000
-			}
+		msgSec := normalizeWakeTS(ts)
+		if idleGraceSec > 0 && msgSec > 0 {
 			// Stop before scanning messages that are still inside the active grace window
 			// so watermark does not jump past ongoing conversations.
 			if nowSec-msgSec < int64(idleGraceSec) {
@@ -121,6 +132,10 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 		}
 		if id > maxID {
 			maxID = id
+		}
+		// Skip ancient re-indexed transcripts while advancing watermark so stale history is not replayed.
+		if maxAgeSec > 0 && msgSec > 0 && nowSec-msgSec > maxAgeSec {
+			continue
 		}
 		clean, ok := CleanForConsolidation(role, text)
 		if !ok {
@@ -142,6 +157,12 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 
 // CountNewSince quickly counts rows with id > cursor for background sync threshold checks.
 func (w WakeAdapter) CountNewSince(cursor string) (int64, error) {
+	return w.CountMatureSince(cursor, 0)
+}
+
+// CountMatureSince counts rows with id > cursor matching idleGraceSec, SkipSubagents, and MaxAgeDays
+// (matching FetchSinceWithGrace so catch-up checks never misfire on in-flight, subagent, or re-indexed ancient rows).
+func (w WakeAdapter) CountMatureSince(cursor string, idleGraceSec int) (int64, error) {
 	var lastID int64
 	if cursor != "" {
 		if parsed, err := strconv.ParseInt(cursor, 10, 64); err == nil && parsed > 0 {
@@ -153,9 +174,80 @@ func (w WakeAdapter) CountNewSince(cursor string) (int64, error) {
 		return 0, err
 	}
 	defer db.Close()
+
+	nowSec := time.Now().Unix()
+	var clauses []string
+	var args []any
+	clauses = append(clauses, "m.id > ?")
+	args = append(args, lastID)
+
+	if extra := strings.TrimSpace(w.subagentWhereClauses(db)); extra != "" {
+		clauses = append(clauses, strings.TrimPrefix(extra, "AND "))
+	}
+	if idleGraceSec > 0 {
+		cutoffSec := nowSec - int64(idleGraceSec)
+		cutoffMs := cutoffSec * 1000
+		clauses = append(clauses, `(COALESCE(m.ts, 0) <= 0 OR (m.ts >= 1000000000000 AND m.ts <= ?) OR (m.ts < 1000000000000 AND m.ts <= ?))`)
+		args = append(args, cutoffMs, cutoffSec)
+	}
+	if w.MaxAgeDays > 0 {
+		minSec := nowSec - int64(w.MaxAgeDays)*86400
+		minMs := minSec * 1000
+		clauses = append(clauses, `(COALESCE(m.ts, 0) <= 0 OR (m.ts >= 1000000000000 AND m.ts >= ?) OR (m.ts < 1000000000000 AND m.ts >= ?))`)
+		args = append(args, minMs, minSec)
+	}
+
+	query := `SELECT COUNT(*) FROM messages m LEFT JOIN sessions s ON s.key = m.session_key WHERE ` + strings.Join(clauses, " AND ")
 	var n int64
-	err = db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id > ?`, lastID).Scan(&n)
+	err = db.QueryRow(query, args...).Scan(&n)
 	return n, err
+}
+
+func normalizeWakeTS(ts int64) int64 {
+	if ts <= 0 {
+		return 0
+	}
+	if ts >= 1_000_000_000_000 {
+		return ts / 1000
+	}
+	return ts
+}
+
+func (w WakeAdapter) subagentWhereClauses(db *sql.DB) string {
+	if !w.SkipSubagents {
+		return ""
+	}
+	var b strings.Builder
+	if wakeHasColumn(db, "sessions", "spawned") {
+		b.WriteString(" AND COALESCE(s.spawned, 0) = 0")
+	}
+	if wakeHasColumn(db, "sessions", "parent_key") {
+		b.WriteString(" AND COALESCE(s.parent_key, '') = ''")
+	}
+	if wakeHasColumn(db, "messages", "sidechain_id") {
+		b.WriteString(" AND COALESCE(m.sidechain_id, '') = ''")
+	}
+	return b.String()
+}
+
+func wakeHasColumn(db *sql.DB, table, col string) bool {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err == nil {
+			if strings.EqualFold(name, col) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // LatestCursor returns the current maximum message id in wake.db (useful for bootstrapping without replaying ancient history).

@@ -10,7 +10,7 @@
 
 </div>
 
-> AI 接手前先读 [AGENTS.md](./AGENTS.md)；长期技术文档与接口契约见 [docs/README.md](./docs/README.md) 与 [docs/api.md](./docs/api.md)。
+> AI 接手前先读 [AGENTS.md](./AGENTS.md)；设计初衷见 [docs/architecture/design-principles.md](./docs/architecture/design-principles.md)，长期技术文档与接口契约见 [docs/README.md](./docs/README.md) 与 [docs/api.md](./docs/api.md)。
 
 ---
 
@@ -30,10 +30,10 @@
 | 能力 | 实现 |
 | --- | --- |
 | **多宿主 Hook 自动注入** | 原生支持 Claude Code、Codex、Antigravity、Gemini CLI；支持一键 `hooks install / uninstall / status`（改前自动 `.bak` 备份）。 |
-| **自动后台整理 + 防重入** | `Stop` Hook 内置冷却防抖（默认 5 分钟 / ≥6 条新消息）、`sync.lock` 防重入锁与无窗口异步派生；**未配置整理模型时 `<1ms` 静默短路跳过**。 |
+| **空闲防抖自动整理 + 启动补扫** | `Prompt`/`Stop` 刷新活跃标记，停聊满 `sync.idle_grace_seconds`（默认 120s，可配）由脱离窗口的短命后台进程一次性整理整段对话并退出（关窗口不中断，长会话由 `sync.max_wait_seconds` 默认 600s 兜底）；异常强关/重启由下次 `SessionStart` 自动异步补扫；**未配置整理模型时 `<1ms` 静默跳过**。 |
 | **双模式翻卡片（程序化 + Jev 决策模型）** | 默认 `local` 纯本地程序化翻卡片（零隐私出境、零费用）；可选开启 `decision` 模式接入 [TypeSafe Jev](https://docs.typesafe.ai/api/system-one)（单次 `POST /v1/systemone` 请求三合一完成 `noul` 门禁 + `choice` 全池排序 + `score` 截断），解决同义词召回盲区，超时/断网自动无缝降级回 `local`。 |
 | **保缓存 & 防重读** | `SessionStart` 仅注入静态头；`Prompt/PreInvocation` 支持 `injection.prompt_recall` 一键开关、英文技术词优先 + 中文虚词剥离分词、相关性门槛与会话级 `fact_id` 去重；注入块显式声明禁止重复手读 `.pro-memory/` 或 `.ai_memory/`。 |
-| **本地降噪省 Token** | 送进整理模型前自动过滤宿主 XML 系统包装帧、`tool` 输出与寒暄短句、折叠长代码块为 `[code block omitted]`，并设静默期窗口避免半截收割进行中的对话。 |
+| **本地降噪省 Token** | 送进整理模型前自动跳过 Wake 子代理/侧链流水账（`collector.skip_subagents`）、按会话把连续多条 `assistant` 过程播报折叠为每轮最终结论（`collector.final_assistant_only`）、剥离 IDE/宿主 XML 包裹块并保留用户正文、跳过陈年重索引回放（`collector.max_message_age_days`）、折叠长代码块为 `[code block omitted]`。 |
 | **双采集源（开源友好）** | 自动检测本机 `Wake` (`wake.db`) 只读增量采集；无 Wake 环境自动使用 `Stop/SessionEnd` Hook 队列兜底。 |
 | **跨机随行模式 (`repo`)** | 项目根目录存在 `.pro-memory/` 时自动识别；另一台机器 `git pull` 后按 SHA-256 增量合并进本机 FTS5，无变化 `<1ms` 跳过。 |
 | **安全边界** | 写入前自动剥离注入块防递归放大，自动脱敏常见 API Key / Bearer / 私钥；凭据仅通过环境变量引用。 |

@@ -229,3 +229,31 @@ func TestExtractQueryTokensColloquialChineseAndTechPriority(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotFileRollsBackupsUnderHomeDir(t *testing.T) {
+	home := t.TempDir()
+	notePath := filepath.Join(home, "memory", "global", "profile.md")
+
+	// Missing file is a no-op
+	if err := SnapshotFile(home, "global-profile", notePath, 3); err != nil {
+		t.Fatalf("snapshot missing file: %v", err)
+	}
+
+	// Create 5 sequential snapshots with maxKeep=3 -> only 3 newest remain
+	for i := 0; i < 5; i++ {
+		if _, err := WriteBoundedMarkdown(notePath, "# Global Profile\n- version", 25); err != nil {
+			t.Fatalf("write note: %v", err)
+		}
+		if err := SnapshotFile(home, "global-profile", notePath, 3); err != nil {
+			t.Fatalf("snapshot %d: %v", i, err)
+		}
+	}
+
+	entries, err := os.ReadDir(SnapshotsDir(home))
+	if err != nil {
+		t.Fatalf("read snapshots dir: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected rolling maxKeep=3 snapshots, got %d", len(entries))
+	}
+}

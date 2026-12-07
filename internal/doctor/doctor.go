@@ -52,7 +52,7 @@ func Run(homeDir string, cfg config.Config) Report {
 	}
 
 	// 3. Collector source check
-	wake := collector.WakeAdapter{DBPath: cfg.Collector.WakeDBPath}
+	wake := collector.NewWakeAdapter(cfg.Collector)
 	if wake.Available() {
 		if latest, err := wake.LatestCursor(); err == nil {
 			rep.Checks = append(rep.Checks, Check{

@@ -200,7 +200,7 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 	defer st.Close()
 
 	if *bootstrapWake {
-		wake := collector.WakeAdapter{DBPath: cfg.Collector.WakeDBPath}
+		wake := collector.NewWakeAdapter(cfg.Collector)
 		if wake.Available() {
 			latest, err := wake.LatestCursor()
 			if err != nil {
@@ -588,21 +588,25 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	dryRun := fs.Bool("dry-run", false, "Preview distillation without writing DB or advancing watermarks")
 	bootstrap := fs.Bool("bootstrap", false, "Move Wake watermark to latest message id without replaying history")
 	background := fs.Bool("background", false, "Background mode: silent exit if locked or LLM not configured")
+	waitIdle := fs.Bool("wait-idle", false, "Wait until conversation stays idle for idle-grace seconds before consolidating")
 	limit := fs.Int("limit", cfg.Limits.SyncBatchMessages, "Max messages per sync batch")
 	maxBatches := fs.Int("max-batches", cfg.Sync.MaxBatchesPerRun, "Max sequential batches per sync run")
 	idleGrace := fs.Int("idle-grace", -1, "Ignore messages newer than N seconds (default: config sync.idle_grace_seconds; 0 disables)")
+	maxWait := fs.Int("max-wait", -1, "Max wait seconds when --wait-idle is set (default: config sync.max_wait_seconds)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	var lock *syncer.Lock
 	if !*dryRun && !*bootstrap {
-		lock, err := syncer.AcquireLock(homeDir)
+		acquired, err := syncer.AcquireLock(homeDir)
 		if err != nil {
 			if errors.Is(err, syncer.ErrAlreadyRunning) && *background {
 				return nil
 			}
 			return err
 		}
+		lock = acquired
 		defer lock.Release()
 	}
 
@@ -612,7 +616,7 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	}
 	defer st.Close()
 
-	wake := collector.WakeAdapter{DBPath: cfg.Collector.WakeDBPath}
+	wake := collector.NewWakeAdapter(cfg.Collector)
 	if *bootstrap {
 		if !wake.Available() {
 			return fmt.Errorf("wake db not available at %s", cfg.Collector.WakeDBPath)
@@ -642,6 +646,10 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	if *idleGrace >= 0 {
 		graceSec = *idleGrace
 	}
+	maxWaitSec := cfg.Sync.MaxWaitSeconds
+	if *maxWait >= 0 {
+		maxWaitSec = *maxWait
+	}
 	batchesAllowed := *maxBatches
 	if batchesAllowed <= 0 || *dryRun {
 		batchesAllowed = 1
@@ -655,83 +663,156 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	useWake := *source == "wake" || (*source == "auto" && wake.Available())
 	useHookQueue := *source == "hook" || *source == "auto"
 
-	for batch := 0; batch < batchesAllowed; batch++ {
-		var msgs []collector.Message
-		var wakeMaxID int64
-		var queueIDs []int64
-		var prevWakeCursor string
+	maxCycles := 1
+	if *waitIdle && !*dryRun {
+		maxCycles = 3
+	}
+	minRequired := 1
+	if *background && cfg.Sync.MinNewMessages > 1 {
+		minRequired = cfg.Sync.MinNewMessages
+	}
 
-		if useWake {
-			prevWakeCursor, err = st.GetWatermark(collector.WakeSourceName)
-			if err != nil {
-				return err
-			}
-			wMsgs, maxID, err := wake.FetchSinceWithGrace(prevWakeCursor, *limit, graceSec)
-			if err != nil {
-				return err
-			}
-			msgs = append(msgs, wMsgs...)
-			wakeMaxID = maxID
+	readCooldownUntil := func() time.Time {
+		if !*background || cfg.Sync.CooldownSeconds <= 0 {
+			return time.Time{}
+		}
+		lastStr, wErr := st.GetWatermark(hook.LastSyncWatermarkKey)
+		if wErr != nil || lastStr == "" {
+			return time.Time{}
+		}
+		lastTs, pErr := strconv.ParseInt(lastStr, 10, 64)
+		if pErr != nil || lastTs <= 0 {
+			return time.Time{}
+		}
+		return time.Unix(lastTs, 0).Add(time.Duration(cfg.Sync.CooldownSeconds) * time.Second)
+	}
+
+	if !*waitIdle && *background {
+		if cdUntil := readCooldownUntil(); !cdUntil.IsZero() && time.Now().Before(cdUntil) {
+			return nil
+		}
+	}
+
+	for cycle := 0; cycle < maxCycles; cycle++ {
+		if *waitIdle && !*dryRun {
+			syncer.WaitForIdle(syncer.IdleWaitOptions{
+				IdleGrace:     time.Duration(graceSec) * time.Second,
+				MaxWait:       time.Duration(maxWaitSec) * time.Second,
+				CooldownUntil: readCooldownUntil(),
+				LastActivity:  func() (time.Time, bool) { return syncer.LastActivityTime(homeDir) },
+				OnTick: func() {
+					if lock != nil {
+						_ = lock.Touch()
+					}
+				},
+			})
 		}
 
-		if useHookQueue {
-			qMsgs, qIDs, err := collector.FetchFromHookQueue(st, *limit)
-			if err != nil {
-				return err
-			}
-			msgs = append(msgs, qMsgs...)
-			queueIDs = qIDs
-		}
+		cycleStart := time.Now()
+		for batch := 0; batch < batchesAllowed; batch++ {
+			var msgs []collector.Message
+			var wakeMaxID int64
+			var queueIDs []int64
+			var prevWakeCursor string
 
-		// Even if all raw messages were filtered out as noise, advance watermark/queue so they aren't re-scanned.
-		wakeMoved := useWake && wakeMaxID > 0 && strconv.FormatInt(wakeMaxID, 10) != prevWakeCursor
-		if len(msgs) == 0 {
+			if useWake {
+				prevWakeCursor, err = st.GetWatermark(collector.WakeSourceName)
+				if err != nil {
+					return err
+				}
+				rawLimit := *limit
+				if cfg.Collector.FinalAssistantOnly {
+					rawLimit = *limit * 5
+					if rawLimit > 400 {
+						rawLimit = 400
+					}
+				}
+				wMsgs, maxID, err := wake.FetchSinceWithGrace(prevWakeCursor, rawLimit, graceSec)
+				if err != nil {
+					return err
+				}
+				msgs = append(msgs, wMsgs...)
+				wakeMaxID = maxID
+			}
+
+			if useHookQueue {
+				qMsgs, qIDs, err := collector.FetchFromHookQueueWithGrace(st, *limit, graceSec)
+				if err != nil {
+					return err
+				}
+				msgs = append(msgs, qMsgs...)
+				queueIDs = qIDs
+			}
+
+			if cfg.Collector.FinalAssistantOnly && len(msgs) > 1 {
+				msgs = collector.CollapseConsecutiveAssistant(msgs)
+			}
+
+			// Even if all raw messages were filtered out as noise, advance watermark/queue so they aren't re-scanned.
+			// Do NOT advance last_sync_at on empty/noise-only passes so cooldown is never burned without an LLM run.
+			wakeMoved := useWake && wakeMaxID > 0 && strconv.FormatInt(wakeMaxID, 10) != prevWakeCursor
+			if len(msgs) == 0 {
+				if !*dryRun {
+					if wakeMoved {
+						_ = st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(wakeMaxID, 10))
+						lastWakeMax = wakeMaxID
+					}
+					if len(queueIDs) > 0 {
+						_ = st.MarkCapturesProcessed(queueIDs)
+						totalQueueDrained += len(queueIDs)
+					}
+				}
+				if !wakeMoved && len(queueIDs) == 0 {
+					break
+				}
+				continue
+			}
+
+			if batch == 0 && len(msgs) < minRequired {
+				break
+			}
+
+			grouped := collector.GroupByProject(msgs)
+			ctx := context.Background()
+			for _, group := range grouped {
+				proj := group[0].Project
+				_, sum, err := cons.ConsolidateMessages(ctx, proj, group, *dryRun)
+				if err != nil {
+					return fmt.Errorf("consolidate project %s: %w", proj.Name, err)
+				}
+				allSummaries = append(allSummaries, sum)
+				if lock != nil {
+					_ = lock.Touch()
+				}
+			}
+
+			totalMsgs += len(msgs)
 			if !*dryRun {
 				if wakeMoved {
-					_ = st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(wakeMaxID, 10))
+					if err := st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(wakeMaxID, 10)); err != nil {
+						return err
+					}
 					lastWakeMax = wakeMaxID
 				}
 				if len(queueIDs) > 0 {
-					_ = st.MarkCapturesProcessed(queueIDs)
+					if err := st.MarkCapturesProcessed(queueIDs); err != nil {
+						return err
+					}
 					totalQueueDrained += len(queueIDs)
 				}
+				_ = st.SetWatermark(hook.LastSyncWatermarkKey, strconv.FormatInt(time.Now().Unix(), 10))
 			}
-			if !wakeMoved && len(queueIDs) == 0 {
+			if *dryRun {
 				break
 			}
-			continue
 		}
 
-		grouped := collector.GroupByProject(msgs)
-		ctx := context.Background()
-		for _, group := range grouped {
-			proj := group[0].Project
-			_, sum, err := cons.ConsolidateMessages(ctx, proj, group, *dryRun)
-			if err != nil {
-				return fmt.Errorf("consolidate project %s: %w", proj.Name, err)
+		if *waitIdle && !*dryRun {
+			if lastAct, ok := syncer.LastActivityTime(homeDir); ok && lastAct.After(cycleStart) {
+				continue
 			}
-			allSummaries = append(allSummaries, sum)
 		}
-
-		totalMsgs += len(msgs)
-		if !*dryRun {
-			if wakeMoved {
-				if err := st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(wakeMaxID, 10)); err != nil {
-					return err
-				}
-				lastWakeMax = wakeMaxID
-			}
-			if len(queueIDs) > 0 {
-				if err := st.MarkCapturesProcessed(queueIDs); err != nil {
-					return err
-				}
-				totalQueueDrained += len(queueIDs)
-			}
-			_ = st.SetWatermark(hook.LastSyncWatermarkKey, strconv.FormatInt(time.Now().Unix(), 10))
-		}
-		if *dryRun {
-			break
-		}
+		break
 	}
 
 	if *background {

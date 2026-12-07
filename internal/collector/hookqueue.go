@@ -9,7 +9,13 @@ const HookQueueSourceName = "hook-queue"
 
 // FetchFromHookQueue converts pending capture_queue entries into normalized messages.
 func FetchFromHookQueue(st *store.Store, limit int) ([]Message, []int64, error) {
-	events, err := st.PopPendingCaptures(limit)
+	return FetchFromHookQueueWithGrace(st, limit, 0)
+}
+
+// FetchFromHookQueueWithGrace converts mature pending capture_queue entries older than idleGraceSec
+// into normalized messages, matching WakeAdapter's idle grace semantics.
+func FetchFromHookQueueWithGrace(st *store.Store, limit int, idleGraceSec int) ([]Message, []int64, error) {
+	events, err := st.PopPendingCapturesWithGrace(limit, idleGraceSec)
 	if err != nil {
 		return nil, nil, err
 	}

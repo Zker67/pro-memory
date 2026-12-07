@@ -33,4 +33,25 @@ func TestCleanForConsolidation(t *testing.T) {
 	if !strings.Contains(cleaned, "8080") {
 		t.Fatalf("expected decision text to be preserved, got: %s", cleaned)
 	}
+
+	// Paired IDE/host wrappers prepended to a real user prompt must be stripped while preserving the real question.
+	ideWrapped := "<ide_opened_file>The user opened /src/app.go</ide_opened_file>\n<ide_selection>func main(){}</ide_selection>\n请把测试环境端口固定在 3020"
+	cleanedIDE, ok := CleanForConsolidation("user", ideWrapped)
+	if !ok {
+		t.Fatalf("expected real user prompt after IDE XML wrappers to be preserved")
+	}
+	if strings.Contains(cleanedIDE, "ide_opened_file") || strings.Contains(cleanedIDE, "ide_selection") {
+		t.Fatalf("expected IDE XML wrappers to be stripped, got: %s", cleanedIDE)
+	}
+	if !strings.Contains(cleanedIDE, "3020") {
+		t.Fatalf("expected trailing user prompt to survive, got: %s", cleanedIDE)
+	}
+
+	// Standalone command stdout / task notifications must be dropped completely.
+	if _, ok := CleanForConsolidation("user", "<local-command-stdout>Set model to sonnet</local-command-stdout>"); ok {
+		t.Fatalf("expected standalone local-command-stdout to be skipped")
+	}
+	if _, ok := CleanForConsolidation("user", "<task-notification><status>completed</status></task-notification>"); ok {
+		t.Fatalf("expected standalone task-notification to be skipped")
+	}
 }
