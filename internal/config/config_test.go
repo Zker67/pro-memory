@@ -48,4 +48,10 @@ func TestSyncConfigDefaultsAndSetKey(t *testing.T) {
 	if err := cfg.SetKey("collector.max_message_age_days", "30"); err != nil || cfg.Collector.MaxMessageAgeDays != 30 {
 		t.Fatalf("set collector.max_message_age_days failed: %v", err)
 	}
+	if cfg.Recall.TimeoutMS != DefaultDecisionTimeoutMS || DefaultDecisionTimeoutMS != 1500 {
+		t.Fatalf("expected default recall.timeout_ms=1500, got cfg=%d const=%d", cfg.Recall.TimeoutMS, DefaultDecisionTimeoutMS)
+	}
+	if cfg.Recall.MinNoul != DefaultMinNoul || DefaultMinNoul != 0.55 {
+		t.Fatalf("expected default recall.min_noul=0.55, got cfg=%.2f const=%.2f", cfg.Recall.MinNoul, DefaultMinNoul)
+	}
 }

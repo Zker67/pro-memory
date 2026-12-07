@@ -88,45 +88,58 @@ func TestHubDirectoryJevSemanticRoutingAndHookTagging(t *testing.T) {
 	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: chatID.Key, Name: chatID.Name, Root: chatID.Root, Role: project.RoleProject, ParentKey: hubID.Key, Summary: "Internal team chat platform"})
 	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: otherID.Key, Name: otherID.Name, Root: otherID.Root, Role: project.RoleProject, ParentKey: hubID.Key, Summary: "Steam game showcase site"})
 
-	chatFact, _ := st.AddFact(store.Fact{Scope: store.ScopeProject, ProjectKey: chatID.Key, Category: "decision", Content: "Chat platform backend runs on port 20041 with PostgreSQL", Tags: "port,deploy"})
+	_, _ = st.AddFact(store.Fact{Scope: store.ScopeProject, ProjectKey: chatID.Key, Category: "decision", Content: "Chat platform backend runs on port 20041 with PostgreSQL", Tags: "port,deploy"})
 	_, _ = st.AddFact(store.Fact{Scope: store.ScopeProject, ProjectKey: otherID.Key, Category: "decision", Content: "Steam showcase uses static export", Tags: "build"})
 
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := atomic.AddInt32(&calls, 1)
+		atomic.AddInt32(&calls, 1)
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		questions, _ := body["questions"].(map[string]any)
+		stateMap, _ := body["state"].(map[string]any)
 		w.Header().Set("Content-Type", "application/json")
+
 		if _, isRoute := questions["needs_project"]; isRoute {
+			answers := map[string]any{
+				"needs_project": map[string]any{"type": "noul", "noul": 0.92},
+			}
+			if projs, ok := stateMap["projects"].(map[string]any); ok {
+				for shortID, raw := range projs {
+					pm, _ := raw.(map[string]any)
+					name, _ := pm["name"].(string)
+					score := 0.04
+					if name == "4-qa-agent" {
+						score = 0.89
+					}
+					answers["fit::"+shortID] = map[string]any{"type": "noul", "noul": score}
+				}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"model": "jev-latest",
-				"answers": map[string]any{
-					"needs_project": map[string]any{"type": "noul", "noul": 0.92},
-					"target_project": map[string]any{
-						"type": "choice",
-						"probabilities": map[string]float64{
-							chatID.Key:  0.88,
-							otherID.Key: 0.05,
-						},
-					},
-					"how_many": map[string]any{"type": "score", "score": 1.0},
-				},
+				"model":   "jev-latest",
+				"answers": answers,
 			})
 			return
 		}
-		// Second call: card recall
-		_ = n
+
+		// Second call: card recall via parallel fit::Mxx Noul
+		answers := map[string]any{
+			"needs_memory": map[string]any{"type": "noul", "noul": 0.95},
+		}
+		if cands, ok := stateMap["candidates"].(map[string]any); ok {
+			for shortID, raw := range cands {
+				cm, _ := raw.(map[string]any)
+				content, _ := cm["content"].(string)
+				score := 0.06
+				if strings.Contains(content, "20041") {
+					score = 0.93
+				}
+				answers["fit::"+shortID] = map[string]any{"type": "noul", "noul": score}
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"model": "jev-latest",
-			"answers": map[string]any{
-				"needs_memory": map[string]any{"type": "noul", "noul": 0.95},
-				"rank": map[string]any{
-					"type":          "choice",
-					"probabilities": map[string]float64{chatFact.ID: 0.91},
-				},
-				"how_many": map[string]any{"type": "score", "score": 1.0},
-			},
+			"model":   "jev-latest",
+			"answers": answers,
 		})
 	}))
 	defer srv.Close()

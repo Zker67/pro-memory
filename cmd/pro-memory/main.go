@@ -375,13 +375,14 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 	limit := fs.Int("limit", cfg.Injection.RecallLimit, "Max results")
 	mode := fs.String("mode", "", "Override recall mode: local|decision (defaults to config recall.mode)")
 	crossProj := fs.String("cross-project", "", "Override cross-project routing: true|false")
+	explain := fs.Bool("explain", false, "Print decision strategy, candidate scores, routing details, and latency")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlagsBeforePositional(args, map[string]bool{"explain": true, "json": true})); err != nil {
 		return err
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
-		return errors.New("usage: pro-memory search [--project <dir>] [--limit N] [--mode local|decision] [--cross-project true|false] <query>")
+		return errors.New("usage: pro-memory search [--project <dir>] [--limit N] [--mode local|decision] [--cross-project true|false] [--explain] <query>")
 	}
 	cwd := *projDir
 	if cwd == "" {
@@ -424,6 +425,9 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 	}
 	if len(res.Facts) == 0 && len(res.ReferenceHints) == 0 {
 		fmt.Printf("No matching memories found (mode=%s).\n", res.ModeUsed)
+		if *explain {
+			printSearchExplain(res, searchCfg.Recall.MinNoul)
+		}
 		return nil
 	}
 	fmt.Printf("# Recall mode: %s", res.ModeUsed)
@@ -456,7 +460,50 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 			fmt.Printf("[ref-project:%s | %s] path=%s\n", rp.Name, rp.Role, rp.Root)
 		}
 	}
+	if *explain {
+		printSearchExplain(res, searchCfg.Recall.MinNoul)
+	}
 	return nil
+}
+
+func printSearchExplain(res recall.Result, minNoul float64) {
+	fmt.Println()
+	fmt.Println("# Decision Explain")
+	if res.FallbackErr != "" {
+		fmt.Printf("- fallback_reason: %s\n", res.FallbackErr)
+	}
+	if res.Trace == nil {
+		return
+	}
+	tr := res.Trace
+	fmt.Printf("- strategy=%s passes=%d pool=%d hybrid_lexical_hits=%d elapsed=%dms",
+		tr.Strategy, tr.Passes, tr.PoolSize, tr.HybridLexicalHits, tr.ElapsedMS)
+	if tr.RouteElapsedMS > 0 || res.RouteSource != "" {
+		fmt.Printf(" route_source=%s route_elapsed=%dms", res.RouteSource, tr.RouteElapsedMS)
+		if tr.RouteNoul > 0 {
+			fmt.Printf(" route_noul=%.2f", tr.RouteNoul)
+		}
+	}
+	fmt.Println()
+	if res.DecisionNoul > 0 || res.ModeUsed == "decision" {
+		fmt.Printf("- needs_memory_noul=%.2f (min_noul=%.2f)\n", res.DecisionNoul, minNoul)
+	}
+	if len(tr.Candidates) > 0 {
+		fmt.Println("- top_candidates:")
+		for _, c := range tr.Candidates {
+			mark := " "
+			if c.Selected {
+				mark = "*"
+			}
+			if c.ChoiceProb > 0 && c.FitNoul > 0 {
+				fmt.Printf("  %s [%s/%s] (%s/%s) fit=%.2f choice=%.2f %s\n", mark, c.ShortID, c.ID, c.Scope, c.Category, c.FitNoul, c.ChoiceProb, c.Preview)
+			} else if c.FitNoul > 0 || tr.Strategy == "direct_noul" || tr.Strategy == "single_candidate" {
+				fmt.Printf("  %s [%s/%s] (%s/%s) fit=%.2f %s\n", mark, c.ShortID, c.ID, c.Scope, c.Category, c.FitNoul, c.Preview)
+			} else {
+				fmt.Printf("  %s [%s/%s] (%s/%s) choice=%.2f %s\n", mark, c.ShortID, c.ID, c.Scope, c.Category, c.ChoiceProb, c.Preview)
+			}
+		}
+	}
 }
 
 func cmdList(homeDir string, args []string) error {

@@ -267,9 +267,44 @@ func (s *Store) ListChildProjects(hubKey string, onlyWritable bool) ([]ProjectRe
 	return out, nil
 }
 
+// ProjectMatch carries a locally matched project along with whether the matched term
+// is distinctive enough to bypass semantic confirmation in decision mode.
+type ProjectMatch struct {
+	Record         ProjectRecord
+	Score          float64
+	MatchedTerm    string
+	HighConfidence bool
+}
+
+// ambiguousProjectTerms lists common technical nouns that often appear in ordinary coding prompts
+// even when the user is NOT referencing a similarly named repository.
+var ambiguousProjectTerms = map[string]bool{
+	"api": true, "app": true, "bot": true, "chat": true, "cli": true,
+	"web": true, "doc": true, "docs": true, "test": true, "sync": true,
+	"core": true, "data": true, "auth": true, "note": true, "notes": true,
+	"tool": true, "tools": true, "agent": true, "admin": true, "proxy": true,
+	"client": true, "server": true, "config": true, "memory": true, "search": true,
+	"router": true, "deploy": true, "docker": true, "script": true, "scripts": true,
+	"system": true, "window": true, "editor": true, "widget": true, "notion": true,
+	"github": true, "python": true, "golang": true, "react": true, "tauri": true,
+}
+
 // MatchProjectsInText performs deterministic, fast local matching of active registered projects
 // against user text using project_key, name, and aliases (word-boundary safe for ASCII, >=2 runes for CJK).
 func (s *Store) MatchProjectsInText(text, excludeKey string, limit int) ([]ProjectRecord, error) {
+	scored, err := s.MatchProjectsInTextScored(text, excludeKey, limit)
+	if err != nil || len(scored) == 0 {
+		return nil, err
+	}
+	out := make([]ProjectRecord, 0, len(scored))
+	for _, m := range scored {
+		out = append(out, m.Record)
+	}
+	return out, nil
+}
+
+// MatchProjectsInTextScored returns locally matched active projects with match scores and confidence flags.
+func (s *Store) MatchProjectsInTextScored(text, excludeKey string, limit int) ([]ProjectMatch, error) {
 	if limit <= 0 {
 		limit = 2
 	}
@@ -283,26 +318,31 @@ func (s *Store) MatchProjectsInText(text, excludeKey string, limit int) ([]Proje
 	}
 
 	lowerText := strings.ToLower(clean)
-	type scoredProj struct {
-		rec   ProjectRecord
-		score float64
-	}
-	var matches []scoredProj
+	var matches []ProjectMatch
 
 	for _, rec := range all {
 		if rec.Key == excludeKey {
 			continue
 		}
 		best := 0.0
+		bestTerm := ""
+		highConf := false
+
 		if strings.Contains(lowerText, strings.ToLower(rec.Key)) {
 			best = 10.0
+			bestTerm = rec.Key
+			highConf = true
 		}
-		if s := matchTermScore(lowerText, rec.Name); s > best {
+		if s, hc := matchTermScoreConfidence(lowerText, rec.Name); s > best || (s == best && hc && !highConf) {
 			best = s
+			bestTerm = strings.TrimSpace(rec.Name)
+			highConf = hc
 		}
 		for _, alias := range strings.Split(rec.Aliases, ",") {
-			if s := matchTermScore(lowerText, alias); s > best {
+			if s, hc := matchTermScoreConfidence(lowerText, alias); s > best || (s == best && hc && !highConf) {
 				best = s
+				bestTerm = strings.TrimSpace(alias)
+				highConf = hc
 			}
 		}
 		if best <= 0 {
@@ -312,47 +352,54 @@ func (s *Store) MatchProjectsInText(text, excludeKey string, limit int) ([]Proje
 		if rec.Role == project.RoleProject {
 			best += 0.2
 		}
-		matches = append(matches, scoredProj{rec: rec, score: best})
+		matches = append(matches, ProjectMatch{
+			Record:         rec,
+			Score:          best,
+			MatchedTerm:    bestTerm,
+			HighConfidence: highConf,
+		})
 	}
 	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].score != matches[j].score {
-			return matches[i].score > matches[j].score
+		if matches[i].HighConfidence != matches[j].HighConfidence {
+			return matches[i].HighConfidence
 		}
-		return matches[i].rec.UpdatedAt > matches[j].rec.UpdatedAt
+		if matches[i].Score != matches[j].Score {
+			return matches[i].Score > matches[j].Score
+		}
+		return matches[i].Record.UpdatedAt > matches[j].Record.UpdatedAt
 	})
 	if len(matches) > limit {
 		matches = matches[:limit]
 	}
-	out := make([]ProjectRecord, 0, len(matches))
-	for _, m := range matches {
-		out = append(out, m.rec)
-	}
-	return out, nil
+	return matches, nil
 }
 
-func matchTermScore(lowerText, rawTerm string) float64 {
+func matchTermScoreConfidence(lowerText, rawTerm string) (float64, bool) {
 	term := strings.ToLower(strings.TrimSpace(rawTerm))
 	if term == "" {
-		return 0
+		return 0, false
 	}
 	runes := []rune(term)
 	if len(runes) < 2 {
-		return 0
+		return 0, false
 	}
 	if isASCIIIdentifier(term) {
 		if len(term) < 3 {
-			return 0
+			return 0, false
 		}
 		if containsWordBoundary(lowerText, term) {
-			return 5.0 + float64(len(term))*0.05
+			score := 5.0 + float64(len(term))*0.05
+			hasSeparator := strings.ContainsAny(term, "-_/.")
+			highConf := !ambiguousProjectTerms[term] && (hasSeparator || len(term) >= 6)
+			return score, highConf
 		}
-		return 0
+		return 0, false
 	}
-	// CJK / mixed term: require >= 2 runes direct containment.
+	// CJK / mixed term: require >= 2 runes direct containment; >= 3 runes counts as high-confidence.
 	if strings.Contains(lowerText, term) {
-		return 6.0 + float64(len(runes))*0.1
+		return 6.0 + float64(len(runes))*0.1, len(runes) >= 3
 	}
-	return 0
+	return 0, false
 }
 
 func isASCIIIdentifier(s string) bool {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strings"
 
@@ -12,6 +11,8 @@ import (
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
 )
+
+const routeTwoStageShortlistMax = 6
 
 // RouteResult describes which external projects (if any) are relevant to the current prompt.
 type RouteResult struct {
@@ -22,7 +23,8 @@ type RouteResult struct {
 }
 
 // RouteProjects determines whether the current prompt refers to one or more other registered projects.
-// Fast path: local project name/alias match (0 extra network latency).
+// Fast path: high-confidence local key/name/alias match (0 extra network latency).
+// Ambiguous short-term local hits in decision mode are passed as hints to Jev instead of blind short-circuiting.
 // Semantic path: Jev decision-model routing over the active project registry (always enabled in hub dirs when decision mode is active).
 func (e *Engine) RouteProjects(ctx context.Context, currentProjectKey, query, modeOverride string) RouteResult {
 	if !e.cfg.Recall.CrossProject {
@@ -46,29 +48,65 @@ func (e *Engine) RouteProjects(ctx context.Context, currentProjectKey, query, mo
 	}
 	isHub := hasCur && curRec.Role == project.RoleHub
 
-	// Step 1: Zero-latency local match on exact key / project name / aliases.
-	if localMatches, err := e.store.MatchProjectsInText(query, currentProjectKey, limit); err == nil && len(localMatches) > 0 {
-		return RouteResult{
-			Targets:      localMatches,
-			Source:       "local",
-			CurrentIsHub: isHub,
-		}
-	}
-
-	// Step 2: Optional Jev semantic routing over registered projects.
 	mode := e.cfg.Recall.Mode
 	if modeOverride == "local" || modeOverride == "decision" {
 		mode = modeOverride
 	}
+
+	// Step 1: Zero-latency local match on key / project name / aliases.
+	var weakHintKeys map[string]bool
+	if localScored, err := e.store.MatchProjectsInTextScored(query, currentProjectKey, limit); err == nil && len(localScored) > 0 {
+		var highTargets []store.ProjectRecord
+		var allTargets []store.ProjectRecord
+		for _, m := range localScored {
+			allTargets = append(allTargets, m.Record)
+			if m.HighConfidence {
+				highTargets = append(highTargets, m.Record)
+			} else {
+				if weakHintKeys == nil {
+					weakHintKeys = make(map[string]bool)
+				}
+				weakHintKeys[m.Record.Key] = true
+			}
+		}
+		// High-confidence distinctive matches always take the 0ms fast path.
+		if len(highTargets) > 0 {
+			return RouteResult{
+				Targets:      highTargets,
+				Source:       "local",
+				CurrentIsHub: isHub,
+			}
+		}
+		// In local mode (or when decision API key is absent), fall back to all local matches.
+		if mode != "decision" {
+			return RouteResult{
+				Targets:      allTargets,
+				Source:       "local",
+				CurrentIsHub: isHub,
+			}
+		}
+		apiKey, _ := e.cfg.ResolveRecallAPIKey(e.homeDir)
+		if apiKey == "" {
+			return RouteResult{
+				Targets:      allTargets,
+				Source:       "local",
+				CurrentIsHub: isHub,
+			}
+		}
+		// In decision mode with an API key, let Jev confirm ambiguous short-term local hits
+		// (e.g., repo named "api" or "notion" appearing in an unrelated coding prompt).
+	}
+
+	// Step 2: Optional Jev semantic routing over registered projects.
 	if mode != "decision" {
 		return RouteResult{Source: "none", CurrentIsHub: isHub}
 	}
-	allowJevRoute := (isHub && e.cfg.Recall.HubRouteAll) || (!isHub && e.cfg.Recall.ProjectJevRoute)
-	if !allowJevRoute {
+	fullSemanticRoute := (isHub && e.cfg.Recall.HubRouteAll) || (!isHub && e.cfg.Recall.ProjectJevRoute)
+	if !fullSemanticRoute && len(weakHintKeys) == 0 {
 		return RouteResult{Source: "none", CurrentIsHub: isHub}
 	}
 
-	targets, noul, err := e.routeProjectsWithJev(ctx, curRec, hasCur, currentProjectKey, query, limit)
+	targets, noul, err := e.routeProjectsWithJev(ctx, curRec, hasCur, currentProjectKey, query, limit, weakHintKeys, !fullSemanticRoute)
 	if err != nil || len(targets) == 0 {
 		return RouteResult{Source: "none", CurrentIsHub: isHub, RouteNoul: noul}
 	}
@@ -80,126 +118,277 @@ func (e *Engine) RouteProjects(ctx context.Context, currentProjectKey, query, mo
 	}
 }
 
-func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectRecord, hasCur bool, currentProjectKey, query string, limit int) ([]store.ProjectRecord, float64, error) {
+type projectCandidateState struct {
+	Name           string `json:"name"`
+	Role           string `json:"role"`
+	Aliases        string `json:"aliases,omitempty"`
+	Summary        string `json:"summary,omitempty"`
+	LocalMatchHint bool   `json:"local_match_hint,omitempty"`
+}
+
+type projectCandidateEntry struct {
+	ShortID string
+	Rec     store.ProjectRecord
+	Hint    bool
+}
+
+func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectRecord, hasCur bool, currentProjectKey, query string, limit int, weakHintKeys map[string]bool, hintsOnly bool) ([]store.ProjectRecord, float64, error) {
 	apiKey, _ := e.cfg.ResolveRecallAPIKey(e.homeDir)
 	if apiKey == "" {
 		return nil, 0, errors.New("missing recall API key")
 	}
 
-	candidates, err := e.buildRoutingProjectPool(curRec, hasCur, currentProjectKey, 120)
+	candidates, err := e.buildRoutingProjectPool(curRec, hasCur, currentProjectKey, 120, weakHintKeys, hintsOnly)
 	if err != nil || len(candidates) == 0 {
 		return nil, 0, err
 	}
 
-	var stateBuf strings.Builder
-	if hasCur {
-		fmt.Fprintf(&stateBuf, "Current workspace directory: %s (role=%s)\n", curRec.Name, curRec.Role)
-	}
-	stateBuf.WriteString("User prompt:\n")
-	stateBuf.WriteString(strings.TrimSpace(query))
-	stateBuf.WriteString("\n\nRegistered projects:\n")
-
-	byKey := make(map[string]store.ProjectRecord, len(candidates))
-	choiceCriteria := make(map[string]string, len(candidates))
-	for _, p := range candidates {
-		byKey[p.Key] = p
-		desc := formatProjectChoiceLabel(p)
-		choiceCriteria[p.Key] = desc
-		fmt.Fprintf(&stateBuf, "- [%s] %s\n", p.Key, desc)
+	entries := make([]projectCandidateEntry, 0, len(candidates))
+	for i, p := range candidates {
+		entries = append(entries, projectCandidateEntry{
+			ShortID: formatShortID("P", i+1),
+			Rec:     p,
+			Hint:    weakHintKeys[p.Key],
+		})
 	}
 
-	noulInstr := "Is the user's prompt targeting, dispatching work for, or asking to reference one or more of the listed registered projects?"
-	if hasCur && curRec.Role == project.RoleHub {
-		noulInstr = "The user is working inside a multi-project workspace hub. Does this prompt refer to or target one or more specific subprojects or reference repositories listed below?"
+	minNoul := e.cfg.Recall.MinNoul
+	if minNoul <= 0 || minNoul >= 1 {
+		minNoul = config.DefaultMinNoul
 	}
 
-	questions := map[string]any{
-		"needs_project": map[string]any{
-			"type":         "noul",
-			"instructions": noulInstr,
-			"criteria": map[string]string{
-				"true":  "The prompt clearly refers to, targets, or asks to reference at least one listed project.",
-				"false": "The prompt is general or only about the current workspace itself, not any listed project.",
+	needsQ := buildNeedsProjectQuestion(curRec, hasCur)
+
+	// Strategy A: Pool <= 24 -> single round-trip with `needs_project` + parallel `fit::Pxx` Noul per project.
+	if len(entries) <= directNoulPoolCap {
+		state := buildProjectRouteState(curRec, hasCur, query, entries)
+		questions := map[string]any{
+			"needs_project": needsQ,
+		}
+		for _, ent := range entries {
+			questions["fit::"+ent.ShortID] = buildProjectFitNoulQuestion(ent.ShortID)
+		}
+		payload := map[string]any{
+			"model":     e.cfg.Recall.Model,
+			"state":     state,
+			"questions": questions,
+		}
+		resp, err := e.callSystemOne(ctx, apiKey, payload)
+		if err != nil {
+			return nil, 0, err
+		}
+		needsAns, ok := resp.Answers["needs_project"]
+		if !ok {
+			return nil, 0, errors.New("jev route response missing needs_project")
+		}
+		if needsAns.Noul < minNoul {
+			return nil, needsAns.Noul, nil
+		}
+
+		type scored struct {
+			rec     store.ProjectRecord
+			fitNoul float64
+		}
+		ranked := make([]scored, 0, len(entries))
+		for _, ent := range entries {
+			fit := lookupAnswerNoul(resp.Answers, "fit::"+ent.ShortID, ent.Rec.Key)
+			ranked = append(ranked, scored{rec: ent.Rec, fitNoul: fit})
+		}
+		sort.Slice(ranked, func(i, j int) bool {
+			if ranked[i].fitNoul != ranked[j].fitNoul {
+				return ranked[i].fitNoul > ranked[j].fitNoul
+			}
+			return ranked[i].rec.UpdatedAt > ranked[j].rec.UpdatedAt
+		})
+
+		var out []store.ProjectRecord
+		for _, item := range ranked {
+			if item.fitNoul < minNoul {
+				break
+			}
+			out = append(out, item.rec)
+			if len(out) >= limit {
+				break
+			}
+		}
+		return out, needsAns.Noul, nil
+	}
+
+	// Strategy B: Large project registry (> 24) -> Pass 1 Choice with null criteria + Pass 2 parallel Noul verification.
+	statePass1 := buildProjectRouteState(curRec, hasCur, query, entries)
+	choiceCriteria := make(map[string]any, len(entries))
+	for _, ent := range entries {
+		choiceCriteria[ent.ShortID] = nil
+	}
+	payload1 := map[string]any{
+		"model": e.cfg.Recall.Model,
+		"state": statePass1,
+		"questions": map[string]any{
+			"needs_project": needsQ,
+			"target_project": map[string]any{
+				"type":         "choice",
+				"instructions": "Which registered project in `projects` is most directly targeted or referenced by `user_prompt`?",
+				"criteria":     choiceCriteria,
 			},
 		},
 	}
-
-	if len(candidates) >= 2 {
-		questions["target_project"] = map[string]any{
-			"type":         "choice",
-			"instructions": "Which registered project is most directly targeted or referenced by the user prompt?",
-			"criteria":     choiceCriteria,
-		}
-		questions["how_many"] = map[string]any{
-			"type":         "score",
-			"instructions": "How many of the top ranked projects are directly relevant to this prompt?",
-			"criteria":     buildCutLevels(limit, len(candidates)),
-		}
-	}
-
-	payload := map[string]any{
-		"model":     e.cfg.Recall.Model,
-		"state":     stateBuf.String(),
-		"questions": questions,
-	}
-	resp, err := e.callSystemOne(ctx, apiKey, payload)
+	resp1, err := e.callSystemOne(ctx, apiKey, payload1)
 	if err != nil {
 		return nil, 0, err
 	}
-
-	needsAns, ok := resp.Answers["needs_project"]
+	needsAns, ok := resp1.Answers["needs_project"]
 	if !ok {
 		return nil, 0, errors.New("jev route response missing needs_project")
 	}
-	if needsAns.Noul < e.cfg.Recall.MinNoul {
+	if needsAns.Noul < minNoul {
 		return nil, needsAns.Noul, nil
 	}
 
-	if len(candidates) == 1 {
-		return []store.ProjectRecord{candidates[0]}, needsAns.Noul, nil
-	}
-
-	rankAns := resp.Answers["target_project"]
-	type scored struct {
-		rec  store.ProjectRecord
+	rankAns := resp1.Answers["target_project"]
+	type coarseProj struct {
+		ent  projectCandidateEntry
 		prob float64
 	}
-	ranked := make([]scored, 0, len(candidates))
-	for _, p := range candidates {
-		ranked = append(ranked, scored{rec: p, prob: rankAns.Probabilities[p.Key]})
+	coarse := make([]coarseProj, 0, len(entries))
+	for _, ent := range entries {
+		p := lookupChoiceProb(rankAns.Probabilities, ent.ShortID, ent.Rec.Key)
+		coarse = append(coarse, coarseProj{ent: ent, prob: p})
 	}
-	sort.Slice(ranked, func(i, j int) bool {
-		if ranked[i].prob != ranked[j].prob {
-			return ranked[i].prob > ranked[j].prob
+	sort.Slice(coarse, func(i, j int) bool {
+		if coarse[i].prob != coarse[j].prob {
+			return coarse[i].prob > coarse[j].prob
 		}
-		return ranked[i].rec.UpdatedAt > ranked[j].rec.UpdatedAt
+		return coarse[i].ent.Rec.UpdatedAt > coarse[j].ent.Rec.UpdatedAt
 	})
 
-	keep := limit
-	if cutAns, hasCut := resp.Answers["how_many"]; hasCut {
-		keep = int(math.Round(cutAns.Score))
-		if keep < 0 {
-			keep = 0
-		}
-		if keep > limit {
-			keep = limit
-		}
+	shortlistK := limit * 3
+	if shortlistK > routeTwoStageShortlistMax {
+		shortlistK = routeTwoStageShortlistMax
 	}
-	if keep > len(ranked) {
-		keep = len(ranked)
-	}
-	if keep == 0 {
-		return nil, needsAns.Noul, nil
+	if shortlistK > len(coarse) {
+		shortlistK = len(coarse)
 	}
 
-	out := make([]store.ProjectRecord, 0, keep)
-	for i := 0; i < keep; i++ {
-		out = append(out, ranked[i].rec)
+	if shortlistK > 0 && hasRemainingBudget(ctx, pass2MinRemainingBudget) {
+		shortEntries := make([]projectCandidateEntry, 0, shortlistK)
+		for i := 0; i < shortlistK; i++ {
+			if i >= limit && coarse[i].prob < 0.01 {
+				break
+			}
+			shortEntries = append(shortEntries, coarse[i].ent)
+		}
+		statePass2 := buildProjectRouteState(curRec, hasCur, query, shortEntries)
+		q2 := make(map[string]any, len(shortEntries))
+		for _, ent := range shortEntries {
+			q2["fit::"+ent.ShortID] = buildProjectFitNoulQuestion(ent.ShortID)
+		}
+		if resp2, err2 := e.callSystemOne(ctx, apiKey, map[string]any{
+			"model":     e.cfg.Recall.Model,
+			"state":     statePass2,
+			"questions": q2,
+		}); err2 == nil {
+			type verified struct {
+				rec     store.ProjectRecord
+				fitNoul float64
+			}
+			ver := make([]verified, 0, len(shortEntries))
+			for _, ent := range shortEntries {
+				fit := lookupAnswerNoul(resp2.Answers, "fit::"+ent.ShortID, ent.Rec.Key)
+				ver = append(ver, verified{rec: ent.Rec, fitNoul: fit})
+			}
+			sort.Slice(ver, func(i, j int) bool {
+				if ver[i].fitNoul != ver[j].fitNoul {
+					return ver[i].fitNoul > ver[j].fitNoul
+				}
+				return ver[i].rec.UpdatedAt > ver[j].rec.UpdatedAt
+			})
+			var out []store.ProjectRecord
+			for _, v := range ver {
+				if v.fitNoul < minNoul {
+					break
+				}
+				out = append(out, v.rec)
+				if len(out) >= limit {
+					break
+				}
+			}
+			return out, needsAns.Noul, nil
+		}
+	}
+
+	// Pass 1 relative probability fallback when Pass 2 budget is tight.
+	var out []store.ProjectRecord
+	if len(coarse) > 0 {
+		topProb := coarse[0].prob
+		minProb := topProb * 0.35
+		if minProb < 0.15 {
+			minProb = 0.15
+		}
+		for i := 0; i < len(coarse) && len(out) < limit; i++ {
+			if i > 0 && coarse[i].prob < minProb {
+				break
+			}
+			if i == 0 && coarse[i].prob < 0.05 {
+				break
+			}
+			out = append(out, coarse[i].ent.Rec)
+		}
 	}
 	return out, needsAns.Noul, nil
 }
 
-func (e *Engine) buildRoutingProjectPool(curRec store.ProjectRecord, hasCur bool, currentProjectKey string, capN int) ([]store.ProjectRecord, error) {
+func buildProjectRouteState(curRec store.ProjectRecord, hasCur bool, query string, entries []projectCandidateEntry) map[string]any {
+	projMap := make(map[string]projectCandidateState, len(entries))
+	for _, ent := range entries {
+		projMap[ent.ShortID] = projectCandidateState{
+			Name:           ent.Rec.Name,
+			Role:           ent.Rec.Role,
+			Aliases:        strings.TrimSpace(ent.Rec.Aliases),
+			Summary:        strings.TrimSpace(ent.Rec.Summary),
+			LocalMatchHint: ent.Hint,
+		}
+	}
+	state := map[string]any{
+		"user_prompt": strings.TrimSpace(query),
+		"projects":    projMap,
+	}
+	if hasCur {
+		state["current_workspace"] = workspaceContext{
+			Project: curRec.Name,
+			Role:    curRec.Role,
+			Summary: strings.TrimSpace(curRec.Summary),
+		}
+	}
+	return state
+}
+
+func buildNeedsProjectQuestion(curRec store.ProjectRecord, hasCur bool) map[string]any {
+	noulInstr := "Is `user_prompt` explicitly targeting, dispatching work for, or asking to reference one or more projects in `projects` (rather than only talking about `current_workspace` or general tools)?"
+	if hasCur && curRec.Role == project.RoleHub {
+		noulInstr = "The user is working inside multi-project workspace hub `current_workspace`. Does `user_prompt` refer to or target one or more specific subprojects or reference repositories in `projects`?"
+	}
+	return map[string]any{
+		"type":         "noul",
+		"instructions": noulInstr,
+		"criteria": map[string]string{
+			"true":  "The prompt clearly refers to, targets, or asks to reference at least one specific listed project.",
+			"false": "The prompt is general, refers only to current_workspace, or merely uses a generic tech word (e.g. 'api', 'notion', 'sync') that happens to resemble a repo name.",
+		},
+	}
+}
+
+func buildProjectFitNoulQuestion(shortID string) map[string]any {
+	return map[string]any{
+		"type":         "noul",
+		"instructions": fmt.Sprintf("Does `user_prompt` specifically target, ask about, or want to reference the project `projects.%s`?", shortID),
+		"criteria": map[string]string{
+			"true":  "The prompt clearly refers to or needs knowledge from this specific project.",
+			"false": "The prompt is not about this project, or only shares an incidental common keyword.",
+		},
+	}
+}
+
+func (e *Engine) buildRoutingProjectPool(curRec store.ProjectRecord, hasCur bool, currentProjectKey string, capN int, weakHintKeys map[string]bool, hintsOnly bool) ([]store.ProjectRecord, error) {
 	all, err := e.store.ListProjectRecords("", project.StatusActive)
 	if err != nil || len(all) == 0 {
 		return nil, err
@@ -209,6 +398,7 @@ func (e *Engine) buildRoutingProjectPool(curRec store.ProjectRecord, hasCur bool
 	}
 
 	seen := make(map[string]bool)
+	var hinted []store.ProjectRecord
 	var prioritized []store.ProjectRecord
 	var others []store.ProjectRecord
 
@@ -220,28 +410,21 @@ func (e *Engine) buildRoutingProjectPool(curRec store.ProjectRecord, hasCur bool
 			continue
 		}
 		seen[p.Key] = true
-		if hasCur && curRec.Role == project.RoleHub && (p.ParentKey == curRec.Key || (curRec.Root != "" && project.IsSubPath(curRec.Root, p.Root))) {
+		if weakHintKeys[p.Key] {
+			hinted = append(hinted, p)
+		} else if hintsOnly {
+			continue
+		} else if hasCur && curRec.Role == project.RoleHub && (p.ParentKey == curRec.Key || (curRec.Root != "" && project.IsSubPath(curRec.Root, p.Root))) {
 			prioritized = append(prioritized, p)
 		} else {
 			others = append(others, p)
 		}
 	}
 
-	pool := append(prioritized, others...)
+	pool := append(hinted, prioritized...)
+	pool = append(pool, others...)
 	if len(pool) > capN {
 		pool = pool[:capN]
 	}
 	return pool, nil
-}
-
-func formatProjectChoiceLabel(p store.ProjectRecord) string {
-	var parts []string
-	parts = append(parts, fmt.Sprintf("(%s) %s", p.Role, p.Name))
-	if strings.TrimSpace(p.Aliases) != "" {
-		parts = append(parts, "aliases="+p.Aliases)
-	}
-	if strings.TrimSpace(p.Summary) != "" {
-		parts = append(parts, p.Summary)
-	}
-	return strings.Join(parts, " | ")
 }

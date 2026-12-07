@@ -68,7 +68,7 @@
   - 未加锁时异步派生脱离终端的 `pro-memory sync --background --wait-idle`：等待对话连续静默满 `sync.idle_grace_seconds`（默认 120s，可配置；长对话受 `sync.max_wait_seconds` 默认 600s 上限兜底）后一次性整理整段有效消息（默认 `sync.min_new_messages=1`，纯寒暄/工具噪音本地过滤、0 次 LLM 调用），整理后自动退出；`last_sync_at` 仅在真正调用 LLM 整理后更新，空跑绝不消耗 `sync.cooldown_seconds`。
 - SQLite 通过 `PRAGMA user_version = 3` 快速跳过已初始化库的重复 DDL，降低冷启动延迟；`projects` 表维护项目注册表（`role=project|hub|reference`、`aliases`、`summary`、`parent_key`、`status=active|archived`），首次见到新项目时自动通过行业通用信号（`README.md`/`AGENTS.md`/`CLAUDE.md` → 语言/部署清单 → 顶层骨架与 Git 线索）生成轻量冷启动画像，不硬编码个人索引文件名。
 - 跨项目按需调取（`recall.cross_project=true`，默认）：
-  - 普通项目默认走本地名称/别名快匹配直达（0 额外 Jev 延迟），`hub` 目录在 `decision` 模式下默认启用 Jev 语义路由锁定 1～2 个目标项目（`recall.hub_route_all=true`）；
+  - 高置信度项目键/专属名称/3 字以上别名命中走本地 0 延迟快路径直达；`decision` 模式下遇到易歧义短词（如 `api`/`sync`/`notion` 等）不盲目短路，而是附 `local_match_hint=true` 交由 Jev 确认；`hub` 目录在 `decision` 模式下默认启用 Jev 语义路由锁定 1～2 个目标项目（`recall.hub_route_all=true`）；
   - 跨项目卡片注入强制带 `(ref:<project>/<category>)` 前缀与防串台警示头；未聊过的 `reference` 只读仓或冷启动项目命中后输出 `(ref-project:<name> | <role>) path=...` 定位提示（按会话去重）。
 - Hub 总目录后台分流（`sync.route_from_hub=true`，默认）：
   - 当待整理对话来自 `role='hub'` 目录时，将白名单内的活跃 `role='project'` 子项目（严格排除 `reference` 只读仓与 `archived` 项目）及对应旧卡送入整理模型；
@@ -92,7 +92,11 @@
 
 - **`recall.mode = "local"`（默认）**：纯本地 SQLite FTS5 + 英文优先/中文虚词剥离分词 + `injection.min_score` 门槛，零网络开销。
 - **`recall.mode = "decision"`（TypeSafe Jev 等决策模型）**：
-  - 接口：`POST <recall.base_url>/v1/systemone`（默认 `https://api.typesafe.ai`，`Authorization: Bearer <key>`，默认模型 `jev-latest`）；
-  - 单次 HTTP 请求合并三问：`needs_memory`（`noul`，低于 `recall.min_noul` 默认 `0.45` 直接返回 0 条）+ `rank`（`choice`，全池最多 `recall.max_candidates` 默认 80 条相对排序，不放 `"none"` 选项）+ `how_many`（`score`，0..limit 有序截断）；
-  - 熔断与降级：受 `recall.timeout_ms`（默认 `450ms`）超时限制；若未配 Key、网络超时或返回错误且 `recall.fallback_local=true`（默认），自动无缝降级为 `local` 模式。
+  - 接口：`POST <recall.base_url>/v1/systemone`（默认 `https://api.typesafe.ai`，`Authorization: Bearer <key>`，默认模型 `jev-latest`）；`recall.base_url` 自动兼容官方根地址（`https://api.typesafe.ai`）、带 `/v1` 中转网关（`https://.../v1`）、Rix/代理前缀（`https://.../typesafe`）与完整端点地址（`https://.../v1/systemone`）；
+  - **结构化 JSON `state` + 短 ID + 零重复**：`state` 携带当前工作区上下文（`workspace`）、`user_prompt` 及以短 ID（`M01`…/`P01`…）索引的候选对象（含 `scope`、`category`、`tags`、`age`、`content`），`Choice.criteria` 值统一置 `null`，消除候选文本重复发送；静态头去重同步支持改写句高词法覆盖过滤；
+  - **3 层混合候选池**：本地宽松词法预召回（优先捞回超期老事实）+ 路由外部项目保底配额 + 最新活跃事实补齐至 `recall.max_candidates`（默认 80，上限 255）；
+  - **校准独立 `Noul` 精筛（取代 `how_many`）**：
+    - 候选池 ≤ 24 时，单次 HTTP 请求并行发送 `needs_memory`（`noul`）+ 每条候选独立 `fit::Mxx`（`noul`），按 `recall.min_noul`（默认 `0.55`）过滤并降序截取；
+    - 候选池 > 24 时，Pass 1 用 `needs_memory` + `rank`（`choice`，`criteria` 为 `null`）粗排，剩余 `ctx` 预算充足（≥250ms）时 Pass 2 对 Top-K 短名单发并行 `fit::Mxx` 精复核；预算紧张或 Pass 2 失败时自动退化为 Pass 1 相对概率截断；跨项目路由 `routeProjectsWithJev` 采用同等两档机制；
+  - **熔断、降级与可观测性**：受 `recall.timeout_ms`（默认 `1500ms`，Hook 跨项目路由追加 `+800ms` Keep-Alive 复用余量）超时限制；若未配 Key、网络超时或返回错误且 `recall.fallback_local=true`（默认），自动无缝降级为 `local` 模式；可通过 `pro-memory search --explain <query>` 查看路由来源、候选池构成、策略、逐条得分与延迟。
 

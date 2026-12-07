@@ -25,9 +25,9 @@ const (
 	DefaultSyncMaxWaitS      = 600
 	DefaultSyncMaxBatches    = 5
 	DefaultMaxMessageAgeDays = 14
-	DefaultDecisionTimeoutMS  = 450
+	DefaultDecisionTimeoutMS  = 1500
 	DefaultMaxCandidates      = 80
-	DefaultMinNoul            = 0.45
+	DefaultMinNoul            = 0.55
 	DefaultCrossProjectLimit  = 2
 	EnvHome                   = "PRO_MEMORY_HOME"
 )
@@ -68,9 +68,9 @@ type RecallConfig struct {
 	BaseURL           string  `json:"base_url,omitempty"`        // https://api.typesafe.ai
 	Model             string  `json:"model,omitempty"`           // jev-latest
 	APIKeyEnv         string  `json:"api_key_env,omitempty"`     // TYPESAFE_API_KEY
-	TimeoutMS         int     `json:"timeout_ms"`                // 450
+	TimeoutMS         int     `json:"timeout_ms"`                // 1500
 	MaxCandidates     int     `json:"max_candidates"`            // 80 (<=255)
-	MinNoul           float64 `json:"min_noul"`                  // 0.45
+	MinNoul           float64 `json:"min_noul"`                  // 0.55
 	FallbackLocal     bool    `json:"fallback_local"`            // true
 	CrossProject      bool    `json:"cross_project"`             // true
 	CrossProjectLimit int     `json:"cross_project_limit"`       // 2 (1..5)

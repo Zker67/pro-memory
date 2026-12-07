@@ -107,13 +107,14 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 	if event == EventStop && timeout < 1000*time.Millisecond {
 		timeout = 1000 * time.Millisecond
 	}
-	// When decision-model recall (e.g. Jev) is enabled for Prompt events, allow its network timeout + local fallback margin.
+	// When decision-model recall (e.g. Jev) is enabled for Prompt events, allow cold TLS + inference budget
+	// plus a smaller keep-alive margin when cross-project routing may run first.
 	if event == EventPrompt && cfg.Recall.Mode == "decision" && cfg.Injection.PromptRecall {
-		multiplier := 1
+		extraMS := 200
 		if cfg.Recall.CrossProject && (cfg.Recall.HubRouteAll || cfg.Recall.ProjectJevRoute) {
-			multiplier = 2
+			extraMS = 800
 		}
-		decisionBudget := time.Duration(cfg.Recall.TimeoutMS*multiplier+150) * time.Millisecond
+		decisionBudget := time.Duration(cfg.Recall.TimeoutMS+extraMS) * time.Millisecond
 		if decisionBudget > timeout {
 			timeout = decisionBudget
 		}
