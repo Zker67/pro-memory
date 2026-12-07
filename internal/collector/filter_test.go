@@ -55,3 +55,59 @@ func TestCleanForConsolidation(t *testing.T) {
 		t.Fatalf("expected standalone task-notification to be skipped")
 	}
 }
+
+func TestWakeToolShellsHostWrappersAndShortCJKDirectives(t *testing.T) {
+	// 1) Wake pure tool-call assistant shells (leading whitespace + tool name) must be dropped.
+	toolShells := []string{
+		" Bash curl -s http://192.168.10.71:20065/api/healthz",
+		" exec text(await tools.exec_command({cmd:`go test ./...`}))",
+		" Edit C:\\Vibe_Coding\\Zker67\\pro-memory\\internal\\hook\\runtime.go",
+		" Read C:\\Vibe_Coding\\Zker67\\pro-memory\\README.md",
+		` wait {"cell_id":"17"}`,
+		` update_steps {"steps":"[]"}`,
+		` mcp__codeg-mcp__get_session_info {"session_id":2628}`,
+	}
+	for _, s := range toolShells {
+		if got, ok := PrepareForConsolidation("assistant", s); ok {
+			t.Fatalf("expected Wake pure tool shell %q to be dropped, got %q", s, got)
+		}
+	}
+
+	// User-facing assistant prose (including starting with "Agent " in natural Chinese or send_message_to_user_async) must be preserved.
+	if got, ok := CleanForConsolidation("assistant", "Agent 输入框改成整页粘贴（不必先点进文字框）"); !ok || !strings.Contains(got, "整页粘贴") {
+		t.Fatalf("expected natural prose starting with Agent to survive, got ok=%v %q", ok, got)
+	}
+	if got, ok := CleanForConsolidation("assistant", ` send_message_to_user_async {"message":"请关掉标签页后我会重试"}`); !ok || !strings.Contains(got, "请关掉标签页") {
+		t.Fatalf("expected send_message_to_user_async to survive, got ok=%v %q", ok, got)
+	}
+
+	// 2) <codeg-now>, <skill>, and [image: ...] wrappers: strip wrapper while preserving real user text.
+	codegWrapped := "<codeg-now>2026-12-07 Mon 09:03 (UTC+08:00)</codeg-now>\n别删表，改用软删除"
+	if got, ok := CleanForConsolidation("user", codegWrapped); !ok || got != "别删表，改用软删除" {
+		t.Fatalf("expected <codeg-now> stripped and user text preserved, got ok=%v %q", ok, got)
+	}
+	if _, ok := CleanForConsolidation("user", "<codeg-now>2026-12-07 Mon 09:03</codeg-now>\n继续"); ok {
+		t.Fatalf("expected <codeg-now> + chatter '继续' to be dropped completely")
+	}
+	if _, ok := CleanForConsolidation("user", "<skill>\n<name>pro-struct</name>\nLong skill instructions...\n</skill>"); ok {
+		t.Fatalf("expected standalone <skill> injection block to be dropped")
+	}
+	if _, ok := CleanForConsolidation("user", "[image]"); ok {
+		t.Fatalf("expected standalone [image] placeholder to be dropped")
+	}
+	if got, ok := CleanForConsolidation("user", "[image: screenshot.png]\n\n怎么关闭自动同步"); !ok || got != "怎么关闭自动同步" {
+		t.Fatalf("expected [image: ...] stripped while keeping question, got ok=%v %q", ok, got)
+	}
+
+	// 3) High-value short CJK directives (>=3 runes) survive, while observed low-signal acks & short ASCII stubs are dropped.
+	for _, keep := range []string{"说中文", "别删表", "你只给方案", "不要这么做", "完成后不要推送"} {
+		if got, ok := CleanForConsolidation("user", keep); !ok || got != keep {
+			t.Fatalf("expected high-value short CJK directive %q to survive, got ok=%v %q", keep, ok, got)
+		}
+	}
+	for _, drop := range []string{"好了", "现在呢", "过了", "改吧", "按第 2 种改", "可以，你都做好吧", "fix it", "嗯？"} {
+		if got, ok := CleanForConsolidation("user", drop); ok {
+			t.Fatalf("expected low-signal prompt %q to be dropped, got %q", drop, got)
+		}
+	}
+}

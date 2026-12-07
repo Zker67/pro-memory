@@ -3,6 +3,7 @@ package collector
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,5 +172,55 @@ func TestCollapseConsecutiveAssistantPreservesTurnsAcrossInterleavedSessions(t *
 		if got[i].Text != w {
 			t.Fatalf("idx %d: want %q, got %q", i, w, got[i].Text)
 		}
+	}
+}
+
+func TestWakePureToolCallsDoNotBreakAdjacentUserMerging(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "wake_tools.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE sessions (key TEXT PRIMARY KEY, agent_id TEXT, project_path TEXT);
+		CREATE TABLE messages (id INTEGER PRIMARY KEY, session_key TEXT, role TEXT, text TEXT, ts INTEGER);
+	`)
+	if err != nil {
+		t.Fatalf("create schema: %v", err)
+	}
+	now := time.Now().Unix()
+	_, _ = db.Exec(`INSERT INTO sessions(key, agent_id, project_path) VALUES ('s1', 'claude-code', '/tmp/demo')`)
+	_, err = db.Exec(`
+		INSERT INTO messages(id, session_key, role, text, ts) VALUES
+		(1, 's1', 'user', '帮我重构一下订单清理脚本', ?),
+		(2, 's1', 'assistant', ' Bash ls -la /tmp/demo', ?),
+		(3, 's1', 'assistant', ' Read /tmp/demo/cleanup.sql', ?),
+		(4, 's1', 'user', '别删表', ?),
+		(5, 's1', 'assistant', ' exec text(await tools.exec_command({cmd:"go test ./..."}))', ?),
+		(6, 's1', 'user', '改用软删除', ?),
+		(7, 's1', 'assistant', '已全部改成软删除方案并通过测试。', ?)
+	`, now-300, now-295, now-290, now-285, now-280, now-275, now-260)
+	if err != nil {
+		t.Fatalf("insert rows: %v", err)
+	}
+	_ = db.Close()
+
+	wake := WakeAdapter{DBPath: dbPath}
+	msgs, maxID, err := wake.FetchSinceWithGrace("", 40, 120)
+	if err != nil {
+		t.Fatalf("FetchSinceWithGrace: %v", err)
+	}
+	if maxID != 7 {
+		t.Fatalf("expected maxID=7, got %d", maxID)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 finalized messages (merged user burst + final assistant), got %d: %+v", len(msgs), msgs)
+	}
+	wantUser := "帮我重构一下订单清理脚本\n别删表\n改用软删除"
+	if msgs[0].Role != "user" || msgs[0].Text != wantUser {
+		t.Fatalf("expected merged user burst %q, got %+v", wantUser, msgs[0])
+	}
+	if msgs[1].Role != "assistant" || !strings.Contains(msgs[1].Text, "软删除") {
+		t.Fatalf("expected final assistant reply, got %+v", msgs[1])
 	}
 }
