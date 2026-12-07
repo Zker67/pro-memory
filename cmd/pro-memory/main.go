@@ -19,9 +19,10 @@ import (
 	"github.com/Zker67/pro-memory/internal/llm"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/syncer"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -529,9 +530,23 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	source := fs.String("source", cfg.Collector.Mode, "Source: auto|wake|hook")
 	dryRun := fs.Bool("dry-run", false, "Preview distillation without writing DB or advancing watermarks")
 	bootstrap := fs.Bool("bootstrap", false, "Move Wake watermark to latest message id without replaying history")
+	background := fs.Bool("background", false, "Background mode: silent exit if locked or LLM not configured")
 	limit := fs.Int("limit", cfg.Limits.SyncBatchMessages, "Max messages per sync batch")
+	maxBatches := fs.Int("max-batches", cfg.Sync.MaxBatchesPerRun, "Max sequential batches per sync run")
+	idleGrace := fs.Int("idle-grace", -1, "Ignore messages newer than N seconds (default: config sync.idle_grace_seconds; 0 disables)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if !*dryRun && !*bootstrap {
+		lock, err := syncer.AcquireLock(homeDir)
+		if err != nil {
+			if errors.Is(err, syncer.ErrAlreadyRunning) && *background {
+				return nil
+			}
+			return err
+		}
+		defer lock.Release()
 	}
 
 	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
@@ -558,77 +573,123 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		return nil
 	}
 
-	var msgs []collector.Message
-	var wakeMaxID int64
-	var queueIDs []int64
-	usedWake := false
-
-	useWake := *source == "wake" || (*source == "auto" && wake.Available())
-	if useWake {
-		cursor, err := st.GetWatermark(collector.WakeSourceName)
-		if err != nil {
-			return err
-		}
-		wMsgs, maxID, err := wake.FetchSince(cursor, *limit)
-		if err != nil {
-			return err
-		}
-		msgs = append(msgs, wMsgs...)
-		wakeMaxID = maxID
-		usedWake = true
-	}
-
-	useHookQueue := *source == "hook" || *source == "auto"
-	if useHookQueue {
-		qMsgs, qIDs, err := collector.FetchFromHookQueue(st, *limit)
-		if err != nil {
-			return err
-		}
-		msgs = append(msgs, qMsgs...)
-		queueIDs = qIDs
-	}
-
-	if len(msgs) == 0 {
-		fmt.Println("No new messages to consolidate.")
-		return nil
-	}
-
 	cons := llm.NewConsolidator(cfg, st)
 	if err := cons.ClientReady(); err != nil {
-		return fmt.Errorf("cannot consolidate %d new messages: %w", len(msgs), err)
-	}
-
-	grouped := collector.GroupByProject(msgs)
-	ctx := context.Background()
-	var summaries []llm.ApplySummary
-	for _, group := range grouped {
-		proj := group[0].Project
-		_, sum, err := cons.ConsolidateMessages(ctx, proj, group, *dryRun)
-		if err != nil {
-			return fmt.Errorf("consolidate project %s: %w", proj.Name, err)
+		if *background {
+			return nil
 		}
-		summaries = append(summaries, sum)
+		return fmt.Errorf("cannot consolidate: %w", err)
 	}
 
-	if !*dryRun {
-		if usedWake && wakeMaxID > 0 {
-			if err := st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(wakeMaxID, 10)); err != nil {
+	graceSec := cfg.Sync.IdleGraceSeconds
+	if *idleGrace >= 0 {
+		graceSec = *idleGrace
+	}
+	batchesAllowed := *maxBatches
+	if batchesAllowed <= 0 || *dryRun {
+		batchesAllowed = 1
+	}
+
+	totalMsgs := 0
+	totalQueueDrained := 0
+	var lastWakeMax int64
+	var allSummaries []llm.ApplySummary
+
+	useWake := *source == "wake" || (*source == "auto" && wake.Available())
+	useHookQueue := *source == "hook" || *source == "auto"
+
+	for batch := 0; batch < batchesAllowed; batch++ {
+		var msgs []collector.Message
+		var wakeMaxID int64
+		var queueIDs []int64
+		var prevWakeCursor string
+
+		if useWake {
+			prevWakeCursor, err = st.GetWatermark(collector.WakeSourceName)
+			if err != nil {
 				return err
 			}
-		}
-		if len(queueIDs) > 0 {
-			if err := st.MarkCapturesProcessed(queueIDs); err != nil {
+			wMsgs, maxID, err := wake.FetchSinceWithGrace(prevWakeCursor, *limit, graceSec)
+			if err != nil {
 				return err
 			}
+			msgs = append(msgs, wMsgs...)
+			wakeMaxID = maxID
+		}
+
+		if useHookQueue {
+			qMsgs, qIDs, err := collector.FetchFromHookQueue(st, *limit)
+			if err != nil {
+				return err
+			}
+			msgs = append(msgs, qMsgs...)
+			queueIDs = qIDs
+		}
+
+		// Even if all raw messages were filtered out as noise, advance watermark/queue so they aren't re-scanned.
+		wakeMoved := useWake && wakeMaxID > 0 && strconv.FormatInt(wakeMaxID, 10) != prevWakeCursor
+		if len(msgs) == 0 {
+			if !*dryRun {
+				if wakeMoved {
+					_ = st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(wakeMaxID, 10))
+					lastWakeMax = wakeMaxID
+				}
+				if len(queueIDs) > 0 {
+					_ = st.MarkCapturesProcessed(queueIDs)
+					totalQueueDrained += len(queueIDs)
+				}
+			}
+			if !wakeMoved && len(queueIDs) == 0 {
+				break
+			}
+			continue
+		}
+
+		grouped := collector.GroupByProject(msgs)
+		ctx := context.Background()
+		for _, group := range grouped {
+			proj := group[0].Project
+			_, sum, err := cons.ConsolidateMessages(ctx, proj, group, *dryRun)
+			if err != nil {
+				return fmt.Errorf("consolidate project %s: %w", proj.Name, err)
+			}
+			allSummaries = append(allSummaries, sum)
+		}
+
+		totalMsgs += len(msgs)
+		if !*dryRun {
+			if wakeMoved {
+				if err := st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(wakeMaxID, 10)); err != nil {
+					return err
+				}
+				lastWakeMax = wakeMaxID
+			}
+			if len(queueIDs) > 0 {
+				if err := st.MarkCapturesProcessed(queueIDs); err != nil {
+					return err
+				}
+				totalQueueDrained += len(queueIDs)
+			}
+			_ = st.SetWatermark(hook.LastSyncWatermarkKey, strconv.FormatInt(time.Now().Unix(), 10))
+		}
+		if *dryRun {
+			break
 		}
 	}
 
+	if *background {
+		return nil
+	}
+	if totalMsgs == 0 && totalQueueDrained == 0 {
+		fmt.Println("No new signal messages to consolidate.")
+		return nil
+	}
 	printJSON(map[string]any{
 		"dry_run":        *dryRun,
-		"messages_read":  len(msgs),
-		"wake_watermark": wakeMaxID,
-		"queue_drained":  len(queueIDs),
-		"projects":       summaries,
+		"messages_read":  totalMsgs,
+		"wake_watermark": lastWakeMax,
+		"queue_drained":  totalQueueDrained,
+		"projects":       allSummaries,
 	})
 	return nil
 }

@@ -12,13 +12,18 @@ import (
 )
 
 const (
-	DefaultGlobalMaxLines  = 25
-	DefaultProjectMaxLines = 40
-	DefaultInjectTimeoutMS = 150
-	DefaultRecallLimit     = 3
-	DefaultBatchSize       = 40
-	DefaultLLMTimeoutS     = 60
-	EnvHome                = "PRO_MEMORY_HOME"
+	DefaultGlobalMaxLines    = 25
+	DefaultProjectMaxLines   = 40
+	DefaultInjectTimeoutMS   = 150
+	DefaultRecallLimit       = 3
+	DefaultRecallMinScore    = 2.2
+	DefaultBatchSize         = 40
+	DefaultLLMTimeoutS       = 60
+	DefaultSyncCooldownS     = 300
+	DefaultSyncMinMessages   = 6
+	DefaultSyncIdleGraceS    = 120
+	DefaultSyncMaxBatches    = 5
+	EnvHome                  = "PRO_MEMORY_HOME"
 )
 
 // Config defines persistent local configuration stored in ~/.pro-memory/config.json.
@@ -29,6 +34,7 @@ type Config struct {
 	LLM       LLMConfig       `json:"llm"`
 	Limits    LimitsConfig    `json:"limits"`
 	Injection InjectionConfig `json:"injection"`
+	Sync      SyncConfig      `json:"sync"`
 }
 
 type CollectorConfig struct {
@@ -57,9 +63,18 @@ type LimitsConfig struct {
 }
 
 type InjectionConfig struct {
-	TimeoutMS   int  `json:"timeout_ms"`
-	RecallLimit int  `json:"recall_limit"`
-	Enabled     bool `json:"enabled"`
+	TimeoutMS   int     `json:"timeout_ms"`
+	RecallLimit int     `json:"recall_limit"`
+	MinScore    float64 `json:"min_score"`
+	Enabled     bool    `json:"enabled"`
+}
+
+type SyncConfig struct {
+	AutoTrigger      bool `json:"auto_trigger"`
+	CooldownSeconds  int  `json:"cooldown_seconds"`
+	MinNewMessages   int  `json:"min_new_messages"`
+	IdleGraceSeconds int  `json:"idle_grace_seconds"`
+	MaxBatchesPerRun int  `json:"max_batches_per_run"`
 }
 
 func Default() Config {
@@ -86,7 +101,15 @@ func Default() Config {
 		Injection: InjectionConfig{
 			TimeoutMS:   DefaultInjectTimeoutMS,
 			RecallLimit: DefaultRecallLimit,
+			MinScore:    DefaultRecallMinScore,
 			Enabled:     true,
+		},
+		Sync: SyncConfig{
+			AutoTrigger:      true,
+			CooldownSeconds:  DefaultSyncCooldownS,
+			MinNewMessages:   DefaultSyncMinMessages,
+			IdleGraceSeconds: DefaultSyncIdleGraceS,
+			MaxBatchesPerRun: DefaultSyncMaxBatches,
 		},
 	}
 }
@@ -211,6 +234,21 @@ func (c *Config) Normalize() {
 	}
 	if c.Injection.RecallLimit <= 0 {
 		c.Injection.RecallLimit = DefaultRecallLimit
+	}
+	if c.Injection.MinScore <= 0 {
+		c.Injection.MinScore = DefaultRecallMinScore
+	}
+	if c.Sync.CooldownSeconds <= 0 {
+		c.Sync.CooldownSeconds = DefaultSyncCooldownS
+	}
+	if c.Sync.MinNewMessages <= 0 {
+		c.Sync.MinNewMessages = DefaultSyncMinMessages
+	}
+	if c.Sync.IdleGraceSeconds < 0 {
+		c.Sync.IdleGraceSeconds = DefaultSyncIdleGraceS
+	}
+	if c.Sync.MaxBatchesPerRun <= 0 {
+		c.Sync.MaxBatchesPerRun = DefaultSyncMaxBatches
 	}
 }
 
@@ -364,12 +402,48 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid injection.recall_limit %q (expected integer 0..10)", value)
 		}
 		c.Injection.RecallLimit = n
+	case "injection.min_score":
+		f, err := strconv.ParseFloat(value, 64)
+		if err != nil || f < 0 || f > 20 {
+			return fmt.Errorf("invalid injection.min_score %q (expected float 0..20)", value)
+		}
+		c.Injection.MinScore = f
 	case "injection.enabled":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
 			return fmt.Errorf("invalid injection.enabled %q (expected true|false)", value)
 		}
 		c.Injection.Enabled = b
+	case "sync.auto_trigger":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid sync.auto_trigger %q (expected true|false)", value)
+		}
+		c.Sync.AutoTrigger = b
+	case "sync.cooldown_seconds":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 30 || n > 86400 {
+			return fmt.Errorf("invalid sync.cooldown_seconds %q (expected integer 30..86400)", value)
+		}
+		c.Sync.CooldownSeconds = n
+	case "sync.min_new_messages":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > 200 {
+			return fmt.Errorf("invalid sync.min_new_messages %q (expected integer 1..200)", value)
+		}
+		c.Sync.MinNewMessages = n
+	case "sync.idle_grace_seconds":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 || n > 3600 {
+			return fmt.Errorf("invalid sync.idle_grace_seconds %q (expected integer 0..3600)", value)
+		}
+		c.Sync.IdleGraceSeconds = n
+	case "sync.max_batches_per_run":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > 50 {
+			return fmt.Errorf("invalid sync.max_batches_per_run %q (expected integer 1..50)", value)
+		}
+		c.Sync.MaxBatchesPerRun = n
 	default:
 		return fmt.Errorf("unknown config key %q", key)
 	}
@@ -406,5 +480,6 @@ func (c Config) SanitizedMap(homeDir string) map[string]any {
 		},
 		"limits":    c.Limits,
 		"injection": c.Injection,
+		"sync":      c.Sync,
 	}
 }

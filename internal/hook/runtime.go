@@ -7,13 +7,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Zker67/pro-memory/internal/collector"
 	"github.com/Zker67/pro-memory/internal/config"
+	"github.com/Zker67/pro-memory/internal/llm"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/redact"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/syncer"
 )
 
 const (
@@ -25,7 +30,12 @@ const (
 	EventSessionStart = "session-start"
 	EventPrompt       = "prompt"
 	EventStop         = "stop"
+
+	LastSyncWatermarkKey = "last_sync_at"
 )
+
+// BackgroundSpawner is injectable for tests; defaults to detached OS process spawn.
+var BackgroundSpawner = syncer.SpawnBackgroundSync
 
 // IncomingPayload unifies hook stdin JSON fields across Claude Code, Codex, Antigravity, and Gemini CLI.
 type IncomingPayload struct {
@@ -170,44 +180,128 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 			}
 		}
 
-		facts, err := st.Search(ctx, proj.Key, promptText, cfg.Injection.RecallLimit)
+		facts, err := st.Search(ctx, proj.Key, promptText, cfg.Injection.RecallLimit*2)
 		if err != nil || len(facts) == 0 {
 			return []byte("{}"), nil
 		}
+
+		// Filter out low-relevance matches, facts already injected in this session,
+		// and facts already present verbatim in the static SessionStart notes.
+		alreadyInjected := st.GetInjectedFactIDs(sessionID)
+		projNotesPath, _ := store.ResolveProjectNotesPath(homeDir, proj)
+		staticCache := ""
+		if gMD, _ := store.ReadMarkdown(store.GlobalProfilePath(homeDir)); gMD != "" {
+			staticCache += gMD + "\n"
+		}
+		if pMD, _ := store.ReadMarkdown(projNotesPath); pMD != "" {
+			staticCache += pMD
+		}
+
 		var lines []string
+		var newlyInjectedIDs []string
 		for _, f := range facts {
+			if cfg.Injection.MinScore > 0 && f.Score < cfg.Injection.MinScore {
+				continue
+			}
+			if alreadyInjected[f.ID] {
+				continue
+			}
+			if staticCache != "" && strings.Contains(staticCache, f.Content) {
+				continue
+			}
 			scopeLabel := "project"
 			if f.Scope == store.ScopeGlobal {
 				scopeLabel = "global"
 			}
 			lines = append(lines, fmt.Sprintf("- (%s/%s) %s", scopeLabel, f.Category, f.Content))
+			newlyInjectedIDs = append(newlyInjectedIDs, f.ID)
+			if len(lines) >= cfg.Injection.RecallLimit {
+				break
+			}
 		}
+		if len(lines) == 0 {
+			return []byte("{}"), nil
+		}
+		_ = st.RecordInjectedFactIDs(sessionID, newlyInjectedIDs)
 		contextText := wrapContext("Relevant memories recalled for this prompt:", strings.Join(lines, "\n"))
 		return formatOutput(host, event, contextText)
 
 	case EventStop:
-		// Lightweight local enqueue for open-source users without Wake (or when mode=hook/auto).
-		if cfg.Collector.Mode == "wake" {
+		// 1) Lightweight local enqueue for open-source users without Wake (or when mode=hook/auto).
+		var st *store.Store
+		if cfg.Collector.Mode != "wake" {
+			promptText := redact.StripInjected(payload.ResolvePrompt())
+			if len([]rune(strings.TrimSpace(promptText))) >= 8 {
+				if opened, err := store.Open(homeDir, config.StateDBPath(homeDir)); err == nil {
+					st = opened
+					defer st.Close()
+					_ = st.EnqueueCapture(store.QueuedEvent{
+						Host:        host,
+						SessionID:   payload.ResolveSessionID(),
+						ProjectKey:  proj.Key,
+						ProjectName: proj.Name,
+						ProjectRoot: proj.Root,
+						Role:        "user",
+						Text:        promptText,
+					})
+				}
+			}
+		}
+
+		// 2) Fast zero-cost short-circuit when auto-trigger is off or no consolidation LLM is configured.
+		if !cfg.Sync.AutoTrigger {
 			return []byte("{}"), nil
 		}
-		promptText := redact.StripInjected(payload.ResolvePrompt())
-		if len([]rune(strings.TrimSpace(promptText))) < 8 {
+		if err := llm.NewClient(homeDir, cfg).Ready(); err != nil {
+			// No model / no API key configured -> silently skip without spawning any background process.
 			return []byte("{}"), nil
 		}
-		st, err := store.Open(homeDir, config.StateDBPath(homeDir))
-		if err != nil {
+		if syncer.IsLocked(homeDir) {
 			return []byte("{}"), nil
 		}
-		defer st.Close()
-		_ = st.EnqueueCapture(store.QueuedEvent{
-			Host:        host,
-			SessionID:   payload.ResolveSessionID(),
-			ProjectKey:  proj.Key,
-			ProjectName: proj.Name,
-			ProjectRoot: proj.Root,
-			Role:        "user",
-			Text:        promptText,
-		})
+
+		if st == nil {
+			opened, err := store.Open(homeDir, config.StateDBPath(homeDir))
+			if err != nil {
+				return []byte("{}"), nil
+			}
+			st = opened
+			defer st.Close()
+		}
+
+		// Cooldown debounce check.
+		now := time.Now().Unix()
+		if lastStr, err := st.GetWatermark(LastSyncWatermarkKey); err == nil && lastStr != "" {
+			if lastTs, parseErr := strconv.ParseInt(lastStr, 10, 64); parseErr == nil {
+				if now-lastTs < int64(cfg.Sync.CooldownSeconds) {
+					return []byte("{}"), nil
+				}
+			}
+		}
+
+		// Threshold check: only spawn background LLM sync when enough new messages accumulated.
+		var pending int64
+		wake := collector.WakeAdapter{DBPath: cfg.Collector.WakeDBPath}
+		if cfg.Collector.Mode == "wake" || (cfg.Collector.Mode == "auto" && wake.Available()) {
+			cur, _ := st.GetWatermark(collector.WakeSourceName)
+			if n, err := wake.CountNewSince(cur); err == nil {
+				pending += n
+			}
+		}
+		if cfg.Collector.Mode == "hook" || cfg.Collector.Mode == "auto" {
+			if n, err := st.PendingCaptureCount(); err == nil {
+				pending += n
+			}
+		}
+		if pending < int64(cfg.Sync.MinNewMessages) {
+			return []byte("{}"), nil
+		}
+
+		// Record trigger timestamp before spawning so parallel stops respect cooldown immediately.
+		_ = st.SetWatermark(LastSyncWatermarkKey, strconv.FormatInt(now, 10))
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			_ = BackgroundSpawner(exe)
+		}
 		return []byte("{}"), nil
 	default:
 		return []byte("{}"), nil

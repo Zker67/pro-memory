@@ -14,14 +14,19 @@ pro-memory/
 │   │   └── reposync.go           # 跨机随行模式（.pro-memory/notes.md + facts.jsonl）、SHA-256 指纹增量同步
 │   ├── collector/
 │   │   ├── collector.go          # 统一 Message 模型与按项目分组
-│   │   ├── wake.go               # Wake SQLite 严格只读增量适配器（messages.id 水位线）
+│   │   ├── filter.go             # 本地噪音预过滤（跳过 tool/寒暄短句、折叠长代码块）
+│   │   ├── wake.go               # Wake SQLite 严格只读增量适配器（messages.id 水位线 + 静默期窗口）
 │   │   ├── hookqueue.go          # 无 Wake 环境下的 Hook 队列适配器
 │   │   └── legacy.go             # 遗留 .ai_memory/ 扫描、空模板过滤与只读提炼
 │   ├── llm/
 │   │   ├── client.go             # 零外部 SDK 多厂商客户端（OpenAI-compatible / Anthropic / Gemini / Ollama）
 │   │   └── consolidator.go       # 后台提炼 Prompt、结构化 JSON 解析、纠错 supersede、硬上限合并
+│   ├── syncer/
+│   │   ├── lock.go               # ~/.pro-memory/sync.lock 原子防重入文件锁（15 分钟陈旧锁自动接管）
+│   │   ├── spawn_windows.go      # Windows 无黑框脱离终端后台派生（CREATE_NO_WINDOW | DETACHED_PROCESS）
+│   │   └── spawn_unix.go         # macOS / Linux 脱离会话后台派生（Setsid）
 │   ├── hook/
-│   │   ├── runtime.go            # 毫秒级 Hook 执行器（硬超时熔断、四宿主协议适配、会话去重、防重读声明）
+│   │   ├── runtime.go            # 毫秒级 Hook 执行器（硬超时熔断、四宿主协议适配、会话/fact 去重、Stop 防抖触发）
 │   │   └── installer.go          # Claude Code / Codex / Antigravity / Gemini CLI hooks 安装与卸载（自动备份）
 │   └── doctor/doctor.go          # 脱敏健康检查
 ├── skills/pro-memory/SKILL.md    # 随仓分发的显式交互 Skill

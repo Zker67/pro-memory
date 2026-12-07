@@ -8,17 +8,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 
 	"github.com/Zker67/pro-memory/internal/project"
-	"github.com/Zker67/pro-memory/internal/redact"
 )
 
 const (
-	WakeSourceName    = "wake"
-	maxMessageRunes   = 1800
-	minMessageRunes   = 6
+	WakeSourceName = "wake"
 )
 
 // WakeAdapter incrementally reads conversations from a local Wake SQLite index in strict read-only mode.
@@ -63,8 +61,14 @@ func (w WakeAdapter) openRO() (*sql.DB, error) {
 	return db, nil
 }
 
-// FetchSince reads up to limit messages whose id > cursor, along with the max scanned id.
+// FetchSince reads up to limit messages whose id > cursor, skipping noisy/tool turns.
 func (w WakeAdapter) FetchSince(cursor string, limit int) ([]Message, int64, error) {
+	return w.FetchSinceWithGrace(cursor, limit, 0)
+}
+
+// FetchSinceWithGrace reads up to limit messages whose id > cursor and whose timestamp
+// is older than idleGraceSec (avoiding mid-conversation harvesting). Supports both ms and sec timestamps.
+func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec int) ([]Message, int64, error) {
 	if limit <= 0 {
 		limit = 40
 	}
@@ -95,6 +99,7 @@ func (w WakeAdapter) FetchSince(cursor string, limit int) ([]Message, int64, err
 	}
 	defer rows.Close()
 
+	nowSec := time.Now().Unix()
 	var msgs []Message
 	maxID := lastID
 	for rows.Next() {
@@ -103,16 +108,23 @@ func (w WakeAdapter) FetchSince(cursor string, limit int) ([]Message, int64, err
 		if err := rows.Scan(&id, &sessKey, &agentID, &projPath, &role, &text, &ts); err != nil {
 			return nil, maxID, err
 		}
+		if idleGraceSec > 0 && ts > 0 {
+			msgSec := ts
+			if msgSec >= 1_000_000_000_000 {
+				msgSec = msgSec / 1000
+			}
+			// Stop before scanning messages that are still inside the active grace window
+			// so watermark does not jump past ongoing conversations.
+			if nowSec-msgSec < int64(idleGraceSec) {
+				break
+			}
+		}
 		if id > maxID {
 			maxID = id
 		}
-		clean := strings.TrimSpace(redact.Sanitize(text))
-		runes := []rune(clean)
-		if len(runes) < minMessageRunes {
+		clean, ok := CleanForConsolidation(role, text)
+		if !ok {
 			continue
-		}
-		if len(runes) > maxMessageRunes {
-			clean = string(runes[:maxMessageRunes]) + "…"
 		}
 		msgs = append(msgs, Message{
 			Source:     WakeSourceName,
@@ -126,6 +138,24 @@ func (w WakeAdapter) FetchSince(cursor string, limit int) ([]Message, int64, err
 		})
 	}
 	return msgs, maxID, rows.Err()
+}
+
+// CountNewSince quickly counts rows with id > cursor for background sync threshold checks.
+func (w WakeAdapter) CountNewSince(cursor string) (int64, error) {
+	var lastID int64
+	if cursor != "" {
+		if parsed, err := strconv.ParseInt(cursor, 10, 64); err == nil && parsed > 0 {
+			lastID = parsed
+		}
+	}
+	db, err := w.openRO()
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var n int64
+	err = db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id > ?`, lastID).Scan(&n)
+	return n, err
 }
 
 // LatestCursor returns the current maximum message id in wake.db (useful for bootstrapping without replaying ancient history).

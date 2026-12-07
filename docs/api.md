@@ -52,7 +52,13 @@
 | `gemini` | `~/.gemini/settings.json` | `SessionStart` / `BeforeAgent` / `SessionEnd` | `{"hookSpecificOutput":{"hookEventName":"...","additionalContext":"<pro-memory-context>..."}}` |
 
 - `SessionStart`：仅注入静态头，并携带防重读声明（`mode=repo|local, sha256=...`），保证 Prompt Cache 前缀稳定。
-- `Prompt / PreInvocation`：按 `session_id + sha256(prompt)` 在 `inject_state` 去重，同一用户提问在多步工具循环中仅注入一次。
+- `Prompt / PreInvocation`：
+  - 按 `session_id + sha256(prompt)` 去重，同一提问在多步工具循环中只跑一次；
+  - 按 `injection.min_score`（默认 `2.2`）过滤低相关命中，跳过已存在于静态 `notes.md` 摘要中的内容，并记录 `inject_state.injected_fact_ids` 确保同一条记忆整场会话最多注入一次。
+- `Stop`：
+  - 若 `sync.auto_trigger=false` 或未配置可用整理模型/凭据，`<1ms` 零开销静默跳过，不派生任何后台进程；
+  - 模型就绪、未持有 `sync.lock`、超过冷却期（默认 300s）且新消息达到阈值（默认 6 条）时，异步派生脱离终端的 `pro-memory sync --background`。
+- SQLite 通过 `PRAGMA user_version = 2` 快速跳过已初始化库的重复 DDL，降低冷启动延迟。
 
 ## 4. LLM 整理协议（`internal/llm`）
 

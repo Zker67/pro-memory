@@ -17,6 +17,10 @@ func FetchFromHookQueue(st *store.Store, limit int) ([]Message, []int64, error) 
 	var ids []int64
 	for _, ev := range events {
 		ids = append(ids, ev.ID)
+		clean, ok := CleanForConsolidation(ev.Role, ev.Text)
+		if !ok {
+			continue
+		}
 		proj := project.Identity{
 			Key:  ev.ProjectKey,
 			Name: ev.ProjectName,
@@ -32,7 +36,7 @@ func FetchFromHookQueue(st *store.Store, limit int) ([]Message, []int64, error) 
 			AgentID:    ev.Host,
 			Project:    proj,
 			Role:       ev.Role,
-			Text:       ev.Text,
+			Text:       clean,
 			Timestamp:  ev.CreatedAt,
 		})
 	}

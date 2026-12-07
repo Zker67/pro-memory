@@ -26,6 +26,8 @@ const (
 	StatusActive     = "active"
 	StatusSuperseded = "superseded"
 	StatusDeleted    = "deleted"
+
+	currentSchemaVersion = 2
 )
 
 type Fact struct {
@@ -100,9 +102,18 @@ func (s *Store) HomeDir() string {
 }
 
 func (s *Store) initSchema() error {
+	// Always set busy_timeout for concurrent hook/sync processes.
+	if _, err := s.db.Exec(`PRAGMA busy_timeout = 120;`); err != nil {
+		return fmt.Errorf("set busy_timeout: %w", err)
+	}
+	// Fast path: skip all DDL statements when schema is already at currentSchemaVersion.
+	var ver int
+	if err := s.db.QueryRow(`PRAGMA user_version;`).Scan(&ver); err == nil && ver == currentSchemaVersion {
+		return nil
+	}
+
 	stmts := []string{
 		`PRAGMA journal_mode = WAL;`,
-		`PRAGMA busy_timeout = 120;`,
 		`PRAGMA synchronous = NORMAL;`,
 		`CREATE TABLE IF NOT EXISTS projects (
 			project_key TEXT PRIMARY KEY,
@@ -162,10 +173,11 @@ func (s *Store) initSchema() error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_capture_queue_pending ON capture_queue(processed, id);`,
 		`CREATE TABLE IF NOT EXISTS inject_state (
-			session_id       TEXT PRIMARY KEY,
-			last_prompt_hash TEXT NOT NULL DEFAULT '',
-			session_started  INTEGER NOT NULL DEFAULT 0,
-			updated_at       INTEGER NOT NULL
+			session_id        TEXT PRIMARY KEY,
+			last_prompt_hash  TEXT NOT NULL DEFAULT '',
+			injected_fact_ids TEXT NOT NULL DEFAULT '',
+			session_started   INTEGER NOT NULL DEFAULT 0,
+			updated_at        INTEGER NOT NULL
 		);`,
 		`CREATE TABLE IF NOT EXISTS synced_files (
 			path      TEXT PRIMARY KEY,
@@ -177,6 +189,11 @@ func (s *Store) initSchema() error {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("init schema: %w", err)
 		}
+	}
+	// Migrate v1 databases that already have inject_state without injected_fact_ids.
+	_, _ = s.db.Exec(`ALTER TABLE inject_state ADD COLUMN injected_fact_ids TEXT NOT NULL DEFAULT '';`)
+	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, currentSchemaVersion)); err != nil {
+		return fmt.Errorf("set user_version: %w", err)
 	}
 	return nil
 }
@@ -659,11 +676,64 @@ func (s *Store) CheckAndMarkPrompt(sessionID, promptHash string) (bool, error) {
 	}
 	now := time.Now().Unix()
 	_, err = s.db.Exec(`
-		INSERT INTO inject_state(session_id, last_prompt_hash, session_started, updated_at)
-		VALUES (?, ?, 0, ?)
+		INSERT INTO inject_state(session_id, last_prompt_hash, injected_fact_ids, session_started, updated_at)
+		VALUES (?, ?, '', 0, ?)
 		ON CONFLICT(session_id) DO UPDATE SET last_prompt_hash = excluded.last_prompt_hash, updated_at = excluded.updated_at
 	`, sessionID, promptHash, now)
 	return true, err
+}
+
+// GetInjectedFactIDs returns the set of fact IDs already injected in this session.
+func (s *Store) GetInjectedFactIDs(sessionID string) map[string]bool {
+	out := make(map[string]bool)
+	if sessionID == "" {
+		return out
+	}
+	var csv string
+	if err := s.db.QueryRow(`SELECT injected_fact_ids FROM inject_state WHERE session_id = ?`, sessionID).Scan(&csv); err != nil || csv == "" {
+		return out
+	}
+	for _, id := range strings.Split(csv, ",") {
+		if t := strings.TrimSpace(id); t != "" {
+			out[t] = true
+		}
+	}
+	return out
+}
+
+// RecordInjectedFactIDs appends newly injected fact IDs to this session's dedup state.
+func (s *Store) RecordInjectedFactIDs(sessionID string, newIDs []string) error {
+	if sessionID == "" || len(newIDs) == 0 {
+		return nil
+	}
+	seen := s.GetInjectedFactIDs(sessionID)
+	for _, id := range newIDs {
+		if t := strings.TrimSpace(id); t != "" {
+			seen[t] = true
+		}
+	}
+	merged := make([]string, 0, len(seen))
+	for id := range seen {
+		merged = append(merged, id)
+	}
+	sort.Strings(merged)
+	// Cap stored list to keep row tiny.
+	if len(merged) > 64 {
+		merged = merged[len(merged)-64:]
+	}
+	now := time.Now().Unix()
+	_, err := s.db.Exec(`
+		INSERT INTO inject_state(session_id, last_prompt_hash, injected_fact_ids, session_started, updated_at)
+		VALUES (?, '', ?, 0, ?)
+		ON CONFLICT(session_id) DO UPDATE SET injected_fact_ids = excluded.injected_fact_ids, updated_at = excluded.updated_at
+	`, sessionID, strings.Join(merged, ","), now)
+	return err
+}
+
+func (s *Store) PendingCaptureCount() (int64, error) {
+	var n int64
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM capture_queue WHERE processed = 0`).Scan(&n)
+	return n, err
 }
 
 func (s *Store) Stats(projectKey string) (Stats, error) {
