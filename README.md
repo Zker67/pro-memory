@@ -45,9 +45,11 @@
 
 ```text
 ~/.pro-memory/                     # 每台机器独立的本地引擎层（不进项目 Git）
-├── config.json                    # 整理模型、采集器、行数上限、超时熔断配置（不含明文 Key）
+├── config.json                    # 整理模型、采集降噪、空闲防抖、行数上限、超时熔断配置（不含明文 Key）
 ├── credentials.json               # 可选：0600 权限本机隔离凭据文件（优先级低于环境变量）
 ├── state.db                       # SQLite WAL + FTS5 索引、水位线、Hook 队列、文件 SHA-256 指纹
+├── activity.ts                    # 轻量活跃时间戳（用于 Prompt/Stop 空闲防抖，无 SQLite 锁竞争）
+├── snapshots/                     # 后台整理覆写 Markdown 前自动留存的滚动备份（每类保留最近 5 份）
 └── memory/
     ├── global/profile.md          # 全局个人习惯（硬上限 25 行）
     └── projects/<key>/notes.md    # local 模式下的项目核心笔记（硬上限 40 行）
@@ -154,7 +156,7 @@ pro-memory import-legacy /path/to/workspace --recursive --dry-run
 | --- | --- |
 | `pro-memory setup` | 初始化 `~/.pro-memory/config.json`，支持 `--bootstrap-wake` |
 | `pro-memory config list \| set <k> <v> \| unset <llm.api_key\|recall.api_key>` | 查看（脱敏）或修改配置与本机隔离凭据 |
-| `pro-memory sync [--dry-run] [--bootstrap]` | 增量读取 Wake / Hook 队列并用自配模型整理 |
+| `pro-memory sync [--dry-run] [--bootstrap] [--wait-idle] [--idle-grace N] [--max-wait N]` | 增量读取 Wake / Hook 队列并用自配模型整理 |
 | `pro-memory add "<text>" [--global] [--category ...]` | 手动记录一条记忆并立即刷新硬上限 Markdown |
 | `pro-memory search "<query>" [--mode local\|decision] [--limit 5]` | 检索记忆（支持指定本地程序化或 Jev 决策模式对照） |
 | `pro-memory list [--global] [--status active]` | 列出当前记忆条目与 ID |

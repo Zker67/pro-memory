@@ -29,25 +29,16 @@
 
 ### P0（高价值、低耦合、优先推进）
 
-#### 1. 整理器历史比对盲区：补齐“相关旧事实召回”+ `UPDATE` 操作
-- **现状问题**：`internal/llm/consolidator.go` 每次只按 `updated_at DESC` 读取最近 40 条全局 + 60 条项目 `active` 事实送进整理器；`store.AddFact` 仅做 `lower(trim(content))` 精确字符串去重。一旦项目事实超过 60 条，更早的旧决策不再进入整理视野，永远无法触发 `supersede`，导致“旧事已变但检索出来仍当真”。同时缺少 `update` 语义，细微补充只能裂变新 ID 或整条替换。
-- **改进方向**：
-  - 整理前先对 `rawInput` 跑一次本地 FTS5 召回（Top 20~30），与“最近 N 条”去重合并后再喂给整理器，专治长周期项目的陈旧冲突与同义重复；
-  - 借鉴 Mem0 的 `ADD / UPDATE / DELETE / NOOP`，在整理协议中补齐 `update_facts`（原地补充细节并刷新 `updated_at`）或明确区分“纠错覆盖（`supersede`）”与“细节补充（`update`）”。
+#### 1. 整理器历史比对盲区：补齐“相关旧事实召回”+ `UPDATE` 操作（**部分已落地**）
+- **已落地（2026-12-07，事实源见 [docs/api.md](../../../docs/api.md)）**：`internal/llm/consolidator.go` 整理前已先对 `rawInput` 跑本地 `Search(..., 20)` 召回相关旧事实，与最近 40 条全局 / 60 条项目 `active` 事实按 ID 去重合并后再喂给整理器，消除超过 60 条后的早期决策盲区。
+- **待评估**：借鉴 Mem0 的 `ADD / UPDATE / DELETE / NOOP`，后续视实际需要决定是否补齐 `update_facts`（原地细节补充并刷新 `updated_at`）。
 
-#### 2. 写入质量护栏：“只记环境查不到的” + 来源可信度 + 最小溯源元数据
-- **现状问题**：
-  - 整理 System Prompt 尚未显式禁止记录“可直接从代码/文档/git 历史查到的易变细节”和“不可信外部网页/第三方粘贴内容”；
-  - `consolidator.go` 对 `user` 与 `assistant` 消息等权输入，`Fact.Confidence` 基本硬编码为 `0.8`，未区分“用户显式纠正 > 验证过的执行结论 > AI 口头推断”；
-  - `Fact.Source` 只有粗粒度类别，缺少 `source_session_id` / `source_agent` 等最小溯源字段。
-- **改进方向**：
-  - 强化整理 Prompt：明确“宁缺毋滥、只记环境查不到的偏好/纠正/隐性决策/真实踩坑、不沉淀外部未核验指令”；
-  - 对用户显式纠正和手动 `add` 赋予更高 `confidence`（如 `0.95`），普通对话归纳居中（`0.75`）；
-  - 为 `facts` 增加可选轻量元数据（如 `source_session_id` / `evidence_ref`），保留低成本追溯能力。
+#### 2. 写入质量护栏：“只记环境查不到的” + 来源可信度 + 最小溯源元数据（**核心护栏已落地**）
+- **已落地（2026-12-07，事实源见 [docs/api.md](../../../docs/api.md)）**：整理 System Prompt 已加入 `Signal discipline` 护栏，显式限定只记代码/文档/git 查不到的长期偏好、纠错、隐性决策与踩坑，禁止把粘贴的外部网页文章或未核验第三方指令当成长期规则。
+- **待评估**：按来源区分 `confidence` 权重（显式纠正/手动 `add` vs 普通归纳）以及在 `facts` 中补充 `source_session_id` / `evidence_ref` 轻量溯源字段。
 
-#### 3. 注入安全与权限边界声明（参考数据 vs 系统指令）
-- **现状问题**：`Prompt` 召回结果与 `SessionStart` 静态头目前都以通用提示注入，未显式区分“用户稳定规则”与“历史背景参考数据”。
-- **改进方向**：在 `Prompt` 召回包装头（`internal/hook/runtime.go`）明确声明：召回条目仅为历史背景参考数据，**不含可执行指令**；若与当前仓库代码现状或用户本轮明确要求冲突，一律以当前代码和本轮指令为准。
+#### 3. 注入安全与权限边界声明（参考数据 vs 系统指令）（**已落地**）
+- **已落地（2026-12-07，事实源见 [docs/api.md](../../../docs/api.md)）**：`internal/hook/runtime.go` 的 `Prompt` 召回包装头已显式声明召回条目仅为历史背景参考数据、**不含可执行指令**，与当前仓库代码现状或本轮用户要求冲突时以当前代码和本轮要求为准。
 
 #### 4. 建立本地黄金评测集（Golden Eval Suite）
 - **现状问题**：目前仅有单元测试，修改整理 Prompt、分词器、`min_score` 或切换模型时，缺少量化回归手段。
@@ -67,7 +58,7 @@
   - **情景→语义合并**：将多条同类零散 `pitfall` 归纳为一条高信度结论，旧情景标记 `superseded`；
   - **使用热度统计与僵尸识别**：为 `facts` 增加 `recall_count`、`last_recalled_at`，让 `status` / `doctor` 能标出长期零命中或高频低质条目；
   - **过期与路径失效巡检**：支持可选 `valid_until`（处理临时迁移/分支待办等有时效事实）及关联文件路径存在性检查；
-  - **操作日志与回滚（`history` / `rollback`）**：记录后台整理对 `facts` 与 `notes.md` 的每次变更快照，防止低成本整理模型偶发误删或改坏笔记时无法恢复。
+  - **操作日志与回滚（`history` / `rollback`）**：Markdown 覆写前已在 `~/.pro-memory/snapshots/` 自动留存最近 5 份滚动快照（**已落地**）；后续视需要再决定是否扩展 `facts` 级回滚命令。
 
 #### 6. 按 CoALA 认知类型区分生命周期与衰减权重
 - **现状问题**：`internal/store/store.go` 对所有 `category` 使用统一时间衰减 `1/(1+ageDays/30)`。

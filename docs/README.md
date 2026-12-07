@@ -5,6 +5,7 @@
 ## 一层入口
 
 - [架构索引](./architecture/README.md)
+- [设计初衷与核心原则](./architecture/design-principles.md)
 - [单一信息源说明](./architecture/source-of-truth.md)
 - [项目结构总览](./architecture/project-structure.md)
 - [运行与部署说明](./operations.md)
@@ -16,9 +17,10 @@
 
 ### 新成员或新会话
 
-1. 先看 [项目结构总览](./architecture/project-structure.md)，确认目录职责。
-2. 再看 [单一信息源说明](./architecture/source-of-truth.md)，确认同类信息应该维护在哪里。
-3. 按任务需要进入具体专题文档、计划或外部参考。
+1. 先看 [设计初衷与核心原则](./architecture/design-principles.md)，明确产品边界、体验底线与触发哲学。
+2. 再看 [项目结构总览](./architecture/project-structure.md)，确认目录职责。
+3. 再看 [单一信息源说明](./architecture/source-of-truth.md)，确认同类信息应该维护在哪里。
+4. 按任务需要进入具体专题文档、计划或外部参考。
 
 ### 需要改代码
 

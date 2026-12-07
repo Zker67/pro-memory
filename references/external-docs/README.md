@@ -22,8 +22,8 @@ references/external-docs/
 
 | 名称 | 来源 | 版本/日期 | 用途 | 状态 |
 |---|---|---|---|---|
-| [Agent Memory 体系与原理（上下篇）](./agent-memory-primer/README.md) | [上篇](https://linux.do/t/topic/3236449) / [下篇](https://linux.do/t/topic/3312539)（LINUX DO） | 2026-12-07 | Agent Memory 认知分类、上下文工程、通用四组件三数据流、五大实现路线与评测体系对标 | 已沉淀，改进项待立项 |
+| [Agent Memory 体系与原理（上下篇）](./agent-memory-primer/README.md) | [上篇](https://linux.do/t/topic/3236449) / [下篇](https://linux.do/t/topic/3312539)（LINUX DO） | 2026-12-07 | Agent Memory 认知分类、上下文工程、通用四组件三数据流、五大实现路线与评测体系对标 | 核心 P0 已采纳落地，其余待评估 |
 
 ## 采纳记录
 
-- **2026-12-07**（[agent-memory-primer/notes.md](./agent-memory-primer/notes.md)）：完成与 `pro-memory v0.3.0` 架构对标，确认延续“黑盒窄接口 + 透明有界 Markdown + SQLite/FTS5 本地底座 + 软失效”，并梳理出 P0～P2 候选改进项（整理器历史冲突召回、写入护栏与溯源、数据/指令权限隔离、本地评测集、独立维护流等），待确认优先级后转入 `plans/`。
+- **2026-12-07**（[agent-memory-primer/notes.md](./agent-memory-primer/notes.md)）：完成与 `pro-memory v0.3.0` 架构对标，确认延续“黑盒窄接口 + 透明有界 Markdown + SQLite/FTS5 本地底座 + 软失效”；其中 **整理前相关旧事实召回合并**、**写入信号护栏 + Markdown 滚动快照**、**召回注入参考数据与指令边界声明** 3 项已落地并同步至 [docs/api.md](../../docs/api.md)，其余中长期候选（本地评测集、独立维护流、`update_facts`、按认知类型衰减等）保留待实际使用一段时间后再评估。

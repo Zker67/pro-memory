@@ -14,6 +14,7 @@
 |---|---|---|
 | 项目定位、快速启动、文档分流 | `README.md` | 其他文档只引用 |
 | AI 协作入口、开发约束、项目不变量 | `AGENTS.md` | `README.md` 只提示入口 |
+| 产品愿景、组件取舍、体验底线、触发哲学 | `docs/architecture/design-principles.md` | README、AGENTS 和其他文档只引用 |
 | 目录结构、模块职责、架构边界 | `docs/architecture/project-structure.md` | README 和 AGENTS 只做摘要 |
 | 单一信息源规则 | `docs/architecture/source-of-truth.md` | 其他文档只链接 |
 | 运行、配置、部署 | `docs/operations.md` | README 只保留最短启动说明 |

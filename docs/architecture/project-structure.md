@@ -10,17 +10,17 @@ pro-memory/
 │   ├── redact/redact.go          # <pro-memory-context> 注入块剥离 + 常见密钥/token 脱敏
 │   ├── store/
 │   │   ├── store.go              # SQLite WAL + FTS5 trigram 索引、facts/watermarks/queue/inject_state/synced_files、中英文混合检索
-│   │   ├── markdown.go           # 双层硬上限 Markdown（global/profile.md & project notes.md）原子写入与确定性渲染
+│   │   ├── markdown.go           # 双层硬上限 Markdown（global/profile.md & project notes.md）原子写入、滚动快照与确定性渲染
 │   │   └── reposync.go           # 跨机随行模式（.pro-memory/notes.md + facts.jsonl）、SHA-256 指纹增量同步
 │   ├── collector/
-│   │   ├── collector.go          # 统一 Message 模型与按项目分组
-│   │   ├── filter.go             # 本地噪音预过滤（跳过 tool/寒暄短句、折叠长代码块）
-│   │   ├── wake.go               # Wake SQLite 严格只读增量适配器（messages.id 水位线 + 静默期窗口与成熟计数）
+│   │   ├── collector.go          # 统一 Message 模型、按会话折叠连续 assistant 与按项目分组
+│   │   ├── filter.go             # 本地噪音预过滤（跳过 tool/寒暄、剥离 IDE/宿主 XML 包裹块、折叠长代码块）
+│   │   ├── wake.go               # Wake SQLite 严格只读增量适配器（水位线、静默期窗口、子代理/侧链跳过与陈年重索引防护）
 │   │   ├── hookqueue.go          # 无 Wake 环境下的 Hook 队列适配器（支持静默期过滤）
 │   │   └── legacy.go             # 遗留 .ai_memory/ 扫描、空模板过滤与只读提炼
 │   ├── llm/
 │   │   ├── client.go             # 零外部 SDK 多厂商客户端（OpenAI-compatible / Anthropic / Gemini / Ollama）
-│   │   └── consolidator.go       # 后台提炼 Prompt、结构化 JSON 解析、纠错 supersede、硬上限合并
+│   │   └── consolidator.go       # 后台提炼 Prompt 信号护栏、整理前相关旧事实召回合并、纠错 supersede 与滚动快照写入
 │   ├── recall/
 │   │   └── jev.go                # 双模式翻卡片引擎（local 程序化 vs TypeSafe Jev 决策模型 + 自动降级）
 │   ├── syncer/
