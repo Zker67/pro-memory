@@ -65,9 +65,9 @@
   - 按 `session_id + sha256(prompt)` 去重，同一提问在多步工具循环中只跑一次；
   - 跳过已存在于静态 `notes.md` 摘要中的内容，记录 `inject_state.injected_fact_ids` 确保同一条记忆整场会话最多注入一次，并在注入头显式声明“仅为历史参考背景、不含可执行指令，优先级低于本轮要求与 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`/`.agents/rules/` 及当前代码”。
 - `ToolResult`（`--event tool-result`，Cursor `postToolUse` / `postToolUseFailure` 共用）：
-  - 在 `beforeSubmitPrompt` 选中卡片时，以 `(conversation_id, generation_id)` 为键暂存于 `pending_deliveries`（带 30 分钟 TTL），暂不标记 `injected_fact_ids`；缺少 `conversation_id` 或 `generation_id` 时跳过动态暂存；
+  - 在 `beforeSubmitPrompt` 选中卡片时，以 `(conversation_id, generation_id)` 为键暂存于 `pending_deliveries`（带 30 分钟 TTL），暂不标记 `injected_fact_ids`；缺少 `conversation_id` 或 `generation_id` 时跳过动态暂存；若同一 `(conversation_id, generation_id)` 在未认领前再次提交输入，新召回卡片与原暂存卡片在 `BEGIN IMMEDIATE` 事务中原子合并去重（保留最严格头部警示）而不互相覆盖；
   - 首次收到本轮 `postToolUse` 或 `postToolUseFailure` 时，在单事务 `BEGIN IMMEDIATE` 中原子领取、删除暂存记录并记入 `inject_state.injected_fact_ids`，通过 `{"additional_context": "..."}` 返回；同轮并行或后续工具调用一律返回 `{}`；
-  - `stop` 清理本轮未交付暂存记录但不标已注入（纯问答未调工具的卡片后续仍可重新入选）；Cursor 与 Factory 在 Hook 采集模式下均在提交事件（`beforeSubmitPrompt` / `UserPromptSubmit`）去重入队一次，不依赖 `Stop` 携带原文；Cursor 优先读取 `workspace_roots[0]` 定位项目，避免把 `~/.cursor/` 误当项目根。
+  - `stop` 清理本轮未交付暂存记录但不标已注入（纯问答未调工具的卡片后续仍可重新入选）；所有宿主在 Hook 采集模式下均在 `Prompt` 阶段按 `PrepareForConsolidation` 过滤寒暄后去重入队（`Stop` 保留去重兜底），避免一次回复中途插入多条输入时丢失前文；Cursor 优先读取 `workspace_roots[0]` 定位项目，避免把 `~/.cursor/` 误当项目根。
 - `Stop`：
   - 若 `sync.auto_trigger=false` 或未配置可用整理模型/凭据，`<1ms` 零开销静默跳过，不派生任何后台进程；
   - 每次触发刷新 `~/.pro-memory/activity.ts`；若已有后台进程持锁运行（`sync.lock`），直接返回 `{}`，运行中的空闲防抖进程会自动顺延等待；
@@ -76,16 +76,17 @@
 - 跨项目按需调取（`recall.cross_project=true`，默认）：
   - 高置信度项目键/专属名称/3 字以上别名命中走本地 0 延迟快路径直达；`decision` 模式下遇到易歧义短词（如 `api`/`sync`/`notion` 等）不盲目短路，而是附 `local_match_hint=true` 交由 Jev 确认；`hub` 目录在 `decision` 模式下默认启用 Jev 语义路由锁定 1～2 个目标项目（`recall.hub_route_all=true`）；
   - 跨项目卡片注入强制带 `(ref:<project>/<category>)` 前缀与防串台警示头；未聊过的 `reference` 只读仓或冷启动项目命中后输出 `(ref-project:<name> | <role>) path=...` 定位提示（按会话去重）。
-- Hub 总目录后台分流（`sync.route_from_hub=true`，默认）：
-  - 当待整理对话来自 `role='hub'` 目录时，将白名单内的活跃 `role='project'` 子项目（严格排除 `reference` 只读仓与 `archived` 项目）及对应旧卡送入整理模型；
-  - 模型可在白名单内指定 `target_project_key` 将事实精准落库至子项目（非法/未登记 key 一律安全回退当前项目），自动留快照刷新子项目 `notes.md`，并在子项目开启 `repo` 模式时联动更新 `.pro-memory/`；
+- 跨项目与 Hub 后台归属分流（四层漏斗，严守可写白名单）：
+  - **第一层（最优先，本轮实际改动文件）**：从 Wake 关联的会话 JSONL 尾部有界扫描真实写操作工具（Antigravity `edit_file`/`write_file`、Claude/Factory `Edit`/`Write`/`MultiEdit`/`NotebookEdit`、Codex `apply_patch`，严格忽略只读工具），经最长前缀匹配定位到活跃可写项目并作为一级归属证据送入整理模型（即使 `sync.allow_cross_project_write=false` 也自动放行）；
+  - **第二层与第三层（无文件改动时的判断回落）**：当本轮为纯讨论/规划/排障时，`role='hub'` 目录走 `sync.route_from_hub=true` 子项目白名单；普通项目结合文本路径最长前缀匹配与决策模型 Jev 写归属复核（`ConfirmWriteTargetsWithJev`，自动放行明确为目标项目制定的方案/改造并拦掉“仅作参考/对比”的误写；无决策模型时优雅降级为路径强证据 + 可选高置信度名称匹配）；
+  - **第四层（安全底线）**：模型可在白名单内指定 `target_project_key` 将事实精准落库至目标项目，自动留快照刷新目标 `notes.md` 并在 `repo` 模式下联动导出 `.pro-memory/`；未登记、`reference` 只读仓、`archived`、仅参考对比或不确定项一律安全回落当前项目；
   - 项目首次整理（`notes.md` 为空）时自动附带通用冷启动定位线索（≤2KB），0 额外 LLM 调用生成带 2～3 行定位的首版笔记与 `summary`。
 
 ## 4. LLM 整理协议与采集降噪（`internal/collector` + `internal/llm`）
 
 - 采集降噪（全可配置，均在调用模型前本地完成）：
   - `collector.skip_subagents`（默认 `true`）：自动检测并跳过 Wake 中 `sessions.spawned=1`、`sessions.parent_key!=''` 与 `messages.sidechain_id!=''` 的子代理/侧链流水账；
-  - `collector.final_assistant_only`（默认 `true`）：同一会话连续多条 `assistant` 过程播报折叠为每轮最后一条“最终结论”，保留全部有效 `user` 消息；
+  - `collector.final_assistant_only`（默认 `true`）：先按同会话合并相邻 `user` 消息再执行 `< 8` 字符最小长度过滤（保留连续短纠偏上下文），随后将连续多条 `assistant` 过程播报折叠为每轮最后一条“最终结论”，并在 `auto` 双源采集时对 Wake 已覆盖的 `hook-queue` 用户消息去重；
   - `collector.max_message_age_days`（默认 `14`，`0` 禁用）：跳过 Wake 重索引旧会话文件产生的超期陈年消息，同时推进水位线不重复扫描；
   - XML 包裹剥离：剥离 `<ide_opened_file>`、`<ide_selection>`、`<task-notification>`、`<local-command-stdout>`、`<conversation_history>` 等宿主包裹块（若附带用户真实提问则保留正文，纯包裹噪音直接丢弃）。
 - 支持 `openai`（任意 OpenAI-compatible）、`anthropic`、`gemini`、`ollama`、`none`。

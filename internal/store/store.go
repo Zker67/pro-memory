@@ -867,8 +867,37 @@ func (s *Store) RecordInjectedFactIDs(sessionID string, newIDs []string) error {
 	return err
 }
 
+// GetStagedFactIDs returns the set of fact IDs currently staged (not yet claimed or expired)
+// for (sessionID, generationID) without marking them as permanently injected.
+func (s *Store) GetStagedFactIDs(sessionID, generationID string) map[string]bool {
+	out := make(map[string]bool)
+	sessionID = strings.TrimSpace(sessionID)
+	generationID = strings.TrimSpace(generationID)
+	if sessionID == "" || generationID == "" {
+		return out
+	}
+	now := time.Now().Unix()
+	var factCSV string
+	err := s.db.QueryRow(`
+		SELECT fact_ids
+		FROM pending_deliveries
+		WHERE session_id = ? AND generation_id = ? AND expires_at > ?
+	`, sessionID, generationID, now).Scan(&factCSV)
+	if err != nil || strings.TrimSpace(factCSV) == "" {
+		return out
+	}
+	for _, id := range strings.Split(factCSV, ",") {
+		if t := strings.TrimSpace(id); t != "" {
+			out[t] = true
+		}
+	}
+	return out
+}
+
 // StagePendingDelivery stores recalled cards keyed by (sessionID, generationID) for deferred
 // first-tool delivery (used by Cursor where beforeSubmitPrompt cannot inject context directly).
+// When another prompt is submitted within the same (sessionID, generationID) before the staged
+// cards are claimed, facts and context lines are atomically merged and deduplicated instead of overwritten.
 // Staging NEVER marks fact IDs as injected; they are only recorded upon atomic claim.
 func (s *Store) StagePendingDelivery(sessionID, generationID, host, projectKey string, factIDs []string, contextText string, ttl time.Duration) error {
 	sessionID = strings.TrimSpace(sessionID)
@@ -886,29 +915,138 @@ func (s *Store) StagePendingDelivery(sessionID, generationID, host, projectKey s
 		expiresAt = now + 1
 	}
 
-	var cleanIDs []string
-	seen := make(map[string]bool, len(factIDs))
-	for _, id := range factIDs {
-		t := strings.TrimSpace(id)
-		if t != "" && !seen[t] {
-			seen[t] = true
-			cleanIDs = append(cleanIDs, t)
+	conn, err := s.db.Conn(context.Background())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
 		}
+	}()
+
+	_, _ = conn.ExecContext(context.Background(), `DELETE FROM pending_deliveries WHERE expires_at <= ?`, now)
+
+	var existingFactCSV, existingContext string
+	err = conn.QueryRowContext(context.Background(), `
+		SELECT fact_ids, context_text
+		FROM pending_deliveries
+		WHERE session_id = ? AND generation_id = ? AND expires_at > ?
+	`, sessionID, generationID, now).Scan(&existingFactCSV, &existingContext)
+
+	mergedIDs := mergeUniqueIDs(strings.Split(existingFactCSV, ","), factIDs)
+	mergedContext := contextText
+	if err == nil && strings.TrimSpace(existingContext) != "" {
+		mergedContext = mergePendingContextText(existingContext, contextText)
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 
-	_, _ = s.db.Exec(`DELETE FROM pending_deliveries WHERE expires_at <= ?`, now)
-	_, err := s.db.Exec(`
-		INSERT INTO pending_deliveries(session_id, generation_id, host, project_key, fact_ids, context_text, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(session_id, generation_id) DO UPDATE SET
-			host = excluded.host,
-			project_key = excluded.project_key,
-			fact_ids = excluded.fact_ids,
-			context_text = excluded.context_text,
-			created_at = excluded.created_at,
-			expires_at = excluded.expires_at
-	`, sessionID, generationID, host, projectKey, strings.Join(cleanIDs, ","), contextText, now, expiresAt)
-	return err
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = conn.ExecContext(context.Background(), `
+			INSERT INTO pending_deliveries(session_id, generation_id, host, project_key, fact_ids, context_text, created_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, sessionID, generationID, host, projectKey, strings.Join(mergedIDs, ","), mergedContext, now, expiresAt)
+	} else {
+		_, err = conn.ExecContext(context.Background(), `
+			UPDATE pending_deliveries
+			SET host = ?, project_key = ?, fact_ids = ?, context_text = ?, created_at = ?, expires_at = ?
+			WHERE session_id = ? AND generation_id = ?
+		`, host, projectKey, strings.Join(mergedIDs, ","), mergedContext, now, expiresAt, sessionID, generationID)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(context.Background(), `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func mergeUniqueIDs(lists ...[]string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, list := range lists {
+		for _, id := range list {
+			t := strings.TrimSpace(id)
+			if t != "" && !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+func parseWrappedContext(text string) (header string, lines []string, wrapped bool) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, redact.InjectOpenTag) || !strings.HasSuffix(trimmed, redact.InjectCloseTag) {
+		return "", nil, false
+	}
+	inner := strings.TrimPrefix(trimmed, redact.InjectOpenTag)
+	inner = strings.TrimSuffix(inner, redact.InjectCloseTag)
+	inner = strings.TrimSpace(strings.ReplaceAll(inner, "\r\n", "\n"))
+	if inner == "" {
+		return "", nil, false
+	}
+	rawLines := strings.Split(inner, "\n")
+	header = strings.TrimSpace(rawLines[0])
+	for _, ln := range rawLines[1:] {
+		t := strings.TrimSpace(ln)
+		if t != "" {
+			lines = append(lines, t)
+		}
+	}
+	return header, lines, true
+}
+
+func mergePendingContextText(existing, incoming string) string {
+	existing = strings.TrimSpace(existing)
+	incoming = strings.TrimSpace(incoming)
+	if existing == "" {
+		return incoming
+	}
+	if incoming == "" || existing == incoming {
+		return existing
+	}
+	h1, l1, ok1 := parseWrappedContext(existing)
+	h2, l2, ok2 := parseWrappedContext(incoming)
+	if !ok1 || !ok2 {
+		if strings.Contains(existing, incoming) {
+			return existing
+		}
+		return existing + "\n\n" + incoming
+	}
+
+	// Pick the stricter header (cross-project warning beats single-project header) and preserve /planned note if either has it.
+	header := h1
+	if strings.Contains(h2, "ref:/ref-project:") && !strings.Contains(h1, "ref:/ref-project:") {
+		header = h2
+	} else if len(h2) > len(h1) && !strings.Contains(h1, "ref:/ref-project:") {
+		header = h2
+	}
+	const plannedNote = " Note: entries tagged /planned are agreed-but-not-yet-implemented plans — do NOT assume they already exist in code."
+	if (strings.Contains(h1, "entries tagged /planned") || strings.Contains(h2, "entries tagged /planned")) &&
+		!strings.Contains(header, "entries tagged /planned") {
+		header += plannedNote
+	}
+
+	var mergedLines []string
+	seen := make(map[string]bool, len(l1)+len(l2))
+	for _, ln := range append(l1, l2...) {
+		if !seen[ln] {
+			seen[ln] = true
+			mergedLines = append(mergedLines, ln)
+		}
+	}
+	return redact.InjectOpenTag + "\n" + header + "\n" + strings.Join(mergedLines, "\n") + "\n" + redact.InjectCloseTag
 }
 
 // ClaimPendingDelivery atomically claims and deletes the staged delivery for (sessionID, generationID)

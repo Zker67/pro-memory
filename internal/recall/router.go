@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
@@ -427,4 +428,139 @@ func (e *Engine) buildRoutingProjectPool(curRec store.ProjectRecord, hasCur bool
 		pool = pool[:capN]
 	}
 	return pool, nil
+}
+
+const (
+	writeRouteMaxCandidates = 12
+	writeRouteMinThreshold  = 0.65
+	writeRouteTimeout       = 3 * time.Second
+)
+
+// ConfirmWriteTargetsWithJev uses the configured decision model (Jev) to verify whether a
+// conversation transcript (without direct modified-file proof) genuinely establishes durable
+// changes, plans, or decisions belonging to any of the candidate writable projects — filtering
+// out reference-only mentions and comparisons.
+func (e *Engine) ConfirmWriteTargetsWithJev(ctx context.Context, curRec store.ProjectRecord, hasCur bool, transcript string, candidates []store.ProjectRecord) ([]store.ProjectRecord, error) {
+	if e.cfg.Recall.Mode != "decision" {
+		return nil, errors.New("decision recall mode disabled")
+	}
+	apiKey, _ := e.cfg.ResolveRecallAPIKey(e.homeDir)
+	if apiKey == "" {
+		return nil, errors.New("missing recall API key")
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	if len(candidates) > writeRouteMaxCandidates {
+		candidates = candidates[:writeRouteMaxCandidates]
+	}
+	entries := make([]projectCandidateEntry, 0, len(candidates))
+	projMap := make(map[string]projectCandidateState, len(candidates))
+	for i, p := range candidates {
+		sid := formatShortID("P", i+1)
+		entries = append(entries, projectCandidateEntry{ShortID: sid, Rec: p})
+		projMap[sid] = projectCandidateState{
+			Name:    p.Name,
+			Role:    p.Role,
+			Aliases: strings.TrimSpace(p.Aliases),
+			Summary: strings.TrimSpace(p.Summary),
+		}
+	}
+
+	excerpt := compactTranscriptForJev(transcript, 3000)
+	state := map[string]any{
+		"transcript": excerpt,
+		"projects":   projMap,
+	}
+	if hasCur {
+		state["current_workspace"] = workspaceContext{
+			Project: curRec.Name,
+			Role:    curRec.Role,
+			Summary: strings.TrimSpace(curRec.Summary),
+		}
+	}
+
+	questions := map[string]any{
+		"has_cross_project_write": map[string]any{
+			"type":         "noul",
+			"instructions": "Does `transcript` establish durable decisions, modifications, bugfixes/pitfalls, conventions, or agreed plans that BELONG TO one or more projects in `projects` (rather than only working on `current_workspace` or merely citing another project as a reference/comparison)?",
+			"criteria": map[string]string{
+				"true":  "The conversation is directly modifying, planning, debugging, or making durable decisions for at least one listed project in `projects` (including assistant summaries stating what was changed or decided for that project).",
+				"false": "The conversation is only about `current_workspace`, or only cites a listed project as inspiration, comparison, or upstream reference while modifying `current_workspace`.",
+			},
+		},
+	}
+	for _, ent := range entries {
+		questions["write::"+ent.ShortID] = map[string]any{
+			"type":         "noul",
+			"instructions": fmt.Sprintf("Should durable memory from `transcript` be WRITTEN into project `projects.%s`?", ent.ShortID),
+			"criteria": map[string]string{
+				"true":  "The transcript directly modifies, configures, debugs, plans, or establishes durable rules/decisions specifically for this project.",
+				"false": "This project is unrelated, only incidentally mentioned, or only used as a reference/comparison while working on another project.",
+			},
+		}
+	}
+
+	reqCtx := ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(reqCtx, writeRouteTimeout)
+	defer cancel()
+
+	resp, err := e.callSystemOne(reqCtx, apiKey, map[string]any{
+		"model":     e.cfg.Recall.Model,
+		"state":     state,
+		"questions": questions,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	threshold := e.cfg.Recall.MinNoul
+	if threshold < writeRouteMinThreshold || threshold >= 1 {
+		threshold = writeRouteMinThreshold
+	}
+	gateAns, ok := resp.Answers["has_cross_project_write"]
+	if !ok {
+		return nil, errors.New("jev write-route response missing has_cross_project_write")
+	}
+	if gateAns.Noul < threshold {
+		return nil, nil
+	}
+
+	type scored struct {
+		rec  store.ProjectRecord
+		noul float64
+	}
+	var ranked []scored
+	for _, ent := range entries {
+		score := lookupAnswerNoul(resp.Answers, "write::"+ent.ShortID, ent.Rec.Key)
+		if score >= threshold {
+			ranked = append(ranked, scored{rec: ent.Rec, noul: score})
+		}
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].noul != ranked[j].noul {
+			return ranked[i].noul > ranked[j].noul
+		}
+		return ranked[i].rec.UpdatedAt > ranked[j].rec.UpdatedAt
+	})
+	out := make([]store.ProjectRecord, 0, len(ranked))
+	for _, item := range ranked {
+		out = append(out, item.rec)
+	}
+	return out, nil
+}
+
+func compactTranscriptForJev(text string, maxRunes int) string {
+	s := strings.TrimSpace(text)
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	headLen := maxRunes / 3
+	tailLen := maxRunes - headLen
+	return string(runes[:headLen]) + "\n...\n" + string(runes[len(runes)-tailLen:])
 }

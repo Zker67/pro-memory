@@ -133,7 +133,7 @@ func failOpenOutput(host, event string) []byte {
 // Execute runs a single hook invocation with a hard millisecond deadline.
 // On timeout or error it always fails open so it never stalls or blocks the user's session.
 func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string, stdin io.Reader) ([]byte, error) {
-	needPromptCapture := event == EventPrompt && (host == HostCursor || host == HostFactory) && cfg.Collector.Mode != "wake"
+	needPromptCapture := event == EventPrompt && cfg.Collector.Mode != "wake"
 	if !cfg.Injection.Enabled && event != EventStop && !needPromptCapture {
 		return failOpenOutput(host, event), nil
 	}
@@ -243,7 +243,8 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		sessionID := payload.ResolveSessionID()
 		generationID := payload.ResolveGenerationID()
 
-		shouldCaptureAtSubmit := (host == HostCursor || host == HostFactory) && cfg.Collector.Mode != "wake" && len([]rune(strings.TrimSpace(promptText))) >= 8
+		_, okCapture := collector.PrepareForConsolidation("user", promptText)
+		shouldCaptureAtSubmit := cfg.Collector.Mode != "wake" && okCapture
 		canRecall := cfg.Injection.Enabled && cfg.Injection.PromptRecall && !shouldSkipPromptRecall(promptText)
 		if host == HostCursor && (sessionID == "" || generationID == "") {
 			// Cursor deferred delivery is strictly scoped to (conversation_id, generation_id); skip dynamic staging if missing.
@@ -262,18 +263,14 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		// Deduplicate per session + turn/prompt so multi-step loops or retries only process once per user turn.
 		isNewPrompt := true
 		if sessionID != "" && strings.TrimSpace(promptText) != "" {
-			hashInput := promptText
-			if generationID != "" {
-				hashInput = generationID + "\n" + promptText
-			}
-			sum := sha256.Sum256([]byte(hashInput))
-			promptHash := hex.EncodeToString(sum[:8])
+			promptHash := computePromptHash(generationID, promptText)
 			if isNew, markErr := st.CheckAndMarkPrompt(sessionID, promptHash); markErr == nil {
 				isNewPrompt = isNew
 			}
 		}
 
-		// Cursor and Factory Stop events do not carry the user's prompt; capture once at submit time when hook collector is active.
+		// Capture every new substantive user prompt at submit time when hook collector is active
+		// so mid-turn interjections are never lost before Stop fires.
 		if shouldCaptureAtSubmit && isNewPrompt {
 			_ = st.EnqueueCapture(store.QueuedEvent{
 				Host:        host,
@@ -295,6 +292,13 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		}
 
 		alreadyInjected := st.GetInjectedFactIDs(sessionID)
+		if host == HostCursor {
+			// Exclude facts already staged for this (sessionID, generationID) so follow-up prompts
+			// in the same generation bring in distinct cards without prematurely marking them injected.
+			for id := range st.GetStagedFactIDs(sessionID, generationID) {
+				alreadyInjected[id] = true
+			}
+		}
 		projNotesPath, _ := store.ResolveProjectNotesPath(homeDir, proj)
 		staticCache := ""
 		if gMD, _ := store.ReadMarkdown(store.GlobalProfilePath(homeDir)); gMD != "" {
@@ -408,21 +412,31 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 			}
 		}
 
-		// 1) Lightweight local enqueue for open-source users without Wake (or when mode=hook/auto).
-		// Cursor and Factory capture the user prompt during submit (beforeSubmitPrompt / UserPromptSubmit) instead.
+		// 1) Fallback local enqueue on Stop for hosts/invocations where EventPrompt did not run,
+		// deduplicated against EventPrompt via CheckAndMarkPrompt so a turn is never captured twice.
 		if cfg.Collector.Mode != "wake" && host != HostCursor && host != HostFactory {
 			promptText := redact.StripInjected(payload.ResolvePrompt())
-			if len([]rune(strings.TrimSpace(promptText))) >= 8 {
+			if _, okCapture := collector.PrepareForConsolidation("user", promptText); okCapture {
 				if s := openStore(); s != nil {
-					_ = s.EnqueueCapture(store.QueuedEvent{
-						Host:        host,
-						SessionID:   payload.ResolveSessionID(),
-						ProjectKey:  proj.Key,
-						ProjectName: proj.Name,
-						ProjectRoot: proj.Root,
-						Role:        "user",
-						Text:        promptText,
-					})
+					sessionID := payload.ResolveSessionID()
+					shouldEnqueue := true
+					if sessionID != "" {
+						promptHash := computePromptHash(payload.ResolveGenerationID(), promptText)
+						if isNew, markErr := s.CheckAndMarkPrompt(sessionID, promptHash); markErr == nil {
+							shouldEnqueue = isNew
+						}
+					}
+					if shouldEnqueue {
+						_ = s.EnqueueCapture(store.QueuedEvent{
+							Host:        host,
+							SessionID:   sessionID,
+							ProjectKey:  proj.Key,
+							ProjectName: proj.Name,
+							ProjectRoot: proj.Root,
+							Role:        "user",
+							Text:        promptText,
+						})
+					}
 				}
 			}
 		}
@@ -473,6 +487,15 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 	default:
 		return []byte("{}"), nil
 	}
+}
+
+func computePromptHash(generationID, promptText string) string {
+	hashInput := promptText
+	if generationID != "" {
+		hashInput = generationID + "\n" + promptText
+	}
+	sum := sha256.Sum256([]byte(hashInput))
+	return hex.EncodeToString(sum[:8])
 }
 
 func withinWindow(st *store.Store, key string, now int64, windowSec int) bool {

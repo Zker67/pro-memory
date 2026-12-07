@@ -195,3 +195,158 @@ func TestShouldRewriteMarkdownGuardrails(t *testing.T) {
 	}
 }
 
+func TestModifiedFilesPrioritizeCrossProjectRoutingEvenWhenConfigDisabled(t *testing.T) {
+	home := t.TempDir()
+	st, err := store.Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ws := t.TempDir()
+	projADir := filepath.Join(ws, "workspace-a")
+	projBDir := filepath.Join(ws, "target-b")
+	refDir := filepath.Join(ws, "readonly-ref")
+	for _, d := range []string{projADir, projBDir, refDir} {
+		_ = os.MkdirAll(filepath.Join(d, ".git"), 0o755)
+	}
+	projA := project.Resolve(projADir)
+	projB := project.Resolve(projBDir)
+	refID := project.Resolve(refDir)
+
+	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: projA.Key, Name: projA.Name, Root: projA.Root, Role: project.RoleProject, Status: project.StatusActive})
+	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: projB.Key, Name: projB.Name, Root: projB.Root, Role: project.RoleProject, Status: project.StatusActive})
+	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: refID.Key, Name: refID.Name, Root: refID.Root, Role: project.RoleReference, Status: project.StatusActive})
+
+	var capturedUserPrompt string
+	var capturedSystemPrompt string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		for _, m := range req.Messages {
+			if m.Role == "system" {
+				capturedSystemPrompt = m.Content
+			}
+			if m.Role == "user" {
+				capturedUserPrompt = m.Content
+			}
+		}
+		outJSON := ConsolidationOutput{
+			AddFacts: []FactProposal{
+				{Scope: "project", Category: "decision", Content: "target-b switched capture to EventPrompt", Tags: "hook", TargetProjectKey: projB.Key},
+				// Attempt to route into reference repo even if modified -> must fall back to current project A.
+				{Scope: "project", Category: "fact", Content: "Workspace note", Tags: "note", TargetProjectKey: refID.Key},
+			},
+		}
+		rawOut, _ := json.Marshal(outJSON)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(rawOut)}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	cfg := config.Default()
+	cfg.LLM.Provider = "openai"
+	cfg.LLM.BaseURL = llmSrv.URL
+	cfg.LLM.Model = "mock-model"
+	cfg.Sync.AllowCrossProjectWrite = false // Even with flag off, actually modified files must route!
+	cfg.Recall.Mode = "local"
+	_ = config.SaveAPIKey(home, "mock-key")
+
+	cons := NewConsolidator(cfg, st)
+	msgs := []collector.Message{
+		{
+			AgentID: "antigravity",
+			Role:    "assistant",
+			Project: projA,
+			Text:    "Updated the prompt capture logic and ran all tests.",
+			ModifiedFiles: []string{
+				filepath.Join(projBDir, "internal", "hook", "runtime.go"),
+				filepath.Join(refDir, "README.md"),
+			},
+		},
+	}
+
+	_, sum, err := cons.ConsolidateMessages(context.Background(), projA, msgs, false)
+	if err != nil {
+		t.Fatalf("ConsolidateMessages: %v", err)
+	}
+	if !strings.Contains(capturedUserPrompt, "Files Actually Modified In This Batch") || !strings.Contains(capturedUserPrompt, "internal/hook/runtime.go") {
+		t.Fatalf("expected modified file evidence in user prompt, got:\n%s", capturedUserPrompt)
+	}
+	if !strings.Contains(capturedSystemPrompt, "Primary rule (modified files win)") {
+		t.Fatalf("expected conditional cross-project system prompt rule, got:\n%s", capturedSystemPrompt)
+	}
+	if strings.Contains(capturedUserPrompt, refID.Key) {
+		t.Fatalf("reference repo must never be added to writable routing allow-list")
+	}
+	if sum.RoutedTargets[projB.Key] != 1 {
+		t.Fatalf("expected 1 fact routed to target-b via modified files, got %+v", sum.RoutedTargets)
+	}
+	bFacts, _ := st.ListFacts(store.ScopeProject, projB.Key, store.StatusActive, 10)
+	if len(bFacts) != 1 || !strings.Contains(bFacts[0].Content, "EventPrompt") {
+		t.Fatalf("expected target-b fact persisted, got %+v", bFacts)
+	}
+}
+
+func TestJevWriteTargetConfirmationAllowsDecisionAndBlocksReferenceOnly(t *testing.T) {
+	home := t.TempDir()
+	st, err := store.Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ws := t.TempDir()
+	projADir := filepath.Join(ws, "alpha-app")
+	projBDir := filepath.Join(ws, "cuepad-launcher")
+	_ = os.MkdirAll(filepath.Join(projADir, ".git"), 0o755)
+	_ = os.MkdirAll(filepath.Join(projBDir, ".git"), 0o755)
+	projA := project.Resolve(projADir)
+	projB := project.Resolve(projBDir)
+	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: projA.Key, Name: projA.Name, Root: projA.Root, Role: project.RoleProject, Status: project.StatusActive})
+	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: projB.Key, Name: projB.Name, Root: projB.Root, Role: project.RoleProject, Summary: "Desktop app launcher", Status: project.StatusActive})
+
+	var jevScore float64
+	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"has_cross_project_write": map[string]any{"noul": jevScore},
+				"write::P01":              map[string]any{"noul": jevScore},
+			},
+		})
+	}))
+	defer jevSrv.Close()
+
+	cfg := config.Default()
+	cfg.Sync.AllowCrossProjectWrite = false
+	cfg.Recall.Mode = "decision"
+	cfg.Recall.BaseURL = jevSrv.URL
+	cfg.Recall.Model = "jev-latest"
+	_ = config.SaveRecallAPIKey(home, "mock-jev-key")
+
+	cons := NewConsolidator(cfg, st)
+	curRec, _ := st.GetProjectByKey(projA.Key)
+
+	// 1) Reference-only mention ("follow cuepad-launcher's tray style in alpha-app"): Jev returns low noul -> blocked.
+	jevScore = 0.15
+	planBlocked := cons.collectWritableRoutingTargets(context.Background(), projA, curRec, true, "参考 cuepad-launcher 的托盘样式来改 alpha-app", nil)
+	if len(planBlocked.Ordered) != 0 {
+		t.Fatalf("expected Jev low score to block reference-only mention from write allow-list, got %+v", planBlocked.Ordered)
+	}
+
+	// 2) Pure discussion/planning specifically for cuepad-launcher (no files modified yet): Jev confirms high noul -> allowed!
+	jevScore = 0.88
+	planAllowed := cons.collectWritableRoutingTargets(context.Background(), projA, curRec, true, "刚才聊下来，我们决定给 cuepad-launcher 增加全局热键配置", nil)
+	if len(planAllowed.Ordered) != 1 || planAllowed.Ordered[0].Key != projB.Key || planAllowed.EvidenceByKey[projB.Key] != "jev_confirmed" {
+		t.Fatalf("expected Jev confirmation to allow cuepad-launcher write target, got ordered=%+v evidence=%+v", planAllowed.Ordered, planAllowed.EvidenceByKey)
+	}
+}
+

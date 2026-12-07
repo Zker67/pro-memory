@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/Zker67/pro-memory/internal/collector"
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
+	"github.com/Zker67/pro-memory/internal/recall"
 	"github.com/Zker67/pro-memory/internal/store"
 )
 
@@ -67,17 +69,26 @@ func (c *Consolidator) ClientReady() error {
 }
 
 // ConsolidateMessages distills a single project's new messages into atomic facts,
-// supersedes contradicted memories, routes hub messages to allow-listed child projects when applicable,
-// and compacts bounded Markdown notes.
+// supersedes contradicted memories, routes cross-project/hub messages to allow-listed target projects
+// (prioritizing actually modified files, then path/Jev/hub fallback), and compacts bounded Markdown notes.
 func (c *Consolidator) ConsolidateMessages(ctx context.Context, proj project.Identity, msgs []collector.Message, dryRun bool) (ConsolidationOutput, ApplySummary, error) {
 	if len(msgs) == 0 {
 		return ConsolidationOutput{}, ApplySummary{ProjectKey: proj.Key}, nil
 	}
 	var transcript strings.Builder
+	var modifiedFiles []string
+	seenFiles := make(map[string]bool)
 	for _, m := range msgs {
 		transcript.WriteString(fmt.Sprintf("[%s/%s] %s\n", m.AgentID, m.Role, m.Text))
+		for _, fp := range m.ModifiedFiles {
+			k := strings.ToLower(filepath.ToSlash(strings.TrimSpace(fp)))
+			if k != "" && !seenFiles[k] {
+				seenFiles[k] = true
+				modifiedFiles = append(modifiedFiles, fp)
+			}
+		}
 	}
-	return c.consolidateRawText(ctx, proj, "incremental_transcript", transcript.String(), dryRun)
+	return c.consolidateRawTextWithFiles(ctx, proj, "incremental_transcript", transcript.String(), modifiedFiles, dryRun)
 }
 
 // ConsolidateLegacy distills legacy .ai_memory/ Markdown files into the project's new memory space.
@@ -100,6 +111,10 @@ func (c *Consolidator) BootstrapProjectFromDocs(ctx context.Context, proj projec
 }
 
 func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Identity, sourceTag, rawInput string, dryRun bool) (ConsolidationOutput, ApplySummary, error) {
+	return c.consolidateRawTextWithFiles(ctx, proj, sourceTag, rawInput, nil, dryRun)
+}
+
+func (c *Consolidator) consolidateRawTextWithFiles(ctx context.Context, proj project.Identity, sourceTag, rawInput string, modifiedFiles []string, dryRun bool) (ConsolidationOutput, ApplySummary, error) {
 	summary := ApplySummary{ProjectKey: proj.Key}
 	if store.IsRepoSynced(proj) {
 		_, _ = c.store.PullRepoIntoStore(proj)
@@ -143,15 +158,19 @@ func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Iden
 		coldStartSnippet = hints.ContextSnippet
 	}
 
-	// Cross-project write routing allow-list (default: only hub -> active writable child projects; NEVER reference or archived).
-	writableTargets, orderedTargets, routedExistingFacts := c.collectWritableRoutingTargets(proj, curRec, hasCurRec, rawInput)
+	// Layered write-routing allow-list:
+	// 1) Actually modified files in this batch (strongest objective ownership evidence)
+	// 2) Fallback when no files were modified: Hub children, explicit paths, or Jev write-target confirmation
+	// 3) Hard guardrail: NEVER route writes into reference repos, hubs, archived, or unregistered projects.
+	plan := c.collectWritableRoutingTargets(ctx, proj, curRec, hasCurRec, rawInput, modifiedFiles)
+	writableTargets := plan.AllowedByKey
 
-	systemPrompt := buildSystemPromptWithRouting(c.cfg.Limits.GlobalProfileMaxLines, c.cfg.Limits.ProjectNotesMaxLines, len(orderedTargets) > 0)
+	systemPrompt := buildSystemPromptWithRoutingMode(c.cfg.Limits.GlobalProfileMaxLines, c.cfg.Limits.ProjectNotesMaxLines, plan.Mode)
 	userPrompt := buildUserPromptWithContext(
 		proj, curRec, hasCurRec,
 		existingGlobal, existingProj,
 		globalMD, projectMD,
-		coldStartSnippet, orderedTargets, routedExistingFacts,
+		coldStartSnippet, plan,
 		sourceTag, rawInput,
 	)
 
@@ -315,57 +334,190 @@ func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Iden
 	return parsed, summary, nil
 }
 
-func (c *Consolidator) collectWritableRoutingTargets(proj project.Identity, curRec store.ProjectRecord, hasCur bool, rawInput string) (map[string]store.ProjectRecord, []store.ProjectRecord, []store.Fact) {
-	isHub := hasCur && curRec.Role == project.RoleHub
-	canRoute := (isHub && c.cfg.Sync.RouteFromHub) || (!isHub && c.cfg.Sync.AllowCrossProjectWrite)
-	if !canRoute || proj.Key == "" || proj.Key == store.ScopeGlobal {
-		return nil, nil, nil
+type routingPlan struct {
+	Mode            string // "" | "hub" | "cross_project"
+	AllowedByKey    map[string]store.ProjectRecord
+	Ordered         []store.ProjectRecord
+	EvidenceByKey   map[string]string
+	ModifiedByKey   map[string][]string
+	CurrentModified []string
+	RoutedFacts     []store.Fact
+}
+
+func (c *Consolidator) collectWritableRoutingTargets(ctx context.Context, proj project.Identity, curRec store.ProjectRecord, hasCur bool, rawInput string, modifiedFiles []string) routingPlan {
+	plan := routingPlan{
+		AllowedByKey:  make(map[string]store.ProjectRecord),
+		EvidenceByKey: make(map[string]string),
+		ModifiedByKey: make(map[string][]string),
+	}
+	if proj.Key == "" || proj.Key == store.ScopeGlobal {
+		return plan
 	}
 
-	byKey := make(map[string]store.ProjectRecord)
-	var ordered []store.ProjectRecord
-	addTarget := func(rec store.ProjectRecord) {
+	addTarget := func(rec store.ProjectRecord, evidence string) bool {
 		if rec.Key == "" || rec.Key == proj.Key || rec.Key == store.ScopeGlobal {
-			return
+			return false
 		}
 		// Hard guardrail: NEVER route writes into read-only reference repos, hubs, or archived projects.
 		if rec.Role != project.RoleProject || rec.Status != project.StatusActive {
-			return
+			return false
 		}
-		if _, exists := byKey[rec.Key]; exists {
-			return
+		if _, exists := plan.AllowedByKey[rec.Key]; exists {
+			if plan.EvidenceByKey[rec.Key] != "modified_files" && evidence == "modified_files" {
+				plan.EvidenceByKey[rec.Key] = evidence
+			}
+			return true
 		}
-		byKey[rec.Key] = rec
-		ordered = append(ordered, rec)
+		plan.AllowedByKey[rec.Key] = rec
+		plan.EvidenceByKey[rec.Key] = evidence
+		plan.Ordered = append(plan.Ordered, rec)
+		return true
 	}
 
-	// Prioritize locally matched projects mentioned in the transcript first.
-	if matched, err := c.store.MatchProjectsInText(rawInput, proj.Key, 6); err == nil {
-		for _, m := range matched {
-			addTarget(m)
+	// Layer 1 (Primary): Actually modified files in this batch take top priority across both hub and normal projects.
+	for _, fp := range modifiedFiles {
+		rec, ok := c.store.MatchProjectForFilePath(fp)
+		if !ok {
+			continue
 		}
-	}
-	if isHub {
-		if children, err := c.store.ListChildProjects(proj.Key, true); err == nil {
-			for _, ch := range children {
-				addTarget(ch)
-				if len(ordered) >= 20 {
-					break
-				}
+		rel := relativePathDisplay(rec.Root, fp)
+		if rec.Key == proj.Key {
+			if len(plan.CurrentModified) < 8 {
+				plan.CurrentModified = append(plan.CurrentModified, rel)
+			}
+			continue
+		}
+		if addTarget(rec, "modified_files") {
+			if len(plan.ModifiedByKey[rec.Key]) < 8 {
+				plan.ModifiedByKey[rec.Key] = append(plan.ModifiedByKey[rec.Key], rel)
 			}
 		}
 	}
-	if len(ordered) == 0 {
-		return nil, nil, nil
+
+	isHub := hasCur && curRec.Role == project.RoleHub
+	textMatches, _ := c.store.MatchProjectsInTextScored(rawInput, proj.Key, 6)
+
+	if isHub {
+		if c.cfg.Sync.RouteFromHub {
+			for _, m := range textMatches {
+				ev := "hub_child"
+				if m.MatchedByPath {
+					ev = "path_mentioned"
+				}
+				addTarget(m.Record, ev)
+			}
+			if children, err := c.store.ListChildProjects(proj.Key, true); err == nil {
+				for _, ch := range children {
+					addTarget(ch, "hub_child")
+					if len(plan.Ordered) >= 20 {
+						break
+					}
+				}
+			}
+		}
+		if len(plan.Ordered) > 0 {
+			plan.Mode = "hub"
+		}
+	} else {
+		// Layer 2 & 3 (Fallback when talking/planning or touching other projects by path/name from a normal project):
+		// Collect non-modified writable candidates mentioned in text (paths, names, aliases).
+		var pendingMatches []store.ProjectMatch
+		var pendingRecs []store.ProjectRecord
+		pendingByKey := make(map[string]store.ProjectMatch)
+		for _, m := range textMatches {
+			rec := m.Record
+			if rec.Key == "" || rec.Key == proj.Key || rec.Role != project.RoleProject || rec.Status != project.StatusActive {
+				continue
+			}
+			if _, already := plan.AllowedByKey[rec.Key]; already {
+				continue
+			}
+			if _, dup := pendingByKey[rec.Key]; dup {
+				continue
+			}
+			pendingByKey[rec.Key] = m
+			pendingMatches = append(pendingMatches, m)
+			pendingRecs = append(pendingRecs, rec)
+		}
+
+		jevReady := c.cfg.Recall.Mode == "decision"
+		if jevReady {
+			if apiKey, _ := c.cfg.ResolveRecallAPIKey(c.store.HomeDir()); strings.TrimSpace(apiKey) == "" {
+				jevReady = false
+			}
+		}
+
+		// When AllowCrossProjectWrite is explicitly enabled and Jev is available, allow Jev to catch
+		// semantic/colloquial mentions even when no exact project name appeared in text.
+		if c.cfg.Sync.AllowCrossProjectWrite && jevReady && len(pendingRecs) == 0 && len(plan.Ordered) == 0 {
+			if allActive, err := c.store.ListProjectRecords(project.RoleProject, project.StatusActive); err == nil {
+				for _, rec := range allActive {
+					if rec.Key == "" || rec.Key == proj.Key || rec.Key == store.ScopeGlobal {
+						continue
+					}
+					pendingRecs = append(pendingRecs, rec)
+					if len(pendingRecs) >= 12 {
+						break
+					}
+				}
+			}
+		}
+
+		if len(pendingRecs) > 0 {
+			usedJev := false
+			if jevReady {
+				engine := recall.NewEngine(c.store.HomeDir(), c.cfg, c.store)
+				if confirmed, err := engine.ConfirmWriteTargetsWithJev(ctx, curRec, hasCur, rawInput, pendingRecs); err == nil {
+					usedJev = true
+					for _, rec := range confirmed {
+						ev := "jev_confirmed"
+						if pm, ok := pendingByKey[rec.Key]; ok && pm.MatchedByPath {
+							ev = "path+jev_confirmed"
+						}
+						addTarget(rec, ev)
+					}
+				}
+			}
+			if !usedJev {
+				// Local fallback (no decision model or Jev error/timeout):
+				// - Always allow explicit root-path mentions (strong objective evidence)
+				// - Only allow name/alias mentions when AllowCrossProjectWrite is explicitly enabled and HighConfidence.
+				for _, m := range pendingMatches {
+					if m.MatchedByPath {
+						addTarget(m.Record, "path_mentioned")
+					} else if c.cfg.Sync.AllowCrossProjectWrite && m.HighConfidence {
+						addTarget(m.Record, "name_matched")
+					}
+				}
+			}
+		}
+		if len(plan.Ordered) > 0 {
+			plan.Mode = "cross_project"
+		}
+	}
+
+	if len(plan.Ordered) == 0 {
+		return plan
 	}
 
 	// Load existing active facts for up to the top 6 candidate target projects so corrections can supersede cleanly.
 	var targetKeys []string
-	for i := 0; i < len(ordered) && i < 6; i++ {
-		targetKeys = append(targetKeys, ordered[i].Key)
+	for i := 0; i < len(plan.Ordered) && i < 6; i++ {
+		targetKeys = append(targetKeys, plan.Ordered[i].Key)
 	}
-	routedFacts, _ := c.store.ListActiveFactsForProjects(targetKeys, false, 40)
-	return byKey, ordered, routedFacts
+	plan.RoutedFacts, _ = c.store.ListActiveFactsForProjects(targetKeys, false, 40)
+	return plan
+}
+
+func relativePathDisplay(root, fullPath string) string {
+	cleanRoot := filepath.Clean(strings.TrimSpace(root))
+	cleanFull := filepath.Clean(strings.TrimSpace(fullPath))
+	if cleanRoot != "" {
+		if rel, err := filepath.Rel(cleanRoot, cleanFull); err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(cleanFull)
 }
 
 func countPreviewRoutedTargets(parsed ConsolidationOutput, currentKey string, allow map[string]store.ProjectRecord) map[string]int {
@@ -477,18 +629,36 @@ func previewScopeChanges(parsed ConsolidationOutput, currentKey string, allow ma
 }
 
 func buildSystemPrompt(globalMaxLines, projectMaxLines int) string {
-	return buildSystemPromptWithRouting(globalMaxLines, projectMaxLines, false)
+	return buildSystemPromptWithRoutingMode(globalMaxLines, projectMaxLines, "")
 }
 
 func buildSystemPromptWithRouting(globalMaxLines, projectMaxLines int, allowRouting bool) string {
+	if allowRouting {
+		return buildSystemPromptWithRoutingMode(globalMaxLines, projectMaxLines, "hub")
+	}
+	return buildSystemPromptWithRoutingMode(globalMaxLines, projectMaxLines, "")
+}
+
+func buildSystemPromptWithRoutingMode(globalMaxLines, projectMaxLines int, routingMode string) string {
 	routingRule := ""
 	routingSchemaNote := ""
-	if allowRouting {
+	switch routingMode {
+	case "hub":
 		routingRule = `
-6. Hub-to-subproject routing (STRICT ALLOW-LIST):
-   - If the conversation happens in a multi-project hub and clearly establishes a durable decision/pitfall/workflow/planned item for a SPECIFIC registered child project listed in "Writable Child Projects", set "target_project_key" to that exact allow-listed key.
-   - NEVER invent new project keys or route into unlisted/reference projects. When uncertain or when the fact is workspace-wide, omit "target_project_key" so it stays in the current project.
+6. Multi-project / Hub routing (STRICT ALLOW-LIST):
+   - Primary rule (modified files win): if "Files Actually Modified In This Batch" lists modified files under an allow-listed target project, attribute decisions/pitfalls/conventions/plans from those changes to that exact "target_project_key" (if multiple projects were modified, route each fact to the project it actually belongs to).
+   - Fallback when no files were modified: if the discussion/planning in this hub clearly establishes a durable decision, pitfall, workflow, or planned item for a SPECIFIC allow-listed child project, set "target_project_key" to that exact allow-listed key.
+   - NEVER invent new project keys or route into unlisted/reference projects. If a project is only cited as a reference/comparison or when a fact is workspace-wide/uncertain, omit "target_project_key" so it stays in the current project.
    - Optionally include updated notes for any routed project inside "routed_project_notes_md": {"<project_key>": "..."} (each <= project line budget).`
+		routingSchemaNote = `,
+  "routed_project_notes_md": {}`
+	case "cross_project":
+		routingRule = `
+6. Conditional cross-project routing (STRICT ALLOW-LIST):
+   - Primary rule (modified files win): if "Files Actually Modified In This Batch" shows files were actually modified inside an allow-listed target project, route facts arising from those changes to that exact "target_project_key" (and if both the current project and another project were modified, attribute each fact to the project it actually belongs to).
+   - Fallback when no files were modified: route to an allow-listed "target_project_key" ONLY when the conversation/assistant summary clearly modifies, debugs, plans, or establishes durable decisions specifically for that target project.
+   - Strict no-pollution guardrail: if a target project had NO modified files and is only cited for inspiration, architecture comparison, style reference, or as an upstream dependency while working on the current project (e.g., "follow B's style when changing A"), you MUST omit "target_project_key" so the fact stays in the current project. When uncertain, always leave it in the current project.
+   - NEVER invent new project keys or route into unlisted/reference projects. Optionally include updated notes for any routed project inside "routed_project_notes_md": {"<project_key>": "..."} (each <= project line budget).`
 		routingSchemaNote = `,
   "routed_project_notes_md": {}`
 	}
@@ -533,8 +703,7 @@ func buildUserPromptWithContext(
 	globalFacts, projFacts []store.Fact,
 	globalMD, projectMD string,
 	coldStartSnippet string,
-	writableTargets []store.ProjectRecord,
-	routedFacts []store.Fact,
+	plan routingPlan,
 	sourceTag, rawInput string,
 ) string {
 	var b strings.Builder
@@ -554,10 +723,30 @@ func buildUserPromptWithContext(
 	for _, f := range projFacts {
 		fmt.Fprintf(&b, "- [%s] (%s) %s\n", f.ID, f.Category, f.Content)
 	}
-	if len(writableTargets) > 0 {
-		b.WriteString("\n=== Writable Child Projects (Allowed target_project_key values) ===\n")
-		for _, t := range writableTargets {
+	if len(plan.ModifiedByKey) > 0 || len(plan.CurrentModified) > 0 {
+		b.WriteString("\n=== Files Actually Modified In This Batch (Primary ownership evidence) ===\n")
+		for _, t := range plan.Ordered {
+			if files := plan.ModifiedByKey[t.Key]; len(files) > 0 {
+				fmt.Fprintf(&b, "- target_project_key=%q name=%q (%d files modified: %s)\n", t.Key, t.Name, len(files), strings.Join(files, ", "))
+			}
+		}
+		if len(plan.CurrentModified) > 0 {
+			fmt.Fprintf(&b, "- current_project key=%q name=%q (%d files modified: %s)\n", proj.Key, proj.Name, len(plan.CurrentModified), strings.Join(plan.CurrentModified, ", "))
+		} else {
+			fmt.Fprintf(&b, "- current_project key=%q name=%q (0 files modified)\n", proj.Key, proj.Name)
+		}
+	}
+	if len(plan.Ordered) > 0 {
+		if plan.Mode == "cross_project" {
+			b.WriteString("\n=== Writable Cross-Project Targets (Allowed target_project_key values — route ONLY facts modifying/deciding for these projects, NEVER reference-only mentions) ===\n")
+		} else {
+			b.WriteString("\n=== Writable Child Projects (Allowed target_project_key values) ===\n")
+		}
+		for _, t := range plan.Ordered {
 			line := fmt.Sprintf("- key=%q name=%q", t.Key, t.Name)
+			if ev := plan.EvidenceByKey[t.Key]; ev != "" {
+				line += fmt.Sprintf(" evidence=%q", ev)
+			}
 			if strings.TrimSpace(t.Aliases) != "" {
 				line += fmt.Sprintf(" aliases=%q", t.Aliases)
 			}
@@ -566,9 +755,9 @@ func buildUserPromptWithContext(
 			}
 			b.WriteString(line + "\n")
 		}
-		if len(routedFacts) > 0 {
-			b.WriteString("\n=== Existing Active Facts of Candidate Child Projects ===\n")
-			for _, f := range routedFacts {
+		if len(plan.RoutedFacts) > 0 {
+			b.WriteString("\n=== Existing Active Facts of Candidate Target Projects ===\n")
+			for _, f := range plan.RoutedFacts {
 				fmt.Fprintf(&b, "- [%s] (project:%s/%s) %s\n", f.ID, f.ProjectKey, f.Category, f.Content)
 			}
 		}

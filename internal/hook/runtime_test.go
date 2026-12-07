@@ -479,3 +479,40 @@ func TestQuoteCommandCrossShellForwardSlashes(t *testing.T) {
 		}
 	}
 }
+
+func TestMidTurnMultiplePromptsCapturedAtSubmitAndDeduplicatedOnStop(t *testing.T) {
+	home := t.TempDir()
+	projDir := t.TempDir()
+	cfg := config.Default()
+	cfg.Collector.Mode = "hook"
+	cfg.Injection.TimeoutMS = 1500
+	cfg.Sync.AutoTrigger = false
+
+	// User submits an initial prompt, then injects two short mid-turn interjections before AI finishes.
+	p1 := `{"session_id":"mid-1","cwd":` + mustJSON(projDir) + `,"prompt":"帮我改造一下用户表的清理逻辑"}`
+	p2 := `{"session_id":"mid-1","cwd":` + mustJSON(projDir) + `,"prompt":"别删表"}`
+	p3 := `{"session_id":"mid-1","cwd":` + mustJSON(projDir) + `,"prompt":"改用软删除"}`
+	// Filler chatter must NOT pollute capture_queue.
+	pChatter := `{"session_id":"mid-1","cwd":` + mustJSON(projDir) + `,"prompt":"好的"}`
+
+	for _, raw := range []string{p1, p2, p3, pChatter} {
+		if _, err := Execute(home, cfg, HostClaude, EventPrompt, projDir, strings.NewReader(raw)); err != nil {
+			t.Fatalf("prompt err: %v", err)
+		}
+	}
+
+	// Stop carrying the last prompt must deduplicate against EventPrompt rather than enqueuing a duplicate.
+	if _, err := Execute(home, cfg, HostClaude, EventStop, projDir, strings.NewReader(p3)); err != nil {
+		t.Fatalf("stop err: %v", err)
+	}
+
+	st, err := store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	if cnt, _ := st.PendingCaptureCount(); cnt != 3 {
+		t.Fatalf("expected 3 captured user prompts (chatter skipped, stop deduped), got %d", cnt)
+	}
+}

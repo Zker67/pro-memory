@@ -203,3 +203,51 @@ func TestMatchProjectsInTextScoredNumericAndShortAliases(t *testing.T) {
 		t.Fatalf("expected distinctive short alias qa-agent to be HighConfidence=true")
 	}
 }
+
+func TestLongestPrefixPathMatchingForFilesAndText(t *testing.T) {
+	home := t.TempDir()
+	st, err := Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertProjectRecord(ProjectRecord{
+		Key: "hub-11111111", Name: "Zker67", Root: `C:\Vibe_Coding\Zker67`, Role: project.RoleHub, Status: project.StatusActive,
+	})
+	_, _ = st.UpsertProjectRecord(ProjectRecord{
+		Key: "promem-22222222", Name: "pro-memory", Root: `C:\Vibe_Coding\Zker67\pro-memory`, Role: project.RoleProject, ParentKey: "hub-11111111", Status: project.StatusActive,
+	})
+	_, _ = st.UpsertProjectRecord(ProjectRecord{
+		Key: "pro-33333333", Name: "pro", Root: `C:\Vibe_Coding\Zker67\pro`, Role: project.RoleProject, ParentKey: "hub-11111111", Status: project.StatusActive,
+	})
+
+	// 1) Deepest child project wins over enclosing hub for file paths.
+	rec, ok := st.MatchProjectForFilePath(`C:\Vibe_Coding\Zker67\pro-memory\internal\hook\runtime.go`)
+	if !ok || rec.Key != "promem-22222222" {
+		t.Fatalf("expected promem-22222222 for child file path, got ok=%v rec=%+v", ok, rec)
+	}
+	// Hub-level file falls back cleanly to hub.
+	hubRec, ok := st.MatchProjectForFilePath(`C:\Vibe_Coding\Zker67\REPOS.md`)
+	if !ok || hubRec.Key != "hub-11111111" {
+		t.Fatalf("expected hub-11111111 for root REPOS.md, got ok=%v rec=%+v", ok, hubRec)
+	}
+
+	// 2) Mentioning own child path inside pro-memory must NOT falsely match enclosing hub or sibling prefix "pro".
+	ownMatches, err := st.MatchProjectsInTextScored(`Modified C:\Vibe_Coding\Zker67\pro-memory\cmd\main.go`, "promem-22222222", 4)
+	if err != nil {
+		t.Fatalf("MatchProjectsInTextScored own path: %v", err)
+	}
+	if len(ownMatches) != 0 {
+		t.Fatalf("expected 0 external matches when mentioning own child path, got %+v", ownMatches)
+	}
+
+	// 3) Mentioning pro-memory path from another project matches ONLY pro-memory with MatchedByPath=true.
+	extMatches, err := st.MatchProjectsInTextScored(`Updated file:///C:/Vibe_Coding/Zker67/pro-memory/internal/store/store.go`, "other-proj", 4)
+	if err != nil {
+		t.Fatalf("MatchProjectsInTextScored ext path: %v", err)
+	}
+	if len(extMatches) != 1 || extMatches[0].Record.Key != "promem-22222222" || !extMatches[0].MatchedByPath || !extMatches[0].HighConfidence {
+		t.Fatalf("expected single path match for pro-memory, got %+v", extMatches)
+	}
+}

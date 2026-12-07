@@ -521,3 +521,84 @@ func TestInstallerAllSixHostsIdempotencySpacesAndLegacyFactory(t *testing.T) {
 		t.Fatalf("factory legacy third-party hook lost after uninstall:\n%s", string(rawFactoryAfter))
 	}
 }
+
+func TestCursorSameGenerationMultiplePromptsMergePendingDeliveries(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Default()
+	cfg.Injection.TimeoutMS = 1500
+	cfg.Collector.Mode = "hook"
+	cfg.Sync.AutoTrigger = false
+
+	projDir := filepath.Join(t.TempDir(), "cursor-merge-app")
+	_ = os.MkdirAll(projDir, 0o755)
+	proj := project.Resolve(projDir)
+
+	st, err := store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	f1, _ := st.AddFact(store.Fact{
+		Scope:      store.ScopeProject,
+		ProjectKey: proj.Key,
+		Category:   "pitfall",
+		Content:    "Cursor release build requires CGO_ENABLED=0 and ldflags -s -w",
+		Tags:       "release,cgo,build",
+	})
+	f2, _ := st.AddFact(store.Fact{
+		Scope:      store.ScopeProject,
+		ProjectKey: proj.Key,
+		Category:   "planned",
+		Content:    "Stripe webhook handler planned to move to raw body middleware",
+		Tags:       "stripe,webhook",
+	})
+	_ = st.Close()
+
+	// Submit two distinct prompts within the SAME generation_id before any postToolUse claims them.
+	p1, _ := json.Marshal(map[string]any{
+		"conversation_id": "cur-merge-sess",
+		"generation_id":   "gen-shared",
+		"workspace_roots": []string{projDir},
+		"prompt":          "Check CGO_ENABLED release packaging flags",
+	})
+	p2, _ := json.Marshal(map[string]any{
+		"conversation_id": "cur-merge-sess",
+		"generation_id":   "gen-shared",
+		"workspace_roots": []string{projDir},
+		"prompt":          "Also inspect Stripe webhook raw body middleware",
+	})
+	_, _ = Execute(home, cfg, HostCursor, EventPrompt, projDir, strings.NewReader(string(p1)))
+	_, _ = Execute(home, cfg, HostCursor, EventPrompt, projDir, strings.NewReader(string(p2)))
+
+	// Claim on first tool call -> must deliver BOTH f1 and f2 inside a single <pro-memory-context> block.
+	toolIn, _ := json.Marshal(map[string]any{
+		"conversation_id": "cur-merge-sess",
+		"generation_id":   "gen-shared",
+		"workspace_roots": []string{projDir},
+		"tool_name":       "Read",
+	})
+	outTool, err := Execute(home, cfg, HostCursor, EventToolResult, projDir, strings.NewReader(string(toolIn)))
+	if err != nil {
+		t.Fatalf("postToolUse err: %v", err)
+	}
+	var resp map[string]string
+	if err := json.Unmarshal(outTool, &resp); err != nil {
+		t.Fatalf("unmarshal tool output: %v (%s)", err, string(outTool))
+	}
+	ctxText := resp["additional_context"]
+	if !strings.Contains(ctxText, "CGO_ENABLED=0") || !strings.Contains(ctxText, "Stripe webhook") {
+		t.Fatalf("expected merged context containing both f1 and f2, got:\n%s", ctxText)
+	}
+	if strings.Count(ctxText, "<pro-memory-context>") != 1 || strings.Count(ctxText, "</pro-memory-context>") != 1 {
+		t.Fatalf("expected single <pro-memory-context> wrapper after merge, got:\n%s", ctxText)
+	}
+	if !strings.Contains(ctxText, "entries tagged /planned") {
+		t.Fatalf("expected /planned warning preserved in merged header, got:\n%s", ctxText)
+	}
+
+	st, _ = store.Open(home, config.StateDBPath(home))
+	injected := st.GetInjectedFactIDs("cur-merge-sess")
+	st.Close()
+	if !injected[f1.ID] || !injected[f2.ID] {
+		t.Fatalf("expected both %s and %s recorded as injected after atomic claim, got %+v", f1.ID, f2.ID, injected)
+	}
+}

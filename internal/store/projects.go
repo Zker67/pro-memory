@@ -274,6 +274,39 @@ type ProjectMatch struct {
 	Score          float64
 	MatchedTerm    string
 	HighConfidence bool
+	MatchedByPath  bool
+}
+
+// MatchProjectForFilePath resolves a modified/referenced file path to the deepest active
+// registered project whose root contains that path (longest-prefix match so child projects
+// always win over enclosing hub workspaces).
+func (s *Store) MatchProjectForFilePath(filePath string) (ProjectRecord, bool) {
+	normFile := normalizePathForMatch(filePath)
+	if normFile == "" {
+		return ProjectRecord{}, false
+	}
+	all, err := s.ListProjectRecords("", project.StatusActive)
+	if err != nil || len(all) == 0 {
+		return ProjectRecord{}, false
+	}
+	var best ProjectRecord
+	bestLen := -1
+	for _, rec := range all {
+		normRoot := normalizePathForMatch(rec.Root)
+		if !pathHasMeaningfulDepth(normRoot) {
+			continue
+		}
+		if normFile == normRoot || strings.HasPrefix(normFile, normRoot+"/") {
+			if len(normRoot) > bestLen {
+				best = rec
+				bestLen = len(normRoot)
+			}
+		}
+	}
+	if bestLen < 0 {
+		return ProjectRecord{}, false
+	}
+	return best, true
 }
 
 // ambiguousProjectTerms lists common technical nouns that often appear in ordinary coding prompts
@@ -291,7 +324,7 @@ var ambiguousProjectTerms = map[string]bool{
 }
 
 // MatchProjectsInText performs deterministic, fast local matching of active registered projects
-// against user text using project_key, name, and aliases (word-boundary safe for ASCII, >=2 runes for CJK).
+// against user text using root paths, project_key, name, and aliases (word-boundary safe for ASCII, >=2 runes for CJK).
 func (s *Store) MatchProjectsInText(text, excludeKey string, limit int) ([]ProjectRecord, error) {
 	scored, err := s.MatchProjectsInTextScored(text, excludeKey, limit)
 	if err != nil || len(scored) == 0 {
@@ -318,7 +351,8 @@ func (s *Store) MatchProjectsInTextScored(text, excludeKey string, limit int) ([
 		return nil, err
 	}
 
-	lowerText := strings.ToLower(clean)
+	pathMatched, textForTermMatch := findLongestPrefixPathMatches(clean, all)
+	lowerText := strings.ToLower(textForTermMatch)
 	var matches []ProjectMatch
 
 	for _, rec := range all {
@@ -328,8 +362,15 @@ func (s *Store) MatchProjectsInTextScored(text, excludeKey string, limit int) ([
 		best := 0.0
 		bestTerm := ""
 		highConf := false
+		byPath := false
 
-		if strings.Contains(lowerText, strings.ToLower(rec.Key)) {
+		if pathMatched[rec.Key] {
+			best = 12.0
+			bestTerm = rec.Root
+			highConf = true
+			byPath = true
+		}
+		if strings.Contains(lowerText, strings.ToLower(rec.Key)) && 10.0 > best {
 			best = 10.0
 			bestTerm = rec.Key
 			highConf = true
@@ -358,9 +399,13 @@ func (s *Store) MatchProjectsInTextScored(text, excludeKey string, limit int) ([
 			Score:          best,
 			MatchedTerm:    bestTerm,
 			HighConfidence: highConf,
+			MatchedByPath:  byPath,
 		})
 	}
 	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].MatchedByPath != matches[j].MatchedByPath {
+			return matches[i].MatchedByPath
+		}
 		if matches[i].HighConfidence != matches[j].HighConfidence {
 			return matches[i].HighConfidence
 		}
@@ -373,6 +418,156 @@ func (s *Store) MatchProjectsInTextScored(text, excludeKey string, limit int) ([
 		matches = matches[:limit]
 	}
 	return matches, nil
+}
+
+func normalizePathForMatch(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "file://") {
+		s = s[len("file://"):]
+	}
+	s = strings.ReplaceAll(s, `\`, "/")
+	// Normalize "/C:/..." -> "C:/..."
+	if len(s) >= 3 && s[0] == '/' && isASCIILetterByte(s[1]) && s[2] == ':' {
+		s = s[1:]
+	}
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	s = strings.TrimRight(s, "/")
+	return strings.ToLower(s)
+}
+
+func pathHasMeaningfulDepth(normRoot string) bool {
+	if len(normRoot) < 6 {
+		return false
+	}
+	trimmed := normRoot
+	if len(trimmed) >= 3 && isASCIILetterByte(trimmed[0]) && trimmed[1] == ':' && trimmed[2] == '/' {
+		trimmed = trimmed[3:]
+	} else {
+		trimmed = strings.TrimPrefix(trimmed, "/")
+	}
+	parts := 0
+	for _, seg := range strings.Split(trimmed, "/") {
+		if strings.TrimSpace(seg) != "" {
+			parts++
+		}
+	}
+	return parts >= 2
+}
+
+// findLongestPrefixPathMatches finds every registered project whose root path appears in text,
+// assigning each text occurrence strictly to the deepest (longest) registered project root so
+// mentioning a child repo path never falsely matches its enclosing hub workspace.
+// It also returns a copy of text with claimed path segments masked out so path components
+// (like an enclosing hub directory name or hyphenated prefix) never trigger spurious name/alias hits.
+func findLongestPrefixPathMatches(text string, all []ProjectRecord) (map[string]bool, string) {
+	normText := strings.ToLower(strings.ReplaceAll(text, `\`, "/"))
+	if len(normText) < 6 {
+		return nil, text
+	}
+	type rootEntry struct {
+		key      string
+		normRoot string
+	}
+	var entries []rootEntry
+	for _, rec := range all {
+		nr := normalizePathForMatch(rec.Root)
+		if !pathHasMeaningfulDepth(nr) {
+			continue
+		}
+		entries = append(entries, rootEntry{key: rec.Key, normRoot: nr})
+	}
+	if len(entries) == 0 {
+		return nil, text
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if len(entries[i].normRoot) != len(entries[j].normRoot) {
+			return len(entries[i].normRoot) > len(entries[j].normRoot)
+		}
+		return entries[i].key < entries[j].key
+	})
+
+	type span struct{ start, end int }
+	var claimed []span
+	matched := make(map[string]bool)
+
+	for _, e := range entries {
+		root := e.normRoot
+		isDriveRoot := len(root) >= 3 && isASCIILetterByte(root[0]) && root[1] == ':' && root[2] == '/'
+		searchFrom := 0
+		for searchFrom <= len(normText)-len(root) {
+			idx := strings.Index(normText[searchFrom:], root)
+			if idx < 0 {
+				break
+			}
+			start := searchFrom + idx
+			end := start + len(root)
+			searchFrom = start + 1
+
+			// Start boundary check
+			if start > 0 {
+				prev := normText[start-1]
+				if isDriveRoot {
+					// Allow preceding "/" (e.g. file:///c:/...) or any non-ident delimiter.
+					if prev != '/' && isPathIdentByte(prev) {
+						continue
+					}
+				} else {
+					if prev == '/' || isPathIdentByte(prev) {
+						continue
+					}
+				}
+			}
+			// End boundary check: must end at string end, "/", or a non-path-identifier delimiter.
+			if end < len(normText) {
+				next := normText[end]
+				if next != '/' && isPathIdentByte(next) {
+					continue
+				}
+			}
+			overlapped := false
+			for _, c := range claimed {
+				if start < c.end && end > c.start {
+					overlapped = true
+					break
+				}
+			}
+			if overlapped {
+				continue
+			}
+			claimed = append(claimed, span{start: start, end: end})
+			matched[e.key] = true
+		}
+	}
+	if len(claimed) == 0 {
+		return matched, text
+	}
+	masked := []byte(normText)
+	for _, c := range claimed {
+		// Mask the claimed root plus any immediately attached subpath segment (/foo/bar.go)
+		// so directory/file names inside an owned path do not trigger unrelated repo name hits.
+		maskEnd := c.end
+		for maskEnd < len(masked) && (masked[maskEnd] == '/' || isPathIdentByte(masked[maskEnd])) {
+			maskEnd++
+		}
+		for i := c.start; i < maskEnd; i++ {
+			masked[i] = ' '
+		}
+	}
+	return matched, string(masked)
+}
+
+func isASCIILetterByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isPathIdentByte(b byte) bool {
+	return isASCIILetterByte(b) || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
 }
 
 func matchTermScoreConfidence(lowerText, rawTerm string) (float64, bool) {

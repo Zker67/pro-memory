@@ -824,9 +824,10 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 				queueIDs = qIDs
 			}
 
-			if cfg.Collector.FinalAssistantOnly && len(msgs) > 1 {
-				msgs = collector.CollapseConsecutiveAssistant(msgs)
+			if useWake && useHookQueue && len(msgs) > 1 {
+				msgs = collector.DeduplicateCrossSource(msgs)
 			}
+			msgs = collector.NormalizeMessages(msgs, cfg.Collector.FinalAssistantOnly)
 
 			// Even if all raw messages were filtered out as noise, advance watermark/queue so they aren't re-scanned.
 			// Do NOT advance last_sync_at on empty/noise-only passes so cooldown is never burned without an LLM run.

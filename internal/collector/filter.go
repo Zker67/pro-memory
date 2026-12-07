@@ -30,10 +30,11 @@ var (
 	}
 )
 
-// CleanForConsolidation strips injected blocks, redacts secrets, drops host XML system frames,
-// folds bulky code blocks, and drops tool/system outputs or low-signal filler chatter.
-// Returns ("", false) when the message should be skipped completely.
-func CleanForConsolidation(role, text string) (string, bool) {
+// PrepareForConsolidation strips injected blocks, redacts secrets, drops host XML system frames,
+// folds bulky code blocks, and drops tool/system outputs or pure filler chatter,
+// WITHOUT discarding short substantive interjections so adjacent user messages can be merged first.
+// Returns ("", false) when the message is pure noise and should be skipped completely.
+func PrepareForConsolidation(role, text string) (string, bool) {
 	r := strings.ToLower(strings.TrimSpace(role))
 	if r == "tool" || r == "system" || r == "developer" || r == "function" {
 		return "", false
@@ -64,10 +65,19 @@ func CleanForConsolidation(role, text string) (string, bool) {
 	})
 
 	clean = collapseWhitespace(clean)
-	if chatterOnlyRe.MatchString(clean) {
+	if clean == "" || chatterOnlyRe.MatchString(clean) {
 		return "", false
 	}
+	return clean, true
+}
 
+// FinalizeForConsolidation enforces the minimum signal length and maximum rune cap
+// after consecutive user messages have been merged.
+func FinalizeForConsolidation(clean string) (string, bool) {
+	clean = collapseWhitespace(clean)
+	if clean == "" || chatterOnlyRe.MatchString(clean) {
+		return "", false
+	}
 	runes := []rune(clean)
 	if len(runes) < defaultMinCleanRunes {
 		return "", false
@@ -76,6 +86,17 @@ func CleanForConsolidation(role, text string) (string, bool) {
 		clean = string(runes[:defaultMaxCleanRunes]) + "…"
 	}
 	return clean, true
+}
+
+// CleanForConsolidation strips injected blocks, redacts secrets, drops host XML system frames,
+// folds bulky code blocks, and drops tool/system outputs, low-signal filler chatter, or short fragments.
+// Returns ("", false) when the message should be skipped completely.
+func CleanForConsolidation(role, text string) (string, bool) {
+	clean, ok := PrepareForConsolidation(role, text)
+	if !ok {
+		return "", false
+	}
+	return FinalizeForConsolidation(clean)
 }
 
 func collapseWhitespace(s string) string {

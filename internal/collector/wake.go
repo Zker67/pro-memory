@@ -99,8 +99,13 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 	defer db.Close()
 
 	extraWhere := w.subagentWhereClauses(db)
+	hasFilePath := wakeHasColumn(db, "sessions", "file_path")
+	filePathExpr := `''`
+	if hasFilePath {
+		filePathExpr = `COALESCE(s.file_path, '')`
+	}
 	query := `
-		SELECT m.id, m.session_key, COALESCE(s.agent_id, ''), COALESCE(s.project_path, ''), COALESCE(m.role, 'user'), COALESCE(m.text, ''), COALESCE(m.ts, 0)
+		SELECT m.id, m.session_key, COALESCE(s.agent_id, ''), COALESCE(s.project_path, ''), ` + filePathExpr + `, COALESCE(m.role, 'user'), COALESCE(m.text, ''), COALESCE(m.ts, 0)
 		FROM messages m
 		LEFT JOIN sessions s ON s.key = m.session_key
 		WHERE m.id > ?` + extraWhere + `
@@ -112,14 +117,21 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 	}
 	defer rows.Close()
 
+	type sessionTranscriptMeta struct {
+		filePath    string
+		projectPath string
+		minTS       int64
+	}
+	sessionMeta := make(map[string]*sessionTranscriptMeta)
+
 	nowSec := time.Now().Unix()
 	maxAgeSec := int64(w.MaxAgeDays) * 86400
 	var msgs []Message
 	maxID := lastID
 	for rows.Next() {
 		var id, ts int64
-		var sessKey, agentID, projPath, role, text string
-		if err := rows.Scan(&id, &sessKey, &agentID, &projPath, &role, &text, &ts); err != nil {
+		var sessKey, agentID, projPath, filePath, role, text string
+		if err := rows.Scan(&id, &sessKey, &agentID, &projPath, &filePath, &role, &text, &ts); err != nil {
 			return nil, maxID, err
 		}
 		msgSec := normalizeWakeTS(ts)
@@ -137,7 +149,16 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 		if maxAgeSec > 0 && msgSec > 0 && nowSec-msgSec > maxAgeSec {
 			continue
 		}
-		clean, ok := CleanForConsolidation(role, text)
+		if sessKey != "" && filePath != "" {
+			meta, ok := sessionMeta[sessKey]
+			if !ok {
+				meta = &sessionTranscriptMeta{filePath: filePath, projectPath: projPath, minTS: msgSec}
+				sessionMeta[sessKey] = meta
+			} else if msgSec > 0 && (meta.minTS == 0 || msgSec < meta.minTS) {
+				meta.minTS = msgSec
+			}
+		}
+		clean, ok := PrepareForConsolidation(role, text)
 		if !ok {
 			continue
 		}
@@ -152,7 +173,29 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 			Timestamp:  ts,
 		})
 	}
-	return msgs, maxID, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, maxID, err
+	}
+	finalized := FinalizeMessages(msgs)
+	if len(finalized) > 0 && len(sessionMeta) > 0 {
+		// Scan each referenced transcript at most once and attach modified file paths to that session's last message.
+		lastIdxBySession := make(map[string]int, len(sessionMeta))
+		for i, m := range finalized {
+			if m.SessionKey != "" {
+				lastIdxBySession[m.SessionKey] = i
+			}
+		}
+		for sessKey, idx := range lastIdxBySession {
+			meta := sessionMeta[sessKey]
+			if meta == nil || meta.filePath == "" {
+				continue
+			}
+			if modified := ExtractModifiedFilesFromTranscript(meta.filePath, meta.projectPath, meta.minTS); len(modified) > 0 {
+				finalized[idx].ModifiedFiles = modified
+			}
+		}
+	}
+	return finalized, maxID, nil
 }
 
 // CountNewSince quickly counts rows with id > cursor for background sync threshold checks.

@@ -23,7 +23,7 @@ func FetchFromHookQueueWithGrace(st *store.Store, limit int, idleGraceSec int) (
 	var ids []int64
 	for _, ev := range events {
 		ids = append(ids, ev.ID)
-		clean, ok := CleanForConsolidation(ev.Role, ev.Text)
+		clean, ok := PrepareForConsolidation(ev.Role, ev.Text)
 		if !ok {
 			continue
 		}
@@ -46,5 +46,5 @@ func FetchFromHookQueueWithGrace(st *store.Store, limit int, idleGraceSec int) (
 			Timestamp:  ev.CreatedAt,
 		})
 	}
-	return msgs, ids, nil
+	return FinalizeMessages(msgs), ids, nil
 }
