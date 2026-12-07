@@ -462,3 +462,20 @@ func TestHasProMemoryHookMarkerCrossPlatform(t *testing.T) {
 		t.Fatalf("unexpected match for unrelated command")
 	}
 }
+
+func TestQuoteCommandCrossShellForwardSlashes(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", "pro-memory"},
+		{`C:\Users\Windows\.local\bin\pro-memory.exe`, `C:/Users/Windows/.local/bin/pro-memory.exe`},
+		{`C:\Program Files\My Tools\pro-memory.exe`, `"C:/Program Files/My Tools/pro-memory.exe"`},
+		{`/usr/local/bin/pro-memory`, `/usr/local/bin/pro-memory`},
+	}
+	for _, tc := range cases {
+		if got := quoteCommand(tc.in); got != tc.want {
+			t.Fatalf("quoteCommand(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

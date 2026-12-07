@@ -287,6 +287,7 @@ var ambiguousProjectTerms = map[string]bool{
 	"router": true, "deploy": true, "docker": true, "script": true, "scripts": true,
 	"system": true, "window": true, "editor": true, "widget": true, "notion": true,
 	"github": true, "python": true, "golang": true, "react": true, "tauri": true,
+	"model": true, "bundle": true, "review": true, "feedback": true, "tutorials": true,
 }
 
 // MatchProjectsInText performs deterministic, fast local matching of active registered projects
@@ -384,6 +385,17 @@ func matchTermScoreConfidence(lowerText, rawTerm string) (float64, bool) {
 		return 0, false
 	}
 	if isASCIIIdentifier(term) {
+		if isAllDigits(term) {
+			if len(term) < 4 {
+				return 0, false
+			}
+			if containsWordBoundary(lowerText, term) {
+				// Pure numeric service/port IDs (e.g., 20045) are always weak hints in decision mode
+				// so Jev confirms whether the user is referencing the project rather than an unrelated number.
+				return 5.0 + float64(len(term))*0.05, false
+			}
+			return 0, false
+		}
 		if len(term) < 3 {
 			return 0, false
 		}
@@ -405,6 +417,18 @@ func matchTermScoreConfidence(lowerText, rawTerm string) (float64, bool) {
 func isASCIIIdentifier(s string) bool {
 	for _, r := range s {
 		if r > unicode.MaxASCII {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
 			return false
 		}
 	}

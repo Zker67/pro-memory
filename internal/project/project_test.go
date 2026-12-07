@@ -113,3 +113,24 @@ func TestResolveNormalizesWindowsURIAndDriveCase(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractNumericPrefixAliases(t *testing.T) {
+	cases := []struct {
+		dir  string
+		want string
+	}{
+		{"20045-information-dashboard", "information-dashboard,20045"},
+		{"20041-qa-agent", "qa-agent,20041"},
+		{"12-aigc-studio", "aigc-studio"},
+		{"00000-model", "model"},
+		{"20013-hot", "20013"},
+		{"3-voicelab", "voicelab"},
+		{"pro-memory", ""},
+	}
+	for _, tc := range cases {
+		got := strings.Join(extractNumericPrefixAliases(tc.dir), ",")
+		if got != tc.want {
+			t.Fatalf("extractNumericPrefixAliases(%q) = %q, want %q", tc.dir, got, tc.want)
+		}
+	}
+}

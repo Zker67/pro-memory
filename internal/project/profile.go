@@ -55,10 +55,11 @@ var (
 		"dist": true, "build": true, "target": true, ".venv": true, "venv": true,
 		"__pycache__": true, ".next": true,
 	}
-	tomlKeyValRe = regexp.MustCompile(`(?i)^\s*(name|description)\s*=\s*"([^"]+)"`)
-	gitOriginRe  = regexp.MustCompile(`(?m)^\s*url\s*=\s*(.+)$`)
-	mdLinkRe     = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
-	htmlTagRe    = regexp.MustCompile(`<[^>]+>`)
+	tomlKeyValRe       = regexp.MustCompile(`(?i)^\s*(name|description)\s*=\s*"([^"]+)"`)
+	gitOriginRe        = regexp.MustCompile(`(?m)^\s*url\s*=\s*(.+)$`)
+	mdLinkRe           = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
+	htmlTagRe          = regexp.MustCompile(`<[^>]+>`)
+	numericPrefixDirRe = regexp.MustCompile(`^(\d{1,5})[-_](.+)$`)
 )
 
 func NormalizeRole(role string) string {
@@ -95,6 +96,27 @@ func IsValidStatus(status string) bool {
 	default:
 		return false
 	}
+}
+
+// extractNumericPrefixAliases derives short names and 4-5 digit port/service prefixes from
+// conventional "<digits>-<name>" repository folders (e.g., "20045-information-dashboard" ->
+// ["information-dashboard", "20045"], "12-aigc-studio" -> ["aigc-studio"]).
+func extractNumericPrefixAliases(dirName string) []string {
+	m := numericPrefixDirRe.FindStringSubmatch(strings.TrimSpace(dirName))
+	if len(m) != 3 {
+		return nil
+	}
+	prefix := m[1]
+	suffix := strings.TrimSpace(m[2])
+	var out []string
+	if len([]rune(suffix)) >= 4 {
+		out = append(out, suffix)
+	}
+	// Keep 4-5 digit non-zero prefixes (e.g. port/service numbers like 20045), skipping placeholder zeros like 00000.
+	if len(prefix) >= 4 && len(prefix) <= 5 && strings.Trim(prefix, "0") != "" {
+		out = append(out, prefix)
+	}
+	return out
 }
 
 // IsSubPath reports whether childRoot is strictly inside parentRoot (not equal to parentRoot).
@@ -141,7 +163,8 @@ func Inspect(root string) ProfileHints {
 	}
 
 	var hints ProfileHints
-	baseName := strings.ToLower(filepath.Base(filepath.Clean(root)))
+	origBaseName := filepath.Base(filepath.Clean(root))
+	baseName := strings.ToLower(origBaseName)
 	aliasSet := make(map[string]bool)
 	addAlias := func(a string) {
 		a = strings.TrimSpace(a)
@@ -154,6 +177,9 @@ func Inspect(root string) ProfileHints {
 		}
 		aliasSet[lower] = true
 		hints.Aliases = append(hints.Aliases, a)
+	}
+	for _, derived := range extractNumericPrefixAliases(origBaseName) {
+		addAlias(derived)
 	}
 
 	var snippetParts []string

@@ -546,13 +546,18 @@ func saveJSONObjectWithBackup(path string, obj map[string]any) error {
 	return nil
 }
 
+// quoteCommand normalizes Windows backslashes to forward slashes so hook commands execute
+// cleanly across Git Bash (Claude Code), PowerShell (Codex/Cursor), and cmd.exe (Factory Droid)
+// without backslashes being eaten as escape sequences.
 func quoteCommand(binPath string) string {
 	binPath = strings.TrimSpace(binPath)
 	if binPath == "" {
 		return "pro-memory"
 	}
-	if strings.ContainsAny(binPath, " \t") && !strings.HasPrefix(binPath, `"`) {
-		return `"` + binPath + `"`
+	trimmed := strings.Trim(binPath, `"`)
+	slashed := strings.ReplaceAll(trimmed, `\`, "/")
+	if strings.ContainsAny(slashed, " \t") {
+		return `"` + slashed + `"`
 	}
-	return binPath
+	return slashed
 }

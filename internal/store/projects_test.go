@@ -167,3 +167,39 @@ func TestMatchProjectsInTextAndSearchMultiProject(t *testing.T) {
 		t.Fatalf("expected hit from proj-b, got %+v", hits)
 	}
 }
+
+func TestMatchProjectsInTextScoredNumericAndShortAliases(t *testing.T) {
+	home := t.TempDir()
+	st, err := Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertProjectRecord(ProjectRecord{
+		Key: "20045-dash-11111111", Name: "20045-information-dashboard", Root: "/tmp/20045",
+		Role: project.RoleProject, Aliases: "information-dashboard,20045", Status: project.StatusActive,
+	})
+	_, _ = st.UpsertProjectRecord(ProjectRecord{
+		Key: "20041-qa-22222222", Name: "20041-qa-agent", Root: "/tmp/20041",
+		Role: project.RoleProject, Aliases: "qa-agent,20041", Status: project.StatusActive,
+	})
+
+	// 1) Pure 5-digit service number "20045" matches as a weak hint (HighConfidence=false) so Jev confirms it.
+	mNum, err := st.MatchProjectsInTextScored("20045 怎么部署的", "other-key", 2)
+	if err != nil || len(mNum) != 1 || mNum[0].Record.Key != "20045-dash-11111111" {
+		t.Fatalf("expected 20045 match, got %+v (err=%v)", mNum, err)
+	}
+	if mNum[0].HighConfidence {
+		t.Fatalf("expected pure numeric alias 20045 to be weak hint (HighConfidence=false), got true")
+	}
+
+	// 2) Distinctive hyphenated short name "qa-agent" matches with HighConfidence=true (0ms fast path).
+	mShort, err := st.MatchProjectsInTextScored("参考一下 qa-agent 的写法", "other-key", 2)
+	if err != nil || len(mShort) != 1 || mShort[0].Record.Key != "20041-qa-22222222" {
+		t.Fatalf("expected qa-agent match, got %+v (err=%v)", mShort, err)
+	}
+	if !mShort[0].HighConfidence {
+		t.Fatalf("expected distinctive short alias qa-agent to be HighConfidence=true")
+	}
+}
