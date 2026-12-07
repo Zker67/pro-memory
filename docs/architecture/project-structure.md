@@ -21,6 +21,8 @@ pro-memory/
 │   ├── llm/
 │   │   ├── client.go             # 零外部 SDK 多厂商客户端（OpenAI-compatible / Anthropic / Gemini / Ollama）
 │   │   └── consolidator.go       # 后台提炼 Prompt、结构化 JSON 解析、纠错 supersede、硬上限合并
+│   ├── recall/
+│   │   └── jev.go                # 双模式翻卡片引擎（local 程序化 vs TypeSafe Jev 决策模型 + 自动降级）
 │   ├── syncer/
 │   │   ├── lock.go               # ~/.pro-memory/sync.lock 原子防重入文件锁（15 分钟陈旧锁自动接管）
 │   │   ├── spawn_windows.go      # Windows 无黑框脱离终端后台派生（CREATE_NO_WINDOW | DETACHED_PROCESS）

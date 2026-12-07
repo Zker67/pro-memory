@@ -9,7 +9,7 @@
 | 文件 | 权限 | 说明 |
 | --- | --- | --- |
 | `config.json` | `0600` | 采集器、LLM 地址/模型/思考开关/JSON 模式、行数硬上限、注入超时与召回条数配置（**绝不存明文 API Key**）。 |
-| `credentials.json` | `0600` | 可选本机隔离凭据文件（`{"llm_api_key":"..."}`）。运行期优先级：环境变量 (`llm.api_key_env`) > `credentials.json`。 |
+| `credentials.json` | `0600` | 可选本机隔离凭据文件（`{"llm_api_key":"...","recall_api_key":"..."}`）。运行期优先级：环境变量 > `credentials.json`。 |
 | `state.db` | SQLite WAL | 存 `projects`、`facts`、`facts_fts`（FTS5 trigram）、`watermarks`、`capture_queue`、`inject_state`、`synced_files`。 |
 | `memory/global/profile.md` | `0600` | 全局个人习惯摘要（默认硬上限 25 行）。 |
 | `memory/projects/<project_key>/notes.md` | `0600` | `local` 模式下的项目核心笔记（默认硬上限 40 行）。 |
@@ -68,3 +68,12 @@
 - 当 `llm.thinking` 设为 `disabled` 或 `enabled` 时，在 OpenAI / Anthropic 请求体顶层附带 `"thinking": {"type": "disabled|enabled"}`；设为 `default` 时省略该字段以兼容所有标准网关。
 - 当 `llm.json_mode` 设为 `true` 时，在 OpenAI-compatible 请求体附带 `"response_format": {"type": "json_object"}`。
 - 整理器期望返回 JSON：`{"add_facts":[...],"supersede":[...],"global_profile_md":"...","project_notes_md":"..."}`。
+
+## 5. 双模式翻卡片协议（`internal/recall`）
+
+- **`recall.mode = "local"`（默认）**：纯本地 SQLite FTS5 + 英文优先/中文虚词剥离分词 + `injection.min_score` 门槛，零网络开销。
+- **`recall.mode = "decision"`（TypeSafe Jev 等决策模型）**：
+  - 接口：`POST <recall.base_url>/v1/systemone`（默认 `https://api.typesafe.ai`，`Authorization: Bearer <key>`，默认模型 `jev-latest`）；
+  - 单次 HTTP 请求合并三问：`needs_memory`（`noul`，低于 `recall.min_noul` 默认 `0.45` 直接返回 0 条）+ `rank`（`choice`，全池最多 `recall.max_candidates` 默认 80 条相对排序，不放 `"none"` 选项）+ `how_many`（`score`，0..limit 有序截断）；
+  - 熔断与降级：受 `recall.timeout_ms`（默认 `450ms`）超时限制；若未配 Key、网络超时或返回错误且 `recall.fallback_local=true`（默认），自动无缝降级为 `local` 模式。
+

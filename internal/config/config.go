@@ -23,6 +23,9 @@ const (
 	DefaultSyncMinMessages   = 6
 	DefaultSyncIdleGraceS    = 120
 	DefaultSyncMaxBatches    = 5
+	DefaultDecisionTimeoutMS = 450
+	DefaultMaxCandidates     = 80
+	DefaultMinNoul           = 0.45
 	EnvHome                  = "PRO_MEMORY_HOME"
 )
 
@@ -32,6 +35,7 @@ type Config struct {
 	Version   int             `json:"version"`
 	Collector CollectorConfig `json:"collector"`
 	LLM       LLMConfig       `json:"llm"`
+	Recall    RecallConfig    `json:"recall"`
 	Limits    LimitsConfig    `json:"limits"`
 	Injection InjectionConfig `json:"injection"`
 	Sync      SyncConfig      `json:"sync"`
@@ -52,8 +56,21 @@ type LLMConfig struct {
 	TimeoutS  int    `json:"timeout_s"`
 }
 
+type RecallConfig struct {
+	Mode          string  `json:"mode"`                     // local | decision
+	Provider      string  `json:"provider,omitempty"`       // jev
+	BaseURL       string  `json:"base_url,omitempty"`       // https://api.typesafe.ai
+	Model         string  `json:"model,omitempty"`          // jev-latest
+	APIKeyEnv     string  `json:"api_key_env,omitempty"`    // TYPESAFE_API_KEY
+	TimeoutMS     int     `json:"timeout_ms"`               // 450
+	MaxCandidates int     `json:"max_candidates"`           // 80 (<=255)
+	MinNoul       float64 `json:"min_noul"`                 // 0.45
+	FallbackLocal bool    `json:"fallback_local"`           // true
+}
+
 type localCredentials struct {
-	LLMAPIKey string `json:"llm_api_key,omitempty"`
+	LLMAPIKey    string `json:"llm_api_key,omitempty"`
+	RecallAPIKey string `json:"recall_api_key,omitempty"`
 }
 
 type LimitsConfig struct {
@@ -93,6 +110,17 @@ func Default() Config {
 			Thinking:  "default",
 			JSONMode:  false,
 			TimeoutS:  DefaultLLMTimeoutS,
+		},
+		Recall: RecallConfig{
+			Mode:          "local",
+			Provider:      "jev",
+			BaseURL:       "https://api.typesafe.ai",
+			Model:         "jev-latest",
+			APIKeyEnv:     "TYPESAFE_API_KEY",
+			TimeoutMS:     DefaultDecisionTimeoutMS,
+			MaxCandidates: DefaultMaxCandidates,
+			MinNoul:       DefaultMinNoul,
+			FallbackLocal: true,
 		},
 		Limits: LimitsConfig{
 			GlobalProfileMaxLines: DefaultGlobalMaxLines,
@@ -222,6 +250,33 @@ func (c *Config) Normalize() {
 	if c.LLM.TimeoutS <= 0 {
 		c.LLM.TimeoutS = DefaultLLMTimeoutS
 	}
+	if c.Recall.Mode == "" {
+		c.Recall.Mode = "local"
+	}
+	if c.Recall.Provider == "" {
+		c.Recall.Provider = "jev"
+	}
+	if c.Recall.BaseURL == "" {
+		c.Recall.BaseURL = "https://api.typesafe.ai"
+	}
+	if c.Recall.Model == "" {
+		c.Recall.Model = "jev-latest"
+	}
+	if c.Recall.APIKeyEnv == "" {
+		c.Recall.APIKeyEnv = "TYPESAFE_API_KEY"
+	}
+	if c.Recall.TimeoutMS <= 0 {
+		c.Recall.TimeoutMS = DefaultDecisionTimeoutMS
+	}
+	if c.Recall.MaxCandidates <= 0 {
+		c.Recall.MaxCandidates = DefaultMaxCandidates
+	}
+	if c.Recall.MaxCandidates > 255 {
+		c.Recall.MaxCandidates = 255
+	}
+	if c.Recall.MinNoul <= 0 || c.Recall.MinNoul >= 1 {
+		c.Recall.MinNoul = DefaultMinNoul
+	}
 	if c.Limits.GlobalProfileMaxLines <= 0 {
 		c.Limits.GlobalProfileMaxLines = DefaultGlobalMaxLines
 	}
@@ -254,20 +309,31 @@ func (c *Config) Normalize() {
 	}
 }
 
-// SaveAPIKey stores the API key in an isolated 0600 credentials.json file (never inside config.json).
-func SaveAPIKey(homeDir, apiKey string) error {
-	apiKey = strings.TrimSpace(apiKey)
+func loadCredentials(homeDir string) localCredentials {
+	if strings.TrimSpace(homeDir) == "" {
+		return localCredentials{}
+	}
+	raw, err := os.ReadFile(CredentialsPath(homeDir))
+	if err != nil {
+		return localCredentials{}
+	}
+	var creds localCredentials
+	_ = json.Unmarshal(raw, &creds)
+	return creds
+}
+
+func writeCredentials(homeDir string, creds localCredentials) error {
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return fmt.Errorf("create home dir %s: %w", homeDir, err)
 	}
 	path := CredentialsPath(homeDir)
-	if apiKey == "" {
+	if strings.TrimSpace(creds.LLMAPIKey) == "" && strings.TrimSpace(creds.RecallAPIKey) == "" {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	data, err := json.MarshalIndent(localCredentials{LLMAPIKey: apiKey}, "", "  ")
+	data, err := json.MarshalIndent(creds, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -283,22 +349,29 @@ func SaveAPIKey(homeDir, apiKey string) error {
 	return nil
 }
 
-func LoadSavedAPIKey(homeDir string) string {
-	if strings.TrimSpace(homeDir) == "" {
-		return ""
-	}
-	raw, err := os.ReadFile(CredentialsPath(homeDir))
-	if err != nil {
-		return ""
-	}
-	var creds localCredentials
-	if err := json.Unmarshal(raw, &creds); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(creds.LLMAPIKey)
+// SaveAPIKey stores the consolidation LLM API key in an isolated 0600 credentials.json file (never inside config.json).
+func SaveAPIKey(homeDir, apiKey string) error {
+	creds := loadCredentials(homeDir)
+	creds.LLMAPIKey = strings.TrimSpace(apiKey)
+	return writeCredentials(homeDir, creds)
 }
 
-// ResolveAPIKey returns the effective API key (environment variable takes precedence over local credentials.json).
+// SaveRecallAPIKey stores the decision-model (e.g. Jev) API key in isolated credentials.json.
+func SaveRecallAPIKey(homeDir, apiKey string) error {
+	creds := loadCredentials(homeDir)
+	creds.RecallAPIKey = strings.TrimSpace(apiKey)
+	return writeCredentials(homeDir, creds)
+}
+
+func LoadSavedAPIKey(homeDir string) string {
+	return strings.TrimSpace(loadCredentials(homeDir).LLMAPIKey)
+}
+
+func LoadSavedRecallAPIKey(homeDir string) string {
+	return strings.TrimSpace(loadCredentials(homeDir).RecallAPIKey)
+}
+
+// ResolveAPIKey returns the effective LLM API key (env var takes precedence over local credentials.json).
 func (c Config) ResolveAPIKey(homeDir string) (key string, source string) {
 	if c.LLM.APIKeyEnv != "" {
 		if v := strings.TrimSpace(os.Getenv(c.LLM.APIKeyEnv)); v != "" {
@@ -306,6 +379,19 @@ func (c Config) ResolveAPIKey(homeDir string) (key string, source string) {
 		}
 	}
 	if saved := LoadSavedAPIKey(homeDir); saved != "" {
+		return saved, "credentials.json"
+	}
+	return "", ""
+}
+
+// ResolveRecallAPIKey returns the effective decision-model API key (env var takes precedence over credentials.json).
+func (c Config) ResolveRecallAPIKey(homeDir string) (key string, source string) {
+	if c.Recall.APIKeyEnv != "" {
+		if v := strings.TrimSpace(os.Getenv(c.Recall.APIKeyEnv)); v != "" {
+			return v, "env:" + c.Recall.APIKeyEnv
+		}
+	}
+	if saved := LoadSavedRecallAPIKey(homeDir); saved != "" {
 		return saved, "credentials.json"
 	}
 	return "", ""
@@ -374,6 +460,48 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid llm.timeout_s %q (expected integer 5..600)", value)
 		}
 		c.LLM.TimeoutS = n
+	case "recall.mode":
+		v := strings.ToLower(value)
+		if v != "local" && v != "decision" {
+			return fmt.Errorf("invalid recall.mode %q (expected local|decision)", value)
+		}
+		c.Recall.Mode = v
+	case "recall.provider":
+		v := strings.ToLower(value)
+		if v != "jev" {
+			return fmt.Errorf("invalid recall.provider %q (expected jev)", value)
+		}
+		c.Recall.Provider = v
+	case "recall.base_url":
+		c.Recall.BaseURL = strings.TrimRight(value, "/")
+	case "recall.model":
+		c.Recall.Model = value
+	case "recall.api_key_env":
+		c.Recall.APIKeyEnv = value
+	case "recall.timeout_ms":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 50 || n > 10000 {
+			return fmt.Errorf("invalid recall.timeout_ms %q (expected integer 50..10000)", value)
+		}
+		c.Recall.TimeoutMS = n
+	case "recall.max_candidates":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 2 || n > 255 {
+			return fmt.Errorf("invalid recall.max_candidates %q (expected integer 2..255)", value)
+		}
+		c.Recall.MaxCandidates = n
+	case "recall.min_noul":
+		f, err := strconv.ParseFloat(value, 64)
+		if err != nil || f <= 0 || f >= 1 {
+			return fmt.Errorf("invalid recall.min_noul %q (expected float 0..1 exclusive)", value)
+		}
+		c.Recall.MinNoul = f
+	case "recall.fallback_local":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid recall.fallback_local %q (expected true|false)", value)
+		}
+		c.Recall.FallbackLocal = b
 	case "limits.global_profile_max_lines":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 5 || n > 200 {
@@ -470,6 +598,14 @@ func (c Config) SanitizedMap(homeDir string) map[string]any {
 			keyStatus = "missing (run `pro-memory setup --api-key <key>`)"
 		}
 	}
+	recallKeyStatus := "not-required (local mode)"
+	if c.Recall.Mode == "decision" {
+		if _, src := c.ResolveRecallAPIKey(homeDir); src != "" {
+			recallKeyStatus = "set (" + src + ")"
+		} else {
+			recallKeyStatus = "missing (set env " + c.Recall.APIKeyEnv + " or run `pro-memory config set recall.api_key <key>`)"
+		}
+	}
 	return map[string]any{
 		"version": c.Version,
 		"collector": map[string]any{
@@ -485,6 +621,18 @@ func (c Config) SanitizedMap(homeDir string) map[string]any {
 			"thinking":       c.LLM.Thinking,
 			"json_mode":      c.LLM.JSONMode,
 			"timeout_s":      c.LLM.TimeoutS,
+		},
+		"recall": map[string]any{
+			"mode":           c.Recall.Mode,
+			"provider":       c.Recall.Provider,
+			"base_url":       c.Recall.BaseURL,
+			"model":          c.Recall.Model,
+			"api_key_env":    c.Recall.APIKeyEnv,
+			"api_key_status": recallKeyStatus,
+			"timeout_ms":     c.Recall.TimeoutMS,
+			"max_candidates": c.Recall.MaxCandidates,
+			"min_noul":       c.Recall.MinNoul,
+			"fallback_local": c.Recall.FallbackLocal,
 		},
 		"limits":    c.Limits,
 		"injection": c.Injection,

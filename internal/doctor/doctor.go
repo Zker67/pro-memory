@@ -91,5 +91,28 @@ func Run(homeDir string, cfg config.Config) Report {
 		})
 	}
 
+	// 5. Recall engine readiness (local programmatic vs decision model e.g. Jev)
+	if cfg.Recall.Mode == "decision" {
+		if _, src := cfg.ResolveRecallAPIKey(homeDir); src != "" {
+			rep.Checks = append(rep.Checks, Check{
+				Name:   "recall_engine",
+				Status: "ok",
+				Detail: fmt.Sprintf("decision mode ready (provider=%s, model=%s, timeout=%dms, fallback_local=%v, key=%s)", cfg.Recall.Provider, cfg.Recall.Model, cfg.Recall.TimeoutMS, cfg.Recall.FallbackLocal, src),
+			})
+		} else {
+			rep.Checks = append(rep.Checks, Check{
+				Name:   "recall_engine",
+				Status: "warn",
+				Detail: fmt.Sprintf("decision mode missing API key (env %s or `pro-memory config set recall.api_key <key>`); fallback_local=%v", cfg.Recall.APIKeyEnv, cfg.Recall.FallbackLocal),
+			})
+		}
+	} else {
+		rep.Checks = append(rep.Checks, Check{
+			Name:   "recall_engine",
+			Status: "ok",
+			Detail: fmt.Sprintf("local programmatic mode (prompt_recall=%v, min_score=%.1f)", cfg.Injection.PromptRecall, cfg.Injection.MinScore),
+		})
+	}
+
 	return rep
 }

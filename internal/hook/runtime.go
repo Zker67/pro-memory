@@ -16,6 +16,7 @@ import (
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/llm"
 	"github.com/Zker67/pro-memory/internal/project"
+	"github.com/Zker67/pro-memory/internal/recall"
 	"github.com/Zker67/pro-memory/internal/redact"
 	"github.com/Zker67/pro-memory/internal/store"
 	"github.com/Zker67/pro-memory/internal/syncer"
@@ -92,6 +93,13 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 	timeout := time.Duration(cfg.Injection.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 150 * time.Millisecond
+	}
+	// When decision-model recall (e.g. Jev) is enabled for Prompt events, allow its network timeout + local fallback margin.
+	if event == EventPrompt && cfg.Recall.Mode == "decision" && cfg.Injection.PromptRecall {
+		decisionBudget := time.Duration(cfg.Recall.TimeoutMS+120) * time.Millisecond
+		if decisionBudget > timeout {
+			timeout = decisionBudget
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -183,13 +191,6 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 			}
 		}
 
-		facts, err := st.Search(ctx, proj.Key, promptText, cfg.Injection.RecallLimit*2)
-		if err != nil || len(facts) == 0 {
-			return []byte("{}"), nil
-		}
-
-		// Filter out low-relevance matches, facts already injected in this session,
-		// and facts already present verbatim in the static SessionStart notes.
 		alreadyInjected := st.GetInjectedFactIDs(sessionID)
 		projNotesPath, _ := store.ResolveProjectNotesPath(homeDir, proj)
 		staticCache := ""
@@ -200,30 +201,21 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 			staticCache += pMD
 		}
 
+		engine := recall.NewEngine(homeDir, cfg, st)
+		res, err := engine.Recall(ctx, proj.Key, promptText, cfg.Injection.RecallLimit, alreadyInjected, staticCache, "")
+		if err != nil || len(res.Facts) == 0 {
+			return []byte("{}"), nil
+		}
+
 		var lines []string
 		var newlyInjectedIDs []string
-		for _, f := range facts {
-			if cfg.Injection.MinScore > 0 && f.Score < cfg.Injection.MinScore {
-				continue
-			}
-			if alreadyInjected[f.ID] {
-				continue
-			}
-			if staticCache != "" && strings.Contains(staticCache, f.Content) {
-				continue
-			}
+		for _, f := range res.Facts {
 			scopeLabel := "project"
 			if f.Scope == store.ScopeGlobal {
 				scopeLabel = "global"
 			}
 			lines = append(lines, fmt.Sprintf("- (%s/%s) %s", scopeLabel, f.Category, f.Content))
 			newlyInjectedIDs = append(newlyInjectedIDs, f.ID)
-			if len(lines) >= cfg.Injection.RecallLimit {
-				break
-			}
-		}
-		if len(lines) == 0 {
-			return []byte("{}"), nil
 		}
 		_ = st.RecordInjectedFactIDs(sessionID, newlyInjectedIDs)
 		contextText := wrapContext("Relevant memories recalled for this prompt:", strings.Join(lines, "\n"))

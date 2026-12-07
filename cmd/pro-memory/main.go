@@ -18,11 +18,12 @@ import (
 	"github.com/Zker67/pro-memory/internal/hook"
 	"github.com/Zker67/pro-memory/internal/llm"
 	"github.com/Zker67/pro-memory/internal/project"
+	"github.com/Zker67/pro-memory/internal/recall"
 	"github.com/Zker67/pro-memory/internal/store"
 	"github.com/Zker67/pro-memory/internal/syncer"
 )
 
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -120,6 +121,11 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 	apiKeyEnv := fs.String("api-key-env", "", "Environment variable name holding the API key")
 	thinking := fs.String("thinking", "", "Thinking mode toggle: default|enabled|disabled")
 	jsonMode := fs.String("json-mode", "", "Force response_format=json_object on OpenAI-compatible APIs: true|false")
+	recallMode := fs.String("recall-mode", "", "Card recall mode: local|decision")
+	recallBaseURL := fs.String("recall-base-url", "", "Decision model API base URL (default: https://api.typesafe.ai)")
+	recallModel := fs.String("recall-model", "", "Decision model ID (default: jev-latest)")
+	recallAPIKey := fs.String("recall-api-key", "", "Decision model API key saved into isolated credentials.json (0600)")
+	recallAPIKeyEnv := fs.String("recall-api-key-env", "", "Env var name holding the decision model API key (default: TYPESAFE_API_KEY)")
 	colMode := fs.String("collector", "", "Collector mode: auto|wake|hook")
 	wakeDB := fs.String("wake-db", "", "Path to wake.db")
 	bootstrapWake := fs.Bool("bootstrap-wake", false, "Set Wake watermark to latest message id so only future chats are synced")
@@ -151,6 +157,20 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 			return err
 		}
 	}
+	if *recallMode != "" {
+		if err := cfg.SetKey("recall.mode", *recallMode); err != nil {
+			return err
+		}
+	}
+	if *recallBaseURL != "" {
+		_ = cfg.SetKey("recall.base_url", *recallBaseURL)
+	}
+	if *recallModel != "" {
+		_ = cfg.SetKey("recall.model", *recallModel)
+	}
+	if *recallAPIKeyEnv != "" {
+		_ = cfg.SetKey("recall.api_key_env", *recallAPIKeyEnv)
+	}
 	if *colMode != "" {
 		if err := cfg.SetKey("collector.mode", *colMode); err != nil {
 			return err
@@ -165,6 +185,11 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 	}
 	if *apiKey != "" {
 		if err := config.SaveAPIKey(homeDir, *apiKey); err != nil {
+			return err
+		}
+	}
+	if *recallAPIKey != "" {
+		if err := config.SaveRecallAPIKey(homeDir, *recallAPIKey); err != nil {
 			return err
 		}
 	}
@@ -206,7 +231,15 @@ func cmdConfig(homeDir string, cfg config.Config, args []string) error {
 			if err := config.SaveAPIKey(homeDir, args[2]); err != nil {
 				return err
 			}
-			fmt.Println("Saved API key into isolated credentials.json (not stored in config.json)")
+			fmt.Println("Saved LLM API key into isolated credentials.json (not stored in config.json)")
+			printJSON(cfg.SanitizedMap(homeDir))
+			return nil
+		}
+		if strings.EqualFold(strings.TrimSpace(args[1]), "recall.api_key") {
+			if err := config.SaveRecallAPIKey(homeDir, args[2]); err != nil {
+				return err
+			}
+			fmt.Println("Saved recall decision-model API key into isolated credentials.json (not stored in config.json)")
 			printJSON(cfg.SanitizedMap(homeDir))
 			return nil
 		}
@@ -225,11 +258,19 @@ func cmdConfig(homeDir string, cfg config.Config, args []string) error {
 			if err := config.SaveAPIKey(homeDir, ""); err != nil {
 				return err
 			}
-			fmt.Println("Cleared saved API key from credentials.json")
+			fmt.Println("Cleared saved LLM API key from credentials.json")
 			printJSON(cfg.SanitizedMap(homeDir))
 			return nil
 		}
-		return errors.New("usage: pro-memory config unset llm.api_key")
+		if len(args) == 2 && strings.EqualFold(strings.TrimSpace(args[1]), "recall.api_key") {
+			if err := config.SaveRecallAPIKey(homeDir, ""); err != nil {
+				return err
+			}
+			fmt.Println("Cleared saved recall API key from credentials.json")
+			printJSON(cfg.SanitizedMap(homeDir))
+			return nil
+		}
+		return errors.New("usage: pro-memory config unset <llm.api_key|recall.api_key>")
 	}
 	return fmt.Errorf("unknown config subcommand %q (expected list|set|unset)", args[0])
 }
@@ -329,13 +370,14 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	projDir := fs.String("project", "", "Project directory (defaults to CWD)")
 	limit := fs.Int("limit", cfg.Injection.RecallLimit, "Max results")
+	mode := fs.String("mode", "", "Override recall mode: local|decision (defaults to config recall.mode)")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
-		return errors.New("usage: pro-memory search [--project <dir>] [--limit N] <query>")
+		return errors.New("usage: pro-memory search [--project <dir>] [--limit N] [--mode local|decision] <query>")
 	}
 	cwd := *projDir
 	if cwd == "" {
@@ -349,21 +391,36 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 	}
 	defer st.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// For interactive `pro-memory search`, allow a slightly more generous timeout and show all matched cards (min_score=0 in local search).
+	searchCfg := cfg
+	searchCfg.Injection.MinScore = 0
+	if *mode == "decision" || (searchCfg.Recall.Mode == "decision" && *mode == "") {
+		if searchCfg.Recall.TimeoutMS < 3000 {
+			searchCfg.Recall.TimeoutMS = 3000
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	facts, err := st.Search(ctx, proj.Key, query, *limit)
+
+	engine := recall.NewEngine(homeDir, searchCfg, st)
+	res, err := engine.Recall(ctx, proj.Key, query, *limit, nil, "", *mode)
 	if err != nil {
 		return err
 	}
 	if *asJSON {
-		printJSON(facts)
+		printJSON(res)
 		return nil
 	}
-	if len(facts) == 0 {
-		fmt.Println("No matching memories found.")
+	if len(res.Facts) == 0 {
+		fmt.Printf("No matching memories found (mode=%s).\n", res.ModeUsed)
 		return nil
 	}
-	for _, f := range facts {
+	fmt.Printf("# Recall mode: %s", res.ModeUsed)
+	if res.FallbackErr != "" {
+		fmt.Printf(" (decision fallback reason: %s)", res.FallbackErr)
+	}
+	fmt.Println()
+	for _, f := range res.Facts {
 		fmt.Printf("[%s] (%s/%s score=%.2f) %s\n", f.ID, f.Scope, f.Category, f.Score, f.Content)
 	}
 	return nil

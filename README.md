@@ -31,6 +31,7 @@
 | --- | --- |
 | **多宿主 Hook 自动注入** | 原生支持 Claude Code、Codex、Antigravity、Gemini CLI；支持一键 `hooks install / uninstall / status`（改前自动 `.bak` 备份）。 |
 | **自动后台整理 + 防重入** | `Stop` Hook 内置冷却防抖（默认 5 分钟 / ≥6 条新消息）、`sync.lock` 防重入锁与无窗口异步派生；**未配置整理模型时 `<1ms` 静默短路跳过**。 |
+| **双模式翻卡片（程序化 + Jev 决策模型）** | 默认 `local` 纯本地程序化翻卡片（零隐私出境、零费用）；可选开启 `decision` 模式接入 [TypeSafe Jev](https://docs.typesafe.ai/api/system-one)（单次 `POST /v1/systemone` 请求三合一完成 `noul` 门禁 + `choice` 全池排序 + `score` 截断），解决同义词召回盲区，超时/断网自动无缝降级回 `local`。 |
 | **保缓存 & 防重读** | `SessionStart` 仅注入静态头；`Prompt/PreInvocation` 支持 `injection.prompt_recall` 一键开关、英文技术词优先 + 中文虚词剥离分词、相关性门槛与会话级 `fact_id` 去重；注入块显式声明禁止重复手读 `.pro-memory/` 或 `.ai_memory/`。 |
 | **本地降噪省 Token** | 送进整理模型前自动过滤宿主 XML 系统包装帧、`tool` 输出与寒暄短句、折叠长代码块为 `[code block omitted]`，并设静默期窗口避免半截收割进行中的对话。 |
 | **双采集源（开源友好）** | 自动检测本机 `Wake` (`wake.db`) 只读增量采集；无 Wake 环境自动使用 `Stop/SessionEnd` Hook 队列兜底。 |
@@ -93,6 +94,10 @@ pro-memory setup --provider openai --base-url "https://your-gateway/v1" --model 
 # 示例 C：本地 Ollama（零 API 费用）
 pro-memory setup --provider ollama --model qwen2.5:7b
 
+# 可选：开启 Jev 决策模型翻卡片（仅影响 Prompt 召回，超时自动降级回本地程序化模式）
+pro-memory config set recall.mode decision
+pro-memory config set recall.api_key "<your-typesafe-api-key>"
+
 # 脱敏自检
 pro-memory doctor
 ```
@@ -148,10 +153,10 @@ pro-memory import-legacy /path/to/workspace --recursive --dry-run
 | 命令 | 用途 |
 | --- | --- |
 | `pro-memory setup` | 初始化 `~/.pro-memory/config.json`，支持 `--bootstrap-wake` |
-| `pro-memory config list \| set <k> <v> \| unset llm.api_key` | 查看（脱敏）或修改配置与本机隔离凭据 |
+| `pro-memory config list \| set <k> <v> \| unset <llm.api_key\|recall.api_key>` | 查看（脱敏）或修改配置与本机隔离凭据 |
 | `pro-memory sync [--dry-run] [--bootstrap]` | 增量读取 Wake / Hook 队列并用自配模型整理 |
 | `pro-memory add "<text>" [--global] [--category ...]` | 手动记录一条记忆并立即刷新硬上限 Markdown |
-| `pro-memory search "<query>" [--limit 5]` | 本地毫秒级混合检索（严格隔离为全局 + 当前项目） |
+| `pro-memory search "<query>" [--mode local\|decision] [--limit 5]` | 检索记忆（支持指定本地程序化或 Jev 决策模式对照） |
 | `pro-memory list [--global] [--status active]` | 列出当前记忆条目与 ID |
 | `pro-memory forget <id-prefix>` | 将过时/错误记忆标记删除并刷新笔记 |
 | `pro-memory show` | 查看当前的全局 `profile.md` 和项目 `notes.md` |

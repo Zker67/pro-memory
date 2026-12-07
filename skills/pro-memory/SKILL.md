@@ -50,7 +50,7 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
    pro-memory sync --dry-run
    pro-memory sync
    ```
-5. **配置后台整理模型（支持自定义地址、模型号、凭据与思考模式开关）**
+5. **配置后台整理模型与翻卡片模式（`local` 程序化 / `decision` 决策模型 Jev）**
    ```bash
    pro-memory config list
    pro-memory config set llm.provider openai
@@ -58,7 +58,11 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
    pro-memory config set llm.model "deepseek-flash"
    pro-memory config set llm.thinking disabled
    pro-memory config set llm.json_mode true
-   # Key 可通过环境变量（llm.api_key_env）或隔离存入 credentials.json（llm.api_key）
+   # 可选：开启 Jev 决策模型翻卡片（超时自动降级回 local）
+   pro-memory config set recall.mode decision
+   pro-memory config set recall.api_key "<typesafe-api-key>"
+   # 随时一键开关发消息翻卡片（不影响开场静态笔记）
+   pro-memory config set injection.prompt_recall false
    ```
 6. **开启跨机随行模式（将项目记忆纳入 Git `.pro-memory/`）**
    ```bash
