@@ -44,6 +44,7 @@ type Fact struct {
 	CreatedAt    int64   `json:"created_at"`
 	UpdatedAt    int64   `json:"updated_at"`
 	Score        float64 `json:"score,omitempty"`
+	LexicalScore float64 `json:"-"`
 }
 
 type QueuedEvent struct {
@@ -450,29 +451,118 @@ func (s *Store) Search(ctx context.Context, projectKey, query string, limit int)
 		}
 	}
 
-	// 3) Re-rank by token overlap + project locality bonus + recency tie-breaker.
+	// 3) Re-rank by deduplicated lexical relevance + project locality bonus + recency tie-breaker.
+	// Locality and recency only affect ranking order; LexicalScore stays pure for min_score gating.
+	return rankCandidateFacts(candidates, tokens, projectKey, nil, limit), nil
+}
+
+var genericASCIITokens = map[string]bool{
+	"code": true, "file": true, "files": true, "test": true, "tests": true,
+	"fix": true, "bug": true, "issue": true, "issues": true, "project": true,
+	"config": true, "update": true, "change": true, "check": true, "run": true,
+	"build": true, "push": true, "commit": true, "deploy": true, "error": true,
+	"help": true, "add": true, "use": true, "make": true, "get": true,
+	"set": true, "new": true, "old": true, "data": true, "list": true,
+	"view": true, "page": true, "info": true, "note": true, "notes": true,
+	"docs": true, "doc": true, "read": true, "write": true, "work": true,
+	"task": true, "plan": true, "mode": true, "type": true, "name": true,
+	"path": true, "text": true, "line": true, "lines": true, "item": true,
+	"items": true, "start": true, "stop": true, "open": true, "close": true,
+	"show": true, "sync": true, "auto": true, "default": true, "local": true,
+	"global": true, "status": true, "prompt": true, "memory": true, "agent": true,
+	"agents": true,
+}
+
+var genericCJKTokens = map[string]bool{
+	"项目": true, "文件": true, "代码": true, "问题": true, "功能": true,
+	"内容": true, "方式": true, "方案": true, "机制": true, "系统": true,
+	"优化": true, "修改": true, "调整": true, "实现": true, "处理": true,
+	"测试": true, "配置": true, "设置": true, "使用": true, "检查": true,
+	"部署": true, "推送": true, "提交": true, "更新": true, "状态": true,
+	"信息": true, "数据": true, "结果": true, "逻辑": true, "流程": true,
+	"规则": true, "记录": true, "页面": true, "界面": true, "服务": true,
+	"接口": true, "版本": true, "环境": true, "目录": true, "路径": true,
+	"说明": true, "文档": true, "任务": true, "计划": true, "工作": true,
+	"情况": true, "时候": true, "地方": true, "原因": true, "效果": true,
+	"部分": true, "全部": true, "其他": true, "相关": true, "当前": true,
+	"默认": true, "自动": true, "本地": true, "全局": true, "问题点": true,
+}
+
+func rankCandidateFacts(candidates map[string]Fact, tokens []string, primaryProjectKey string, extraSet map[string]bool, limit int) []Fact {
 	now := float64(time.Now().Unix())
 	ranked := make([]Fact, 0, len(candidates))
+
+	// Sort query tokens longest-first once so substring bigrams never double-count a longer matched phrase.
+	orderedTokens := make([]string, len(tokens))
+	copy(orderedTokens, tokens)
+	sort.SliceStable(orderedTokens, func(i, j int) bool {
+		ri := len([]rune(orderedTokens[i]))
+		rj := len([]rune(orderedTokens[j]))
+		if ri != rj {
+			return ri > rj
+		}
+		return orderedTokens[i] < orderedTokens[j]
+	})
+
 	for _, f := range candidates {
 		lower := strings.ToLower(f.Content + " " + f.Tags)
-		hit := 0.0
-		for _, tok := range tokens {
-			if strings.Contains(lower, strings.ToLower(tok)) {
-				hit += 1.0
+		bm25Score := f.Score
+		if bm25Score < 0 {
+			bm25Score = 0
+		}
+
+		var matched []string
+		lexical := 0.0
+		specificHits := 0
+		for _, tok := range orderedTokens {
+			lowTok := strings.ToLower(tok)
+			if !strings.Contains(lower, lowTok) {
+				continue
+			}
+			covered := false
+			for _, prev := range matched {
+				if strings.Contains(prev, lowTok) {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				continue
+			}
+			matched = append(matched, lowTok)
+			w, isSpecific := tokenRelevanceWeight(lowTok)
+			lexical += w
+			if isSpecific {
+				specificHits++
 			}
 		}
-		if hit == 0 && f.Score == 0 {
+
+		if len(matched) == 0 && bm25Score == 0 {
 			continue
 		}
-		score := f.Score + hit*2.0
-		if f.Scope == ScopeProject && f.ProjectKey == projectKey {
+		// Allow a bounded BM25 bonus only when at least one specific token matched,
+		// preventing small-corpus BM25 inflation from letting generic words bypass min_score.
+		if bm25Score > 0 && specificHits > 0 {
+			bonus := bm25Score * 0.25
+			if bonus > 0.6 {
+				bonus = 0.6
+			}
+			lexical += bonus
+		}
+
+		score := lexical
+		if f.Scope == ScopeProject && f.ProjectKey == primaryProjectKey {
 			score += 1.5
+		} else if f.Scope == ScopeProject && extraSet != nil && extraSet[f.ProjectKey] {
+			score += 1.3
 		}
 		ageDays := (now - float64(f.UpdatedAt)) / 86400.0
 		if ageDays < 0 {
 			ageDays = 0
 		}
 		score += 1.0 / (1.0 + ageDays/30.0)
+
+		f.LexicalScore = lexical
 		f.Score = score
 		ranked = append(ranked, f)
 	}
@@ -486,7 +576,23 @@ func (s *Store) Search(ctx context.Context, projectKey, query string, limit int)
 	if len(ranked) > limit {
 		ranked = ranked[:limit]
 	}
-	return ranked, nil
+	return ranked
+}
+
+func tokenRelevanceWeight(lowTok string) (weight float64, specific bool) {
+	if isASCIIIdentifier(lowTok) {
+		if genericASCIITokens[lowTok] {
+			return 1.0, false
+		}
+		return 2.4, true
+	}
+	if genericCJKTokens[lowTok] {
+		return 0.5, false
+	}
+	if len([]rune(lowTok)) >= 3 {
+		return 1.8, true
+	}
+	return 1.2, true
 }
 
 func (s *Store) GetWatermark(source string) (string, error) {

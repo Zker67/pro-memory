@@ -524,45 +524,7 @@ func (s *Store) SearchMultiProject(ctx context.Context, primaryProjectKey string
 		}
 	}
 
-	now := float64(time.Now().Unix())
-	ranked := make([]Fact, 0, len(candidates))
-	for _, f := range candidates {
-		lower := strings.ToLower(f.Content + " " + f.Tags)
-		hit := 0.0
-		for _, tok := range tokens {
-			if strings.Contains(lower, strings.ToLower(tok)) {
-				hit += 1.0
-			}
-		}
-		if hit == 0 && f.Score == 0 {
-			continue
-		}
-		score := f.Score + hit*2.0
-		if f.Scope == ScopeProject && f.ProjectKey == primaryProjectKey {
-			score += 1.5
-		} else if f.Scope == ScopeProject && extraSet[f.ProjectKey] {
-			// Explicitly routed target project gets comparable locality bonus.
-			score += 1.3
-		}
-		ageDays := (now - float64(f.UpdatedAt)) / 86400.0
-		if ageDays < 0 {
-			ageDays = 0
-		}
-		score += 1.0 / (1.0 + ageDays/30.0)
-		f.Score = score
-		ranked = append(ranked, f)
-	}
-
-	sort.Slice(ranked, func(i, j int) bool {
-		if ranked[i].Score != ranked[j].Score {
-			return ranked[i].Score > ranked[j].Score
-		}
-		return ranked[i].UpdatedAt > ranked[j].UpdatedAt
-	})
-	if len(ranked) > limit {
-		ranked = ranked[:limit]
-	}
-	return ranked, nil
+	return rankCandidateFacts(candidates, tokens, primaryProjectKey, extraSet, limit), nil
 }
 
 // ListActiveFactsForProjects fetches active facts across an explicit set of project keys (and optional global scope).

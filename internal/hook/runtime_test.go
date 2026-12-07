@@ -59,8 +59,18 @@ func TestHookSessionStartPromptDedupAndAntiReread(t *testing.T) {
 	if !strings.Contains(outStr, "injectSteps") || !strings.Contains(outStr, "modernc SQLite") {
 		t.Fatalf("unexpected antigravity SessionStart output: %s", outStr)
 	}
-	if !strings.Contains(outStr, "mode=repo") || !strings.Contains(outStr, "DO NOT manually re-read") {
-		t.Fatalf("expected repo mode + anti-reread declaration in SessionStart output: %s", outStr)
+	if !strings.Contains(outStr, "mode=repo") || !strings.Contains(outStr, "DO NOT manually re-read") || !strings.Contains(outStr, "AGENTS.md/CLAUDE.md/GEMINI.md/.agents/rules") {
+		t.Fatalf("expected repo mode + anti-reread + precedence declaration in SessionStart output: %s", outStr)
+	}
+
+	// 1b) SessionStart output across two independent sessions must be byte-identical to preserve Prompt Cache.
+	startIn2 := `{"conversationId":"conv-2","cwd":` + mustJSON(projDir) + `}`
+	outStart2, err := Execute(home, cfg, HostAntigravity, EventSessionStart, projDir, strings.NewReader(startIn2))
+	if err != nil {
+		t.Fatalf("session-start 2 err: %v", err)
+	}
+	if string(outStart2) != outStr {
+		t.Fatalf("expected byte-identical SessionStart header for Prompt Cache stability:\n1: %s\n2: %s", outStr, string(outStart2))
 	}
 
 	// 2) First PreInvocation recalls deep fact (not already in notes.md)
@@ -315,4 +325,57 @@ func TestSessionStartCatchesUpMatureBacklogOnly(t *testing.T) {
 func mustJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestPromptRecallPreGateAndGenericSilence(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Default()
+	cfg.Injection.TimeoutMS = 1500
+	projDir := t.TempDir()
+	proj := project.Resolve(projDir)
+
+	st, err := store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	_, _ = st.AddFact(store.Fact{
+		Scope:      store.ScopeProject,
+		ProjectKey: proj.Key,
+		Category:   "decision",
+		Content:    "本项目默认配置采用 JSON 文件保存，正式服 20045 走 Stack 350 部署",
+		Tags:       "config,deploy,20045",
+	})
+	_ = st.Close()
+
+	// 1) High-frequency low-signal short prompts and pure attachment placeholders must short-circuit to {}.
+	for i, p := range []string{"[image]", "继续", "继续执行", "好，你继续看着", "按第 2 种改", "looks good!"} {
+		in := `{"session_id":"gate-` + strconv.Itoa(i) + `","cwd":` + mustJSON(projDir) + `,"prompt":` + mustJSON(p) + `}`
+		out, err := Execute(home, cfg, HostClaude, EventPrompt, projDir, strings.NewReader(in))
+		if err != nil {
+			t.Fatalf("prompt %q err: %v", p, err)
+		}
+		if strings.TrimSpace(string(out)) != "{}" {
+			t.Fatalf("expected low-signal prompt %q to be gated to {}, got: %s", p, string(out))
+		}
+	}
+
+	// 2) Generic wording ("项目", "配置", "问题") must stay silent rather than inflating cache writes.
+	genIn := `{"session_id":"gate-gen","cwd":` + mustJSON(projDir) + `,"prompt":"帮我看下这个项目的配置有没有问题"}`
+	outGen, err := Execute(home, cfg, HostClaude, EventPrompt, projDir, strings.NewReader(genIn))
+	if err != nil {
+		t.Fatalf("generic prompt err: %v", err)
+	}
+	if strings.TrimSpace(string(outGen)) != "{}" {
+		t.Fatalf("expected generic prompt to stay silent {}, got: %s", string(outGen))
+	}
+
+	// 3) Specific prompt referencing port 20045 must recall cleanly with precedence header.
+	specIn := `{"session_id":"gate-spec","cwd":` + mustJSON(projDir) + `,"prompt":"正式服 20045 怎么部署"}`
+	outSpec, err := Execute(home, cfg, HostClaude, EventPrompt, projDir, strings.NewReader(specIn))
+	if err != nil {
+		t.Fatalf("specific prompt err: %v", err)
+	}
+	if !strings.Contains(string(outSpec), "Stack 350") || !strings.Contains(string(outSpec), "AGENTS.md/CLAUDE.md/GEMINI.md/.agents/rules") {
+		t.Fatalf("expected specific recall with AGENTS.md precedence header, got: %s", string(outSpec))
+	}
 }

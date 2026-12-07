@@ -80,10 +80,36 @@ func TestIsSubPath(t *testing.T) {
 	if !IsSubPath(`C:\Vibe_Coding\IndieArk`, `C:\Vibe_Coding\IndieArk\4-qa-agent`) {
 		t.Fatal("expected child path to be inside parent")
 	}
+	if !IsSubPath(`/C:/Vibe_Coding/IndieArk`, `c:\Vibe_Coding\IndieArk\4-qa-agent`) {
+		t.Fatal("expected URI-style and lowercase drive paths to match as subpath")
+	}
 	if IsSubPath(`C:\Vibe_Coding\IndieArk`, `C:\Vibe_Coding\IndieArk2\app`) {
 		t.Fatal("sibling prefix must not be treated as subpath")
 	}
 	if IsSubPath(`C:\Vibe_Coding\IndieArk`, `C:\Vibe_Coding\IndieArk`) {
 		t.Fatal("same path must not be treated as strict subpath")
+	}
+}
+
+func TestResolveNormalizesWindowsURIAndDriveCase(t *testing.T) {
+	dir := t.TempDir()
+	base := Resolve(dir)
+
+	// Simulate URI-style "/C:/..." and lowercase drive "c:\..." forms observed in Wake/Antigravity.
+	slashForm := "/" + strings.ReplaceAll(dir, `\`, "/")
+	uriForm := "file://" + slashForm
+	lowerDrive := dir
+	if len(lowerDrive) >= 2 && lowerDrive[1] == ':' {
+		lowerDrive = strings.ToLower(lowerDrive[:1]) + lowerDrive[1:]
+	}
+
+	for _, variant := range []string{slashForm, uriForm, lowerDrive} {
+		got := Resolve(variant)
+		if got.Key != base.Key {
+			t.Fatalf("variant %q produced mismatched key %q (want %q, root=%q vs %q)", variant, got.Key, base.Key, got.Root, base.Root)
+		}
+		if !strings.EqualFold(got.Root, base.Root) {
+			t.Fatalf("variant %q produced mismatched root %q (want %q)", variant, got.Root, base.Root)
+		}
 	}
 }

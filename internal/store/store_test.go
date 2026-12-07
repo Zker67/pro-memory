@@ -257,3 +257,42 @@ func TestSnapshotFileRollsBackupsUnderHomeDir(t *testing.T) {
 		t.Fatalf("expected rolling maxKeep=3 snapshots, got %d", len(entries))
 	}
 }
+
+func TestLexicalScorePreventsGenericWordInflation(t *testing.T) {
+	home := t.TempDir()
+	st, err := Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	proj := project.Identity{Key: "demo-12345678", Name: "demo", Root: "/tmp/demo"}
+	_, _ = st.AddFact(Fact{
+		Scope:      ScopeProject,
+		ProjectKey: proj.Key,
+		Category:   "decision",
+		Content:    "本项目默认配置采用 JSON 文件保存，正式服 20045 走 Stack 350 部署",
+		Tags:       "config,deploy,20045",
+	})
+
+	// 1) Pure generic query ("项目", "配置", "问题") must stay below min_score=2.2 on LexicalScore
+	// even though project locality (+1.5) and recency (+1.0) push total Score higher.
+	genericHits, err := st.Search(context.Background(), proj.Key, "帮我看下这个项目的配置有没有问题", 3)
+	if err != nil {
+		t.Fatalf("generic search: %v", err)
+	}
+	for _, h := range genericHits {
+		if h.LexicalScore >= 2.2 {
+			t.Fatalf("expected generic query LexicalScore < 2.2, got lexical=%.2f total=%.2f (%s)", h.LexicalScore, h.Score, h.Content)
+		}
+	}
+
+	// 2) Specific port/service query must easily pass LexicalScore >= 2.2.
+	specificHits, err := st.Search(context.Background(), proj.Key, "正式服 20045 怎么部署", 3)
+	if err != nil {
+		t.Fatalf("specific search: %v", err)
+	}
+	if len(specificHits) == 0 || specificHits[0].LexicalScore < 2.2 {
+		t.Fatalf("expected specific query LexicalScore >= 2.2, got %+v", specificHits)
+	}
+}

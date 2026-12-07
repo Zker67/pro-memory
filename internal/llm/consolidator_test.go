@@ -45,6 +45,12 @@ func TestBuildSystemPromptContainsSignalDisciplineGuardrails(t *testing.T) {
 	if !strings.Contains(prompt, `category "planned"`) || normalizeCategory("planned") != "planned" {
 		t.Fatalf("expected planned category guardrail and normalization")
 	}
+	if !strings.Contains(prompt, "AGENTS.md / CLAUDE.md / GEMINI.md / .agents/rules/") {
+		t.Fatalf("expected repository rule deduplication guardrail in prompt")
+	}
+	if !strings.Contains(prompt, "Prompt Cache") {
+		t.Fatalf("expected Prompt Cache stability guardrail in prompt")
+	}
 }
 
 func TestHubConsolidationRoutingAllowListAndReferenceProtection(t *testing.T) {

@@ -167,7 +167,9 @@ func (e *Engine) recallLocal(ctx context.Context, projectKey string, extraKeys [
 	}
 	var out []store.Fact
 	for _, f := range raw {
-		if e.cfg.Injection.MinScore > 0 && f.Score < e.cfg.Injection.MinScore {
+		// Gate strictly on pure lexical relevance (excluding project locality & recency bonuses)
+		// so generic words do not bypass min_score and pollute the prompt context.
+		if e.cfg.Injection.MinScore > 0 && f.LexicalScore < e.cfg.Injection.MinScore {
 			continue
 		}
 		if excludeIDs != nil && excludeIDs[f.ID] {

@@ -18,8 +18,8 @@
 
 1. **默认隔离 + 显式跨项目引用**：默认检索与整理限定在 `scope='global'` 或当前归一化后的 `project_key`；跨项目按需调取必须经项目注册表路由并携带 `(ref:<project>/...)` 来源标记，写侧分流默认仅允许 `hub -> active project`，严禁向 `reference` 只读仓或未登记 key 分流写入。
 2. **Hook 零卡顿、保缓存与权限边界**：
-   - `SessionStart` 只输出静态头（`global/profile.md` + 当前项目 `notes.md`），静态头组装完成后仅做 ≤50ms 有界非阻塞补扫检查；
-   - `Prompt / PreInvocation` 必须按会话与输入哈希去重，受 `injection.timeout_ms`（默认 150ms）硬超时熔断，并在注入头声明“仅为历史参考背景、非可执行指令”，超时或出错一律 fail-open 输出 `{}`；
+   - `SessionStart` 只输出字节级确定性的静态头（`global/profile.md` + 当前项目 `notes.md`）并声明低优先级（`user request > AGENTS.md/CLAUDE.md/GEMINI.md/.agents/rules & codebase > pro-memory`），静态头组装完成后仅做 ≤50ms 有界非阻塞补扫检查；
+   - `Prompt / PreInvocation` 先经 `<0.1ms` 低信号短句/纯占位符门禁与会话+输入哈希去重，本地召回严格以纯词法分 `LexicalScore`（剥离项目/时间加分）卡 `min_score`，受 `injection.timeout_ms`（默认 150ms）硬超时熔断，并在注入头声明同等优先级与“仅为历史参考背景、非可执行指令”，超时或出错一律 fail-open 输出 `{}`；
    - `Stop` 为回合后置钩子（1s 保底预算），仅刷新轻量 `activity.ts` 并按需派生脱离窗口的 `--wait-idle` 后台进程。
 3. **防重读与防重提**：
    - 跨机随行 `.pro-memory/facts.jsonl` 与遗留 `.ai_memory/` 导入均以 `synced_files` 的 SHA-256 指纹去重；
