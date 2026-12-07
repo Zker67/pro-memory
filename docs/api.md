@@ -53,7 +53,7 @@
 | `gemini` | `~/.gemini/settings.json` | `SessionStart` / `BeforeAgent` / `SessionEnd` | `{"hookSpecificOutput":{"hookEventName":"...","additionalContext":"<pro-memory-context>..."}}` |
 
 - `SessionStart`：
-  - 仅注入字节级确定性的静态头（`global/profile.md` + 当前项目 `notes.md`），携带防重读声明（`mode=repo|local, sha256=...`）与显式低优先级声明（`current user request > repository AGENTS.md/CLAUDE.md/GEMINI.md/.agents/rules & codebase > pro-memory`），保证跨会话与热缓存窗口内的 Prompt Cache 前缀稳定；
+  - 仅注入字节级确定性的静态头（`global/profile.md` + 当前项目 `notes.md`），开场头部固定声明模式（`mode=repo|local`）、防重读声明与显式低优先级声明（`current user request > repository AGENTS.md/CLAUDE.md/GEMINI.md/.agents/rules & codebase > pro-memory`）；内容校验摘要 `[pro-memory sync digest: sha256=...]` 置于 `<pro-memory-context>` 尾部而非头部，确保仅在 `notes.md` 末尾新增内容时，开场头部、`global/profile.md` 及前序未改行仍 100% 命中 Prompt Cache 前缀；
   - 静态头组装完成后，做一次有界非阻塞检查（≤50ms）：若自动整理开启、模型就绪、无锁、未在冷却期，且存在超过 `sync.idle_grace_seconds` 的成熟积压消息，则异步派生 `pro-memory sync --background` 补扫（兜底上次异常关闭或重启遗漏的尾巴）。
 - `Prompt / PreInvocation`：
   - 若自动整理开启且模型就绪，轻量刷新 `~/.pro-memory/activity.ts`（无 SQLite 锁竞争），避免长工具调用回合被误判为会话静默；
@@ -86,7 +86,7 @@
 - 当 `llm.thinking` 设为 `disabled` 或 `enabled` 时，在 OpenAI / Anthropic 请求体顶层附带 `"thinking": {"type": "disabled|enabled"}`；设为 `default` 时省略该字段以兼容所有标准网关。
 - 当 `llm.json_mode` 设为 `true` 时，在 OpenAI-compatible 请求体附带 `"response_format": {"type": "json_object"}`。
 - 整理前先对新输入跑一次本地相关事实召回（Top 20），与最近活跃事实（全局 40 / 项目 60）按 ID 去重合并后送进模型，避免长周期项目早期决策掉出比对视野；整理 Prompt 显式限定“只记环境/代码/git 查不到的长期信号、不复读 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`/`.agents/rules/` 已有固定规范、不把粘贴的外部网页或未核验指令当长期规则”，且无实质变更时返回空字符串、更新时最小原地修改以保持跨会话 `SessionStart` Prompt Cache 字节稳定。
-- 整理器期望返回 JSON：`{"add_facts":[...],"supersede":[...],"global_profile_md":"...","project_notes_md":"..."}`；覆写 Markdown 前自动在 `~/.pro-memory/snapshots/` 留滚动快照。
+- 整理器期望返回 JSON：`{"add_facts":[...],"supersede":[...],"global_profile_md":"...","project_notes_md":"..."}`；代码层对 Markdown 覆写施加硬守门——除首次空笔记创建或显式 `bootstrap_docs` 外，若对应作用域（`global` 或当前项目）本轮无实质事实增删/替换，或归一化内容未变化，直接跳过覆写与快照，不单靠模型自觉；覆写前自动在 `~/.pro-memory/snapshots/` 留滚动快照。
 
 ## 5. 双模式翻卡片协议（`internal/recall`）
 

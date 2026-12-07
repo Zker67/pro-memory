@@ -120,11 +120,11 @@ func Default() Config {
 		},
 		LLM: LLMConfig{
 			Provider:  "openai",
-			BaseURL:   "https://api.openai.com/v1",
-			Model:     "gpt-4o-mini",
-			APIKeyEnv: "OPENAI_API_KEY",
-			Thinking:  "default",
-			JSONMode:  false,
+			BaseURL:   "https://api.deepseek.com/v1",
+			Model:     "deepseek-v4.1-flash",
+			APIKeyEnv: "DEEPSEEK_API_KEY",
+			Thinking:  "disabled",
+			JSONMode:  true,
 			TimeoutS:  DefaultLLMTimeoutS,
 		},
 		Recall: RecallConfig{
@@ -476,12 +476,12 @@ func (c *Config) SetKey(key, value string) error {
 				c.LLM.APIKeyEnv = "OPENAI_API_KEY"
 			}
 		case "anthropic":
-			if c.LLM.BaseURL == "" || strings.Contains(c.LLM.BaseURL, "openai.com") {
+			if c.LLM.BaseURL == "" || strings.Contains(c.LLM.BaseURL, "openai.com") || strings.Contains(c.LLM.BaseURL, "deepseek.com") {
 				c.LLM.BaseURL = "https://api.anthropic.com"
 			}
 			c.LLM.APIKeyEnv = "ANTHROPIC_API_KEY"
 		case "gemini":
-			if c.LLM.BaseURL == "" || strings.Contains(c.LLM.BaseURL, "openai.com") {
+			if c.LLM.BaseURL == "" || strings.Contains(c.LLM.BaseURL, "openai.com") || strings.Contains(c.LLM.BaseURL, "deepseek.com") {
 				c.LLM.BaseURL = "https://generativelanguage.googleapis.com"
 			}
 			c.LLM.APIKeyEnv = "GEMINI_API_KEY"

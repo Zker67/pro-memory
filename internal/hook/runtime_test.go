@@ -379,3 +379,69 @@ func TestPromptRecallPreGateAndGenericSilence(t *testing.T) {
 		t.Fatalf("expected specific recall with AGENTS.md precedence header, got: %s", string(outSpec))
 	}
 }
+
+func TestSessionStartFooterDigestPreservesPrefixOnTailEdit(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Default()
+	cfg.Injection.TimeoutMS = 1500
+	cfg.Sync.AutoTrigger = false
+	projDir := t.TempDir()
+	proj := project.Resolve(projDir)
+
+	if _, err := store.WriteBoundedMarkdown(store.GlobalProfilePath(home), "# User Preferences\n- Keep replies concise.", 25); err != nil {
+		t.Fatalf("write global: %v", err)
+	}
+	notesPath, _ := store.ResolveProjectNotesPath(home, proj)
+	baseNotes := "# Project Notes\n- Backend uses Go + SQLite WAL.\n- Port is 18080."
+	if _, err := store.WriteBoundedMarkdown(notesPath, baseNotes, 40); err != nil {
+		t.Fatalf("write notes 1: %v", err)
+	}
+
+	in := `{"session_id":"prefix-1","cwd":` + mustJSON(projDir) + `}`
+	out1, err := Execute(home, cfg, HostClaude, EventSessionStart, projDir, strings.NewReader(in))
+	if err != nil {
+		t.Fatalf("session-start 1: %v", err)
+	}
+	var resp1 struct {
+		HookSpecificOutput struct {
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out1, &resp1); err != nil {
+		t.Fatalf("unmarshal 1: %v", err)
+	}
+	ctx1 := resp1.HookSpecificOutput.AdditionalContext
+
+	// Append a single tail line to project notes.
+	if _, err := store.WriteBoundedMarkdown(notesPath, baseNotes+"\n- New tail line added later.", 40); err != nil {
+		t.Fatalf("write notes 2: %v", err)
+	}
+	out2, err := Execute(home, cfg, HostClaude, EventSessionStart, projDir, strings.NewReader(in))
+	if err != nil {
+		t.Fatalf("session-start 2: %v", err)
+	}
+	var resp2 struct {
+		HookSpecificOutput struct {
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out2, &resp2); err != nil {
+		t.Fatalf("unmarshal 2: %v", err)
+	}
+	ctx2 := resp2.HookSpecificOutput.AdditionalContext
+
+	// Everything up to the end of the original baseNotes (header + Global Profile + unchanged project lines)
+	// must be byte-identical so the sha256 digest in the footer never invalidates the leading Prompt Cache prefix.
+	marker := "- Port is 18080."
+	idx1 := strings.Index(ctx1, marker)
+	idx2 := strings.Index(ctx2, marker)
+	if idx1 <= 0 || idx2 <= 0 {
+		t.Fatalf("marker not found in outputs:\n1: %s\n2: %s", ctx1, ctx2)
+	}
+	if ctx1[:idx1+len(marker)] != ctx2[:idx2+len(marker)] {
+		t.Fatalf("expected byte-identical prefix before tail edit:\n1: %q\n2: %q", ctx1[:idx1+len(marker)], ctx2[:idx2+len(marker)])
+	}
+	if !strings.Contains(ctx2[idx2:], "[pro-memory sync digest: sha256=") {
+		t.Fatalf("expected sha256 digest in footer after notes body, got:\n%s", ctx2)
+	}
+}

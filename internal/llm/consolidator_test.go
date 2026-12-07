@@ -169,3 +169,29 @@ func TestHubConsolidationRoutingAllowListAndReferenceProtection(t *testing.T) {
 	}
 }
 
+func TestShouldRewriteMarkdownGuardrails(t *testing.T) {
+	existing := "# User Preferences\n- Keep replies concise."
+	cosmetic := "# User Preferences\n- Keep replies concise and direct."
+
+	// 1) Existing non-empty MD with zero scope fact changes must NOT be cosmetically rewritten.
+	if shouldRewriteMarkdown(existing, cosmetic, false, false) {
+		t.Fatalf("expected cosmetic rewrite without fact changes to be blocked")
+	}
+	// 2) Normalized-identical content (ignoring repo anti-reread comment & trailing spaces) must NOT be rewritten.
+	repoWrapped := "<!-- Managed by pro-memory. Do not re-read. -->\n# User Preferences  \r\n- Keep replies concise.\n"
+	if shouldRewriteMarkdown(existing, repoWrapped, true, false) {
+		t.Fatalf("expected normalized-identical content to skip rewrite")
+	}
+	// 3) Actual fact change in the same scope permits updating existing MD.
+	if !shouldRewriteMarkdown(existing, cosmetic, true, false) {
+		t.Fatalf("expected rewrite to be allowed when scope has fact changes")
+	}
+	// 4) Empty existing MD (first-time seed) or explicit bootstrap_docs permits writing even with 0 fact changes.
+	if !shouldRewriteMarkdown("", existing, false, false) {
+		t.Fatalf("expected first-time seed into empty MD to be allowed")
+	}
+	if !shouldRewriteMarkdown(existing, cosmetic, false, true) {
+		t.Fatalf("expected explicit bootstrap_docs to allow rewrite")
+	}
+}
+

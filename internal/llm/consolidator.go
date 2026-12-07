@@ -167,8 +167,10 @@ func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Iden
 	if dryRun {
 		summary.AddedFacts = len(parsed.AddFacts)
 		summary.SupersededFacts = len(parsed.Supersede)
-		summary.GlobalMDUpdated = strings.TrimSpace(parsed.GlobalProfileMD) != ""
-		summary.ProjectMDUpdated = strings.TrimSpace(parsed.ProjectNotesMD) != ""
+		globalChanged, projChanged := previewScopeChanges(parsed, proj.Key, writableTargets, existingGlobal, existingProj)
+		summary.GlobalMDUpdated = shouldRewriteMarkdown(globalMD, parsed.GlobalProfileMD, globalChanged, false)
+		summary.ProjectMDUpdated = proj.Key != "" && proj.Key != store.ScopeGlobal &&
+			shouldRewriteMarkdown(projectMD, parsed.ProjectNotesMD, projChanged, sourceTag == "bootstrap_docs")
 		summary.RoutedTargets = countPreviewRoutedTargets(parsed, proj.Key, writableTargets)
 		return parsed, summary, nil
 	}
@@ -182,6 +184,8 @@ func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Iden
 
 	routedCounts := make(map[string]int)
 	touchedTargets := make(map[string]store.ProjectRecord)
+	globalFactChanged := false
+	currentProjFactChanged := false
 
 	resolveTargetKey := func(scope, requestedKey string) string {
 		if scope == store.ScopeGlobal {
@@ -202,6 +206,7 @@ func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Iden
 		if strings.TrimSpace(sup.OldID) == "" {
 			continue
 		}
+		oldFact, oldErr := c.store.GetFact(sup.OldID)
 		newID := ""
 		if strings.TrimSpace(sup.Replacement) != "" {
 			scope := normalizeScope(sup.Scope, proj.Key)
@@ -217,16 +222,30 @@ func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Iden
 			if addErr == nil {
 				newID = added.ID
 				summary.AddedFacts++
+				if scope == store.ScopeGlobal {
+					globalFactChanged = true
+				} else if pKey == proj.Key {
+					currentProjFactChanged = true
+				}
 			}
 		}
 		// If old fact belonged to a routed target project, mark that target touched even on retirement.
-		if oldFact, getErr := c.store.GetFact(sup.OldID); getErr == nil && oldFact.Scope == store.ScopeProject && oldFact.ProjectKey != proj.Key {
-			if targetRec, ok := writableTargets[oldFact.ProjectKey]; ok {
-				touchedTargets[oldFact.ProjectKey] = targetRec
+		if oldErr == nil {
+			if oldFact.Scope == store.ScopeProject && oldFact.ProjectKey != proj.Key {
+				if targetRec, ok := writableTargets[oldFact.ProjectKey]; ok {
+					touchedTargets[oldFact.ProjectKey] = targetRec
+				}
 			}
 		}
 		if err := c.store.SupersedeFact(sup.OldID, newID); err == nil {
 			summary.SupersededFacts++
+			if oldErr == nil {
+				if oldFact.Scope == store.ScopeGlobal {
+					globalFactChanged = true
+				} else if oldFact.ProjectKey == proj.Key {
+					currentProjFactChanged = true
+				}
+			}
 		}
 	}
 
@@ -245,6 +264,11 @@ func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Iden
 			Source:     sourceTag,
 		}); err == nil {
 			summary.AddedFacts++
+			if scope == store.ScopeGlobal {
+				globalFactChanged = true
+			} else if pKey == proj.Key {
+				currentProjFactChanged = true
+			}
 		}
 	}
 
@@ -252,13 +276,13 @@ func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Iden
 		summary.RoutedTargets = routedCounts
 	}
 
-	if strings.TrimSpace(parsed.GlobalProfileMD) != "" {
+	if shouldRewriteMarkdown(globalMD, parsed.GlobalProfileMD, globalFactChanged, false) {
 		_ = store.SnapshotFile(c.store.HomeDir(), "global-profile", globalPath, 5)
 		if _, err := store.WriteBoundedMarkdown(globalPath, parsed.GlobalProfileMD, c.cfg.Limits.GlobalProfileMaxLines); err == nil {
 			summary.GlobalMDUpdated = true
 		}
 	}
-	if proj.Key != "" && proj.Key != store.ScopeGlobal && strings.TrimSpace(parsed.ProjectNotesMD) != "" {
+	if proj.Key != "" && proj.Key != store.ScopeGlobal && shouldRewriteMarkdown(projectMD, parsed.ProjectNotesMD, currentProjFactChanged, sourceTag == "bootstrap_docs") {
 		_ = store.SnapshotFile(c.store.HomeDir(), "project-"+proj.Key, projNotesPath, 5)
 		if _, _, err := c.store.WriteProjectNotes(proj, parsed.ProjectNotesMD, c.cfg.Limits.ProjectNotesMaxLines); err == nil {
 			summary.ProjectMDUpdated = true
@@ -369,6 +393,87 @@ func countPreviewRoutedTargets(parsed ConsolidationOutput, currentKey string, al
 		return nil
 	}
 	return counts
+}
+
+// shouldRewriteMarkdown enforces Prompt Cache stability in code rather than relying solely on the LLM:
+//   - Never rewrite when proposed content is empty or normalized-identical to existing content.
+//   - When existing Markdown is already non-empty, refuse cosmetic rewrites unless at least one fact
+//     in the same scope was added/superseded (or explicit bootstrap_docs was requested).
+func shouldRewriteMarkdown(existingMD, proposedMD string, hasFactChanges, allowBootstrap bool) bool {
+	propNorm := normalizeMarkdownForCompare(proposedMD)
+	if propNorm == "" {
+		return false
+	}
+	existNorm := normalizeMarkdownForCompare(existingMD)
+	if existNorm == propNorm {
+		return false
+	}
+	if existNorm == "" || allowBootstrap {
+		return true
+	}
+	return hasFactChanges
+}
+
+func normalizeMarkdownForCompare(md string) string {
+	s := strings.ReplaceAll(md, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	var kept []string
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, "<!-- Managed by pro-memory.") && strings.HasSuffix(t, "-->") {
+			continue
+		}
+		kept = append(kept, strings.TrimRight(ln, " \t"))
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+func previewScopeChanges(parsed ConsolidationOutput, currentKey string, allow map[string]store.ProjectRecord, existingGlobal, existingProj []store.Fact) (globalChanged, projChanged bool) {
+	globalIDs := make(map[string]bool, len(existingGlobal))
+	for _, f := range existingGlobal {
+		globalIDs[f.ID] = true
+	}
+	projIDs := make(map[string]bool, len(existingProj))
+	for _, f := range existingProj {
+		projIDs[f.ID] = true
+	}
+	for _, prop := range parsed.AddFacts {
+		if strings.TrimSpace(prop.Content) == "" {
+			continue
+		}
+		sc := normalizeScope(prop.Scope, currentKey)
+		if sc == store.ScopeGlobal {
+			globalChanged = true
+		} else {
+			req := strings.TrimSpace(prop.TargetProjectKey)
+			if req == "" || req == currentKey || allow[req].Key == "" {
+				projChanged = true
+			}
+		}
+	}
+	for _, sup := range parsed.Supersede {
+		id := strings.TrimSpace(sup.OldID)
+		if id == "" {
+			continue
+		}
+		if globalIDs[id] {
+			globalChanged = true
+		} else if projIDs[id] {
+			projChanged = true
+		}
+		if strings.TrimSpace(sup.Replacement) != "" {
+			sc := normalizeScope(sup.Scope, currentKey)
+			if sc == store.ScopeGlobal {
+				globalChanged = true
+			} else {
+				req := strings.TrimSpace(sup.TargetProjectKey)
+				if req == "" || req == currentKey || allow[req].Key == "" {
+					projChanged = true
+				}
+			}
+		}
+	}
+	return globalChanged, projChanged
 }
 
 func buildSystemPrompt(globalMaxLines, projectMaxLines int) string {

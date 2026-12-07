@@ -80,18 +80,18 @@ bash install/install.sh
 支持任意 OpenAI-compatible、Anthropic、Gemini 或本地 Ollama 接口，可自定义地址（`--base-url`）、模型号（`--model`）、API Key（环境变量 `--api-key-env` 或直接存入本机隔离 `credentials.json` 的 `--api-key`）、思考开关（`--thinking`）与 JSON 模式（`--json-mode`）：
 
 ```bash
-# 示例 A：DeepSeek 官方或第三方兼容接口（推荐关闭 thinking 加速后台 JSON 整理）
+# 示例 A：DeepSeek 官方或第三方兼容接口（默认推荐 deepseek-v4.1-flash，关闭 thinking 并开启 json-mode 以兼顾速度与 JSON 稳定性）
 pro-memory setup \
   --provider openai \
   --base-url "https://api.deepseek.com/v1" \
-  --model "deepseek-flash" \
+  --model "deepseek-v4.1-flash" \
   --api-key "<your-api-key>" \
   --thinking disabled \
   --json-mode true \
   --bootstrap-wake
 
 # 示例 B：通过环境变量提供 Key（不落盘 credentials.json）
-pro-memory setup --provider openai --base-url "https://your-gateway/v1" --model "deepseek-v4.1-flash" --api-key-env DEEPSEEK_API_KEY --thinking disabled --bootstrap-wake
+pro-memory setup --provider openai --base-url "https://your-gateway/v1" --model "deepseek-v4.1-flash" --api-key-env DEEPSEEK_API_KEY --thinking disabled --json-mode true --bootstrap-wake
 
 # 示例 C：本地 Ollama（零 API 费用）
 pro-memory setup --provider ollama --model qwen2.5:7b

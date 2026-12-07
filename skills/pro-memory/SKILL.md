@@ -56,7 +56,7 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
    pro-memory config list
    pro-memory config set llm.provider openai
    pro-memory config set llm.base_url "https://api.deepseek.com/v1"
-   pro-memory config set llm.model "deepseek-flash"
+   pro-memory config set llm.model "deepseek-v4.1-flash"
    pro-memory config set llm.thinking disabled
    pro-memory config set llm.json_mode true
    # 可选：开启 Jev 决策模型翻卡片（超时自动降级回 local）
