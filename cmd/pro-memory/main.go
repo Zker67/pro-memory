@@ -1028,8 +1028,8 @@ func cmdImportLegacy(homeDir string, cfg config.Config, args []string) error {
 
 func cmdHook(homeDir string, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
-	host := fs.String("host", hook.HostClaude, "Host: claude|codex|antigravity|gemini")
-	event := fs.String("event", hook.EventSessionStart, "Event: session-start|prompt|stop")
+	host := fs.String("host", hook.HostClaude, "Host: claude|codex|antigravity|gemini|cursor|factory")
+	event := fs.String("event", hook.EventSessionStart, "Event: session-start|prompt|tool-result|stop")
 	cwdFlag := fs.String("cwd", "", "Fallback working directory")
 	if err := fs.Parse(args); err != nil {
 		fmt.Println("{}")
@@ -1054,7 +1054,7 @@ func cmdHooks(args []string) error {
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("hooks "+sub, flag.ContinueOnError)
-	hostFlag := fs.String("host", "all", "Host: all|claude|codex|antigravity|gemini")
+	hostFlag := fs.String("host", "all", "Host: all|claude|codex|antigravity|gemini|cursor|factory")
 	binFlag := fs.String("bin", "", "Path to pro-memory binary (defaults to current executable)")
 	dryRun := fs.Bool("dry-run", false, "Preview changes without modifying host files")
 	if err := fs.Parse(args[1:]); err != nil {

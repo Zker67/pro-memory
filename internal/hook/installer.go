@@ -22,7 +22,7 @@ type HostStatus struct {
 }
 
 func AllHosts() []string {
-	return []string{HostClaude, HostCodex, HostAntigravity, HostGemini}
+	return []string{HostClaude, HostCodex, HostAntigravity, HostGemini, HostCursor, HostFactory}
 }
 
 func HostConfigPath(host string) (string, error) {
@@ -30,6 +30,10 @@ func HostConfigPath(host string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return hostConfigPathForHome(home, host)
+}
+
+func hostConfigPathForHome(home, host string) (string, error) {
 	switch host {
 	case HostClaude:
 		return filepath.Join(home, ".claude", "settings.json"), nil
@@ -39,21 +43,49 @@ func HostConfigPath(host string) (string, error) {
 		return filepath.Join(home, ".gemini", "config", "hooks.json"), nil
 	case HostGemini:
 		return filepath.Join(home, ".gemini", "settings.json"), nil
+	case HostCursor:
+		return filepath.Join(home, ".cursor", "hooks.json"), nil
+	case HostFactory:
+		return filepath.Join(home, ".factory", "hooks.json"), nil
 	default:
-		return "", fmt.Errorf("unsupported host %q (expected claude|codex|antigravity|gemini)", host)
+		return "", fmt.Errorf("unsupported host %q (expected claude|codex|antigravity|gemini|cursor|factory)", host)
 	}
 }
 
+func legacyFactoryHooksPath(home string) string {
+	return filepath.Join(home, ".factory", "hooks", "hooks.json")
+}
+
 func StatusAll() []HostStatus {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		var out []HostStatus
+		for _, h := range AllHosts() {
+			out = append(out, HostStatus{Host: h, Detail: err.Error()})
+		}
+		return out
+	}
+	return StatusAllAtHome(home)
+}
+
+func StatusAllAtHome(home string) []HostStatus {
 	var out []HostStatus
 	for _, h := range AllHosts() {
-		out = append(out, Status(h))
+		out = append(out, StatusAtHome(home, h))
 	}
 	return out
 }
 
 func Status(host string) HostStatus {
-	p, err := HostConfigPath(host)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return HostStatus{Host: host, Detail: err.Error()}
+	}
+	return StatusAtHome(home, host)
+}
+
+func StatusAtHome(home, host string) HostStatus {
+	p, err := hostConfigPathForHome(home, host)
 	if err != nil {
 		return HostStatus{Host: host, Detail: err.Error()}
 	}
@@ -61,6 +93,13 @@ func Status(host string) HostStatus {
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if host == HostFactory {
+				legacyPath := legacyFactoryHooksPath(home)
+				if _, lErr := os.Stat(legacyPath); lErr == nil {
+					st.Detail = "legacy config present at " + legacyPath + " (will be merged on install)"
+					return st
+				}
+			}
 			st.Detail = "config file not present"
 			return st
 		}
@@ -68,19 +107,55 @@ func Status(host string) HostStatus {
 		return st
 	}
 	st.Exists = true
-	st.Installed = hasProMemoryHookMarker(string(raw))
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return st
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		st.Detail = "invalid JSON: " + err.Error()
+		return st
+	}
+	installed, missing := inspectHostInstalled(host, root)
+	st.Installed = installed
+	if !installed && len(missing) > 0 && len(missing) < len(expectedEventsForHost(host)) {
+		st.Detail = "partial install, missing events: " + strings.Join(missing, ", ")
+	}
 	return st
 }
 
 func Install(host, binPath string, dryRun bool) (string, error) {
-	p, err := HostConfigPath(host)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return InstallAtHome(home, host, binPath, dryRun)
+}
+
+func InstallAtHome(home, host, binPath string, dryRun bool) (string, error) {
+	p, err := hostConfigPathForHome(home, host)
 	if err != nil {
 		return "", err
 	}
 	cmdBin := quoteCommand(binPath)
-	root, err := loadJSONObject(p)
-	if err != nil {
-		return p, err
+
+	// Factory Droid reads ~/.factory/hooks.json in preference to legacy ~/.factory/hooks/hooks.json
+	// once the new file exists. Preserve all legacy hooks by seeding from the legacy file when ~/.factory/hooks.json is absent.
+	var root map[string]any
+	if host == HostFactory && !fileHasNonEmptyContent(p) {
+		legacyPath := legacyFactoryHooksPath(home)
+		if fileHasNonEmptyContent(legacyPath) {
+			root, err = loadJSONObject(legacyPath)
+			if err != nil {
+				return p, fmt.Errorf("read legacy factory hooks %s: %w", legacyPath, err)
+			}
+		}
+	}
+	if root == nil {
+		root, err = loadJSONObject(p)
+		if err != nil {
+			return p, err
+		}
 	}
 
 	switch host {
@@ -159,6 +234,51 @@ func Install(host, binPath string, dryRun bool) (string, error) {
 				{"name": "pro-memory", "type": "command", "command": cmdBin + " hook --host gemini --event stop"},
 			},
 		})
+
+	case HostCursor:
+		if _, hasVer := root["version"]; !hasVer {
+			root["version"] = 1
+		}
+		hooksObj := ensureMap(root, "hooks")
+		upsertGroupedHook(hooksObj, "sessionStart", map[string]any{
+			"command": cmdBin + " hook --host cursor --event session-start",
+			"timeout": 2,
+		})
+		upsertGroupedHook(hooksObj, "beforeSubmitPrompt", map[string]any{
+			"command": cmdBin + " hook --host cursor --event prompt",
+			"timeout": 3,
+		})
+		upsertGroupedHook(hooksObj, "postToolUse", map[string]any{
+			"command": cmdBin + " hook --host cursor --event tool-result",
+			"timeout": 2,
+		})
+		upsertGroupedHook(hooksObj, "postToolUseFailure", map[string]any{
+			"command": cmdBin + " hook --host cursor --event tool-result",
+			"timeout": 2,
+		})
+		upsertGroupedHook(hooksObj, "stop", map[string]any{
+			"command": cmdBin + " hook --host cursor --event stop",
+			"timeout": 2,
+		})
+
+	case HostFactory:
+		upsertGroupedHook(root, "SessionStart", map[string]any{
+			"matcher": "",
+			"hooks": []map[string]any{
+				{"type": "command", "command": cmdBin + " hook --host factory --event session-start", "timeout": 2},
+			},
+		})
+		upsertGroupedHook(root, "UserPromptSubmit", map[string]any{
+			"hooks": []map[string]any{
+				{"type": "command", "command": cmdBin + " hook --host factory --event prompt", "timeout": 3},
+			},
+		})
+		upsertGroupedHook(root, "Stop", map[string]any{
+			"hooks": []map[string]any{
+				{"type": "command", "command": cmdBin + " hook --host factory --event stop", "timeout": 2},
+			},
+		})
+
 	default:
 		return p, fmt.Errorf("unsupported host %q", host)
 	}
@@ -170,7 +290,15 @@ func Install(host, binPath string, dryRun bool) (string, error) {
 }
 
 func Uninstall(host string, dryRun bool) (string, error) {
-	p, err := HostConfigPath(host)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return UninstallAtHome(home, host, dryRun)
+}
+
+func UninstallAtHome(home, host string, dryRun bool) (string, error) {
+	p, err := hostConfigPathForHome(home, host)
 	if err != nil {
 		return "", err
 	}
@@ -185,10 +313,12 @@ func Uninstall(host string, dryRun bool) (string, error) {
 	switch host {
 	case HostAntigravity:
 		delete(root, "pro-memory")
-	case HostClaude, HostGemini:
+	case HostClaude, HostGemini, HostCursor:
 		if hooksObj, ok := root["hooks"].(map[string]any); ok {
 			removeProMemoryEntries(hooksObj)
 		}
+	case HostFactory:
+		removeProMemoryEntries(root)
 	case HostCodex:
 		if hooksObj, ok := root["hooks"].(map[string]any); ok {
 			removeProMemoryEntries(hooksObj)
@@ -205,14 +335,77 @@ func Uninstall(host string, dryRun bool) (string, error) {
 	return p, saveJSONObjectWithBackup(p, root)
 }
 
+func expectedEventsForHost(host string) []string {
+	switch host {
+	case HostAntigravity:
+		return []string{"SessionStart", "PreInvocation", "Stop"}
+	case HostClaude, HostCodex, HostFactory:
+		return []string{"SessionStart", "UserPromptSubmit", "Stop"}
+	case HostGemini:
+		return []string{"SessionStart", "BeforeAgent", "SessionEnd"}
+	case HostCursor:
+		return []string{"sessionStart", "beforeSubmitPrompt", "postToolUse", "postToolUseFailure", "stop"}
+	default:
+		return nil
+	}
+}
+
+func inspectHostInstalled(host string, root map[string]any) (bool, []string) {
+	events := expectedEventsForHost(host)
+	if len(events) == 0 || root == nil {
+		return false, nil
+	}
+	var container map[string]any
+	switch host {
+	case HostAntigravity:
+		container, _ = root["pro-memory"].(map[string]any)
+	case HostClaude, HostGemini, HostCursor:
+		container, _ = root["hooks"].(map[string]any)
+	case HostFactory:
+		container = root
+	case HostCodex:
+		if hooksObj, ok := root["hooks"].(map[string]any); ok {
+			container = hooksObj
+		} else {
+			container = root
+		}
+	}
+	if container == nil {
+		return false, events
+	}
+	var missing []string
+	for _, ev := range events {
+		rawList, ok := container[ev].([]any)
+		if !ok || !eventListHasProMemory(rawList) {
+			missing = append(missing, ev)
+		}
+	}
+	return len(missing) == 0, missing
+}
+
+func eventListHasProMemory(list []any) bool {
+	for _, item := range list {
+		if m, ok := item.(map[string]any); ok {
+			if sub, hasSub := m["hooks"].([]any); hasSub {
+				for _, elem := range sub {
+					if isProMemoryCommandEntry(elem) {
+						return true
+					}
+				}
+				continue
+			}
+		}
+		if isProMemoryCommandEntry(item) {
+			return true
+		}
+	}
+	return false
+}
+
 func upsertGroupedHook(parent map[string]any, eventKey string, entry map[string]any) {
 	var filtered []any
 	if existing, ok := parent[eventKey].([]any); ok {
-		for _, item := range existing {
-			if !containsProMemory(item) {
-				filtered = append(filtered, item)
-			}
-		}
+		filtered = stripProMemoryFromEventList(existing)
 	}
 	filtered = append(filtered, entry)
 	parent[eventKey] = filtered
@@ -224,17 +417,61 @@ func removeProMemoryEntries(parent map[string]any) {
 		if !ok {
 			continue
 		}
-		var kept []any
-		for _, item := range list {
-			if !containsProMemory(item) {
-				kept = append(kept, item)
-			}
+		kept := stripProMemoryFromEventList(list)
+		if len(kept) == 0 {
+			delete(parent, eventKey)
+		} else {
+			parent[eventKey] = kept
 		}
-		parent[eventKey] = kept
 	}
 }
 
-func containsProMemory(v any) bool {
+// stripProMemoryFromEventList removes only pro-memory command entries while preserving
+// third-party hooks — even when a third-party hook shares the same matcher group.
+func stripProMemoryFromEventList(list []any) []any {
+	var kept []any
+	for _, item := range list {
+		if m, ok := item.(map[string]any); ok {
+			if sub, hasSub := m["hooks"].([]any); hasSub {
+				var keptSub []any
+				removedAny := false
+				for _, elem := range sub {
+					if isProMemoryCommandEntry(elem) {
+						removedAny = true
+						continue
+					}
+					keptSub = append(keptSub, elem)
+				}
+				if !removedAny {
+					kept = append(kept, item)
+					continue
+				}
+				if len(keptSub) == 0 {
+					continue
+				}
+				cloned := make(map[string]any, len(m))
+				for k, v := range m {
+					cloned[k] = v
+				}
+				cloned["hooks"] = keptSub
+				kept = append(kept, cloned)
+				continue
+			}
+		}
+		if isProMemoryCommandEntry(item) {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	return kept
+}
+
+func isProMemoryCommandEntry(v any) bool {
+	if m, ok := v.(map[string]any); ok {
+		if cmd, ok := m["command"].(string); ok {
+			return hasProMemoryHookMarker(cmd)
+		}
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return false
@@ -244,6 +481,14 @@ func containsProMemory(v any) bool {
 
 func hasProMemoryHookMarker(s string) bool {
 	return proMemoryHookRe.MatchString(s)
+}
+
+func fileHasNonEmptyContent(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(raw)) != ""
 }
 
 func ensureMap(parent map[string]any, key string) map[string]any {

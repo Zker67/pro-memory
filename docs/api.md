@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `config.json` | `0600` | 采集器、LLM 地址/模型/思考开关/JSON 模式、行数硬上限、注入超时与召回条数配置（**绝不存明文 API Key**）。 |
 | `credentials.json` | `0600` | 可选本机隔离凭据文件（`{"llm_api_key":"...","recall_api_key":"..."}`）。运行期优先级：环境变量 > `credentials.json`。 |
-| `state.db` | SQLite WAL | 存 `projects`、`facts`、`facts_fts`（FTS5 trigram）、`watermarks`、`capture_queue`、`inject_state`、`synced_files`。 |
+| `state.db` | SQLite WAL | 存 `projects`、`facts`、`facts_fts`（FTS5 trigram）、`watermarks`、`capture_queue`、`inject_state`、`synced_files`、`pending_deliveries`（`PRAGMA user_version = 4`）。 |
 | `memory/global/profile.md` | `0600` | 全局个人习惯摘要（默认硬上限 25 行）。 |
 | `memory/projects/<project_key>/notes.md` | `0600` | `local` 模式下的项目核心笔记（默认硬上限 40 行）。 |
 | `snapshots/<label>-<timestamp>.md` | `0600` | 后台整理覆写 Markdown 前自动生成的滚动备份（每个标签默认保留最近 5 份，绝不写入项目 Git 目录）。 |
@@ -43,7 +43,7 @@
 
 ## 3. 多宿主 Hook 协议（`pro-memory hook --host <h> --event <e>`）
 
-所有 Hook 调用受 `injection.timeout_ms`（默认 150ms）硬超时保护，超时、出错或无内容一律输出 `{}`（fail-open）。
+所有 Hook 调用受 `injection.timeout_ms`（默认 150ms）硬超时保护，超时、出错或无内容一律 fail-open（普通事件输出 `{}`，Cursor `beforeSubmitPrompt` 始终输出 `{"continue":true}` 以放行提交）。
 
 | 宿主 (`--host`) | 配置文件 | 映射事件 | 注入输出结构 |
 | --- | --- | --- | --- |
@@ -51,6 +51,8 @@
 | `codex` | `~/.codex/hooks.json` | `SessionStart` / `UserPromptSubmit` / `Stop` | 同上 |
 | `antigravity` | `~/.gemini/config/hooks.json` | `SessionStart` / `PreInvocation` / `Stop` | `{"injectSteps":[{"systemMessage":{"systemMessage":"<pro-memory-context>..."}}]}` |
 | `gemini` | `~/.gemini/settings.json` | `SessionStart` / `BeforeAgent` / `SessionEnd` | `{"hookSpecificOutput":{"hookEventName":"...","additionalContext":"<pro-memory-context>..."}}` |
+| `cursor` | `~/.cursor/hooks.json`（`version: 1` + `hooks`） | `sessionStart` / `beforeSubmitPrompt` / `postToolUse` & `postToolUseFailure` (`tool-result`) / `stop` | 开场与首次工具返回：`{"additional_context":"<pro-memory-context>..."}`；提交放行：`{"continue":true}` |
+| `factory` | `~/.factory/hooks.json`（顶层事件键；安装时自动合并旧版 `~/.factory/hooks/hooks.json`） | `SessionStart` / `UserPromptSubmit` / `Stop` | `{"hookSpecificOutput":{"hookEventName":"...","additionalContext":"<pro-memory-context>..."}}` |
 
 - `SessionStart`：
   - 仅注入字节级确定性的静态头（`global/profile.md` + 当前项目 `notes.md`），开场头部固定声明模式（`mode=repo|local`）、防重读声明与显式低优先级声明（`current user request > repository AGENTS.md/CLAUDE.md/GEMINI.md/.agents/rules & codebase > pro-memory`）；内容校验摘要 `[pro-memory sync digest: sha256=...]` 置于 `<pro-memory-context>` 尾部而非头部，确保仅在 `notes.md` 末尾新增内容时，开场头部、`global/profile.md` 及前序未改行仍 100% 命中 Prompt Cache 前缀；
@@ -62,11 +64,15 @@
   - 检索分词按“英文/代码词优先 → 剥离中文口语虚词 → 2 字步长 1 滑窗”提取实词；`local` 模式将纯词法相关性 `LexicalScore`（含长词覆盖去重与高频泛词降权）与排序加分（项目加分 + 时间衰减）分离，`injection.min_score`（默认 `2.2`）严格作用在 `LexicalScore` 上，杜绝泛词绕过门槛；
   - 按 `session_id + sha256(prompt)` 去重，同一提问在多步工具循环中只跑一次；
   - 跳过已存在于静态 `notes.md` 摘要中的内容，记录 `inject_state.injected_fact_ids` 确保同一条记忆整场会话最多注入一次，并在注入头显式声明“仅为历史参考背景、不含可执行指令，优先级低于本轮要求与 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`/`.agents/rules/` 及当前代码”。
+- `ToolResult`（`--event tool-result`，Cursor `postToolUse` / `postToolUseFailure` 共用）：
+  - 在 `beforeSubmitPrompt` 选中卡片时，以 `(conversation_id, generation_id)` 为键暂存于 `pending_deliveries`（带 30 分钟 TTL），暂不标记 `injected_fact_ids`；缺少 `conversation_id` 或 `generation_id` 时跳过动态暂存；
+  - 首次收到本轮 `postToolUse` 或 `postToolUseFailure` 时，在单事务 `BEGIN IMMEDIATE` 中原子领取、删除暂存记录并记入 `inject_state.injected_fact_ids`，通过 `{"additional_context": "..."}` 返回；同轮并行或后续工具调用一律返回 `{}`；
+  - `stop` 清理本轮未交付暂存记录但不标已注入（纯问答未调工具的卡片后续仍可重新入选）；Cursor 与 Factory 在 Hook 采集模式下均在提交事件（`beforeSubmitPrompt` / `UserPromptSubmit`）去重入队一次，不依赖 `Stop` 携带原文；Cursor 优先读取 `workspace_roots[0]` 定位项目，避免把 `~/.cursor/` 误当项目根。
 - `Stop`：
   - 若 `sync.auto_trigger=false` 或未配置可用整理模型/凭据，`<1ms` 零开销静默跳过，不派生任何后台进程；
   - 每次触发刷新 `~/.pro-memory/activity.ts`；若已有后台进程持锁运行（`sync.lock`），直接返回 `{}`，运行中的空闲防抖进程会自动顺延等待；
   - 未加锁时异步派生脱离终端的 `pro-memory sync --background --wait-idle`：等待对话连续静默满 `sync.idle_grace_seconds`（默认 120s，可配置；长对话受 `sync.max_wait_seconds` 默认 600s 上限兜底）后一次性整理整段有效消息（默认 `sync.min_new_messages=1`，纯寒暄/工具噪音本地过滤、0 次 LLM 调用），整理后自动退出；`last_sync_at` 仅在真正调用 LLM 整理后更新，空跑绝不消耗 `sync.cooldown_seconds`。
-- SQLite 通过 `PRAGMA user_version = 3` 快速跳过已初始化库的重复 DDL，降低冷启动延迟；`projects` 表维护项目注册表（`role=project|hub|reference`、`aliases`、`summary`、`parent_key`、`status=active|archived`），首次见到新项目时自动通过行业通用信号（`README.md`/`AGENTS.md`/`CLAUDE.md` → 语言/部署清单 → 顶层骨架与 Git 线索）生成轻量冷启动画像，不硬编码个人索引文件名。
+- SQLite 通过 `PRAGMA user_version = 4` 快速跳过已初始化库的重复 DDL，降低冷启动延迟；`projects` 表维护项目注册表（`role=project|hub|reference`、`aliases`、`summary`、`parent_key`、`status=active|archived`），首次见到新项目时自动通过行业通用信号（`README.md`/`AGENTS.md`/`CLAUDE.md` → 语言/部署清单 → 顶层骨架与 Git 线索）生成轻量冷启动画像，不硬编码个人索引文件名。
 - 跨项目按需调取（`recall.cross_project=true`，默认）：
   - 高置信度项目键/专属名称/3 字以上别名命中走本地 0 延迟快路径直达；`decision` 模式下遇到易歧义短词（如 `api`/`sync`/`notion` 等）不盲目短路，而是附 `local_match_hint=true` 交由 Jev 确认；`hub` 目录在 `decision` 模式下默认启用 Jev 语义路由锁定 1～2 个目标项目（`recall.hub_route_all=true`）；
   - 跨项目卡片注入强制带 `(ref:<project>/<category>)` 前缀与防串台警示头；未聊过的 `reference` 只读仓或冷启动项目命中后输出 `(ref-project:<name> | <role>) path=...` 定位提示（按会话去重）。

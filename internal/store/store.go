@@ -27,7 +27,7 @@ const (
 	StatusSuperseded = "superseded"
 	StatusDeleted    = "deleted"
 
-	currentSchemaVersion = 3
+	currentSchemaVersion = 4
 )
 
 type Fact struct {
@@ -103,8 +103,8 @@ func (s *Store) HomeDir() string {
 }
 
 func (s *Store) initSchema() error {
-	// Always set busy_timeout for concurrent hook/sync processes.
-	if _, err := s.db.Exec(`PRAGMA busy_timeout = 120;`); err != nil {
+	// Always set busy_timeout for concurrent hook/sync processes (e.g., parallel Cursor tool hooks).
+	if _, err := s.db.Exec(`PRAGMA busy_timeout = 300;`); err != nil {
 		return fmt.Errorf("set busy_timeout: %w", err)
 	}
 	// Fast path: skip all DDL statements when schema is already at currentSchemaVersion.
@@ -190,6 +190,18 @@ func (s *Store) initSchema() error {
 			sha256    TEXT NOT NULL,
 			synced_at INTEGER NOT NULL
 		);`,
+		`CREATE TABLE IF NOT EXISTS pending_deliveries (
+			session_id    TEXT NOT NULL,
+			generation_id TEXT NOT NULL,
+			host          TEXT NOT NULL,
+			project_key   TEXT NOT NULL DEFAULT '',
+			fact_ids      TEXT NOT NULL DEFAULT '',
+			context_text  TEXT NOT NULL,
+			created_at    INTEGER NOT NULL,
+			expires_at    INTEGER NOT NULL,
+			PRIMARY KEY (session_id, generation_id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_pending_deliveries_expires ON pending_deliveries(expires_at);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -853,6 +865,174 @@ func (s *Store) RecordInjectedFactIDs(sessionID string, newIDs []string) error {
 		ON CONFLICT(session_id) DO UPDATE SET injected_fact_ids = excluded.injected_fact_ids, updated_at = excluded.updated_at
 	`, sessionID, strings.Join(merged, ","), now)
 	return err
+}
+
+// StagePendingDelivery stores recalled cards keyed by (sessionID, generationID) for deferred
+// first-tool delivery (used by Cursor where beforeSubmitPrompt cannot inject context directly).
+// Staging NEVER marks fact IDs as injected; they are only recorded upon atomic claim.
+func (s *Store) StagePendingDelivery(sessionID, generationID, host, projectKey string, factIDs []string, contextText string, ttl time.Duration) error {
+	sessionID = strings.TrimSpace(sessionID)
+	generationID = strings.TrimSpace(generationID)
+	contextText = strings.TrimSpace(contextText)
+	if sessionID == "" || generationID == "" || contextText == "" {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = 30 * time.Minute
+	}
+	now := time.Now().Unix()
+	expiresAt := now + int64(ttl.Seconds())
+	if expiresAt <= now {
+		expiresAt = now + 1
+	}
+
+	var cleanIDs []string
+	seen := make(map[string]bool, len(factIDs))
+	for _, id := range factIDs {
+		t := strings.TrimSpace(id)
+		if t != "" && !seen[t] {
+			seen[t] = true
+			cleanIDs = append(cleanIDs, t)
+		}
+	}
+
+	_, _ = s.db.Exec(`DELETE FROM pending_deliveries WHERE expires_at <= ?`, now)
+	_, err := s.db.Exec(`
+		INSERT INTO pending_deliveries(session_id, generation_id, host, project_key, fact_ids, context_text, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(session_id, generation_id) DO UPDATE SET
+			host = excluded.host,
+			project_key = excluded.project_key,
+			fact_ids = excluded.fact_ids,
+			context_text = excluded.context_text,
+			created_at = excluded.created_at,
+			expires_at = excluded.expires_at
+	`, sessionID, generationID, host, projectKey, strings.Join(cleanIDs, ","), contextText, now, expiresAt)
+	return err
+}
+
+// ClaimPendingDelivery atomically claims and deletes the staged delivery for (sessionID, generationID)
+// inside a BEGIN IMMEDIATE transaction, recording the delivered fact IDs into inject_state in the
+// same transaction so parallel tool hooks can never deliver the same turn's cards twice.
+func (s *Store) ClaimPendingDelivery(ctx context.Context, sessionID, generationID string) (string, bool, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	generationID = strings.TrimSpace(generationID)
+	if sessionID == "" || generationID == "" {
+		return "", false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return "", false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	now := time.Now().Unix()
+	_, _ = conn.ExecContext(ctx, `DELETE FROM pending_deliveries WHERE expires_at <= ?`, now)
+
+	var factCSV, contextText string
+	err = conn.QueryRowContext(ctx, `
+		SELECT fact_ids, context_text
+		FROM pending_deliveries
+		WHERE session_id = ? AND generation_id = ? AND expires_at > ?
+	`, sessionID, generationID, now).Scan(&factCSV, &contextText)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, cErr := conn.ExecContext(ctx, `COMMIT`); cErr == nil {
+			committed = true
+		}
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+
+	res, err := conn.ExecContext(ctx, `DELETE FROM pending_deliveries WHERE session_id = ? AND generation_id = ?`, sessionID, generationID)
+	if err != nil {
+		return "", false, err
+	}
+	if affected, aErr := res.RowsAffected(); aErr == nil && affected == 0 {
+		if _, cErr := conn.ExecContext(ctx, `COMMIT`); cErr == nil {
+			committed = true
+		}
+		return "", false, nil
+	}
+
+	// Atomically record delivered fact IDs into inject_state within the same transaction.
+	if strings.TrimSpace(factCSV) != "" {
+		var existingCSV string
+		_ = conn.QueryRowContext(ctx, `SELECT injected_fact_ids FROM inject_state WHERE session_id = ?`, sessionID).Scan(&existingCSV)
+		seen := make(map[string]bool)
+		for _, id := range strings.Split(existingCSV, ",") {
+			if t := strings.TrimSpace(id); t != "" {
+				seen[t] = true
+			}
+		}
+		for _, id := range strings.Split(factCSV, ",") {
+			if t := strings.TrimSpace(id); t != "" {
+				seen[t] = true
+			}
+		}
+		merged := make([]string, 0, len(seen))
+		for id := range seen {
+			merged = append(merged, id)
+		}
+		sort.Strings(merged)
+		if len(merged) > 64 {
+			merged = merged[len(merged)-64:]
+		}
+		if _, err := conn.ExecContext(ctx, `
+			INSERT INTO inject_state(session_id, last_prompt_hash, injected_fact_ids, session_started, updated_at)
+			VALUES (?, '', ?, 0, ?)
+			ON CONFLICT(session_id) DO UPDATE SET injected_fact_ids = excluded.injected_fact_ids, updated_at = excluded.updated_at
+		`, sessionID, strings.Join(merged, ","), now); err != nil {
+			return "", false, err
+		}
+	}
+
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return "", false, err
+	}
+	committed = true
+	return contextText, true, nil
+}
+
+// ClearPendingDelivery deletes undelivered staged cards for a turn (or whole session if generationID is empty)
+// without marking their fact IDs as injected, so undelivered facts remain eligible in future turns.
+func (s *Store) ClearPendingDelivery(sessionID, generationID string) error {
+	now := time.Now().Unix()
+	_, _ = s.db.Exec(`DELETE FROM pending_deliveries WHERE expires_at <= ?`, now)
+	sessionID = strings.TrimSpace(sessionID)
+	generationID = strings.TrimSpace(generationID)
+	if sessionID == "" {
+		return nil
+	}
+	if generationID != "" {
+		_, err := s.db.Exec(`DELETE FROM pending_deliveries WHERE session_id = ? AND generation_id = ?`, sessionID, generationID)
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM pending_deliveries WHERE session_id = ?`, sessionID)
+	return err
+}
+
+// PendingDeliveryCount returns the number of currently staged (non-expired) deferred deliveries.
+func (s *Store) PendingDeliveryCount() (int64, error) {
+	now := time.Now().Unix()
+	var n int64
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM pending_deliveries WHERE expires_at > ?`, now).Scan(&n)
+	return n, err
 }
 
 func (s *Store) PendingCaptureCount() (int64, error) {

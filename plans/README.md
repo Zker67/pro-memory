@@ -48,3 +48,4 @@ plans/
 | --- | --- | --- |
 | [2026-12-07 跨项目记忆路由、调取与总目录分流](./2026-12-07-cross-project-memory/00-overview.md) | `[done]` | 升级 `projects` 注册表与通用冷启动（`project`/`hub`/`reference`），支持读侧两层注入跨项目按需翻卡及写侧 Hub 总目录向子项目精准分流 |
 | [2026-12-07 决策模型（Jev）召回与跨项目路由效果优化](./2026-12-07-decision-model-optimization/00-overview.md) | `[done]` | 独立 `Noul` 相关性精筛取代 `how_many`、结构化 JSON `state` + 短 ID 去冗余、混合候选池、防误短路路由、`--explain` 诊断与离线 Golden Eval |
+| [2026-12-07 扩展 Hook 宿主支持：Cursor 与 Factory Droid](./2026-12-07-cursor-factory-hooks/00-overview.md) | `[done]` | 新增 `cursor`（提交选卡 + 首次工具原子交付）与 `factory`（原生逐轮注入 + 旧版配置合并），升级细粒度安装器与并发验收测试 |
