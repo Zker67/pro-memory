@@ -27,7 +27,7 @@ const (
 	StatusSuperseded = "superseded"
 	StatusDeleted    = "deleted"
 
-	currentSchemaVersion = 2
+	currentSchemaVersion = 3
 )
 
 type Fact struct {
@@ -119,6 +119,11 @@ func (s *Store) initSchema() error {
 			project_key TEXT PRIMARY KEY,
 			name        TEXT NOT NULL,
 			root        TEXT NOT NULL,
+			role        TEXT NOT NULL DEFAULT 'project',
+			aliases     TEXT NOT NULL DEFAULT '',
+			summary     TEXT NOT NULL DEFAULT '',
+			parent_key  TEXT NOT NULL DEFAULT '',
+			status      TEXT NOT NULL DEFAULT 'active',
 			updated_at  INTEGER NOT NULL
 		);`,
 		`CREATE TABLE IF NOT EXISTS facts (
@@ -190,28 +195,23 @@ func (s *Store) initSchema() error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
-	// Migrate v1 databases that already have inject_state without injected_fact_ids.
+	// Migrate v1/v2 databases incrementally without breaking existing data.
 	_, _ = s.db.Exec(`ALTER TABLE inject_state ADD COLUMN injected_fact_ids TEXT NOT NULL DEFAULT '';`)
+	_, _ = s.db.Exec(`ALTER TABLE projects ADD COLUMN role TEXT NOT NULL DEFAULT 'project';`)
+	_, _ = s.db.Exec(`ALTER TABLE projects ADD COLUMN aliases TEXT NOT NULL DEFAULT '';`)
+	_, _ = s.db.Exec(`ALTER TABLE projects ADD COLUMN summary TEXT NOT NULL DEFAULT '';`)
+	_, _ = s.db.Exec(`ALTER TABLE projects ADD COLUMN parent_key TEXT NOT NULL DEFAULT '';`)
+	_, _ = s.db.Exec(`ALTER TABLE projects ADD COLUMN status TEXT NOT NULL DEFAULT 'active';`)
 	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set user_version: %w", err)
 	}
 	return nil
 }
 
+// UpsertProject registers or refreshes a project using lightweight generic cold-start metadata
+// without overwriting user-curated role, aliases, summary, parent_key, or status.
 func (s *Store) UpsertProject(id project.Identity) error {
-	if id.Key == "" || id.Key == ScopeGlobal {
-		return nil
-	}
-	now := time.Now().Unix()
-	_, err := s.db.Exec(`
-		INSERT INTO projects(project_key, name, root, updated_at)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(project_key) DO UPDATE SET
-			name = excluded.name,
-			root = excluded.root,
-			updated_at = excluded.updated_at
-	`, id.Key, id.Name, id.Root, now)
-	return err
+	return s.upsertProjectIdentity(id)
 }
 
 func (s *Store) ListProjects() ([]project.Identity, error) {

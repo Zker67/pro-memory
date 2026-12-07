@@ -34,8 +34,9 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
    ```
 2. **显式记住（区分全局习惯 vs 当前项目）**
    ```bash
-   # 当前项目决策/踩坑
+   # 当前项目决策/踩坑/暂未开工计划
    pro-memory add "<简洁结论>" --category decision --tags "arch,api"
+   pro-memory add "<已定待开工方向>" --category planned --tags "roadmap"
    # 跨项目个人习惯
    pro-memory add "<个人习惯>" --global --category preference
    ```
@@ -77,7 +78,15 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
    # 批量扫描父目录（如多个旧项目）
    pro-memory import-legacy "<workspace-root>" --recursive --dry-run
    ```
-8. **管理多宿主自动注入 Hook**
+8. **管理项目注册表与跨项目路由（`project` / `hub` / `reference`）**
+   ```bash
+   pro-memory projects list
+   pro-memory projects scan "<workspace-root>" --mark-hub --dry-run
+   pro-memory projects scan "<reference-dir>" --role reference --depth 2 --dry-run
+   pro-memory projects set "<project-path>" --add-alias "业务别名" --summary "一句话定位"
+   pro-memory projects bootstrap "<project-path>" --dry-run
+   ```
+9. **管理多宿主自动注入 Hook**
    ```bash
    pro-memory hooks status
    pro-memory hooks install --host all --dry-run

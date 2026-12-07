@@ -68,6 +68,8 @@ func run(args []string) error {
 		return cmdList(homeDir, rest)
 	case "show":
 		return cmdShow(homeDir, rest)
+	case "projects":
+		return cmdProjects(homeDir, cfg, rest)
 	case "repo":
 		return cmdRepo(homeDir, cfg, rest)
 	case "sync":
@@ -101,9 +103,10 @@ Core commands:
   import-legacy   Distill legacy .ai_memory/ folders into pro-memory (read-only)
   add             Manually record a durable global or project memory fact
   forget          Mark an active memory fact as deleted and refresh notes
-  search          Fast local hybrid search (global + current project only)
+  search          Hybrid search (global + current project, optional cross-project routing)
   list            List stored memory facts
   show            Display bounded global/profile.md and project notes.md
+  projects        Manage project registry, hub/reference roles, scan & cold-start bootstrap
   repo            Manage cross-machine Git-tracked .pro-memory/ (enable | sync | status | disable)
   hooks           Manage host hooks (status | install | uninstall)
   hook            Internal hook runner invoked by agent hosts
@@ -279,7 +282,7 @@ func cmdAdd(homeDir string, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	isGlobal := fs.Bool("global", false, "Store in global profile scope instead of current project")
 	projDir := fs.String("project", "", "Target project directory (defaults to current working directory)")
-	category := fs.String("category", "fact", "Category: preference|decision|pitfall|workflow|fact")
+	category := fs.String("category", "fact", "Category: preference|decision|pitfall|workflow|planned|fact")
 	tags := fs.String("tags", "", "Comma-separated tags")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -371,13 +374,14 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 	projDir := fs.String("project", "", "Project directory (defaults to CWD)")
 	limit := fs.Int("limit", cfg.Injection.RecallLimit, "Max results")
 	mode := fs.String("mode", "", "Override recall mode: local|decision (defaults to config recall.mode)")
+	crossProj := fs.String("cross-project", "", "Override cross-project routing: true|false")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
-		return errors.New("usage: pro-memory search [--project <dir>] [--limit N] [--mode local|decision] <query>")
+		return errors.New("usage: pro-memory search [--project <dir>] [--limit N] [--mode local|decision] [--cross-project true|false] <query>")
 	}
 	cwd := *projDir
 	if cwd == "" {
@@ -394,12 +398,19 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 	// For interactive `pro-memory search`, allow a slightly more generous timeout and show all matched cards (min_score=0 in local search).
 	searchCfg := cfg
 	searchCfg.Injection.MinScore = 0
+	if strings.TrimSpace(*crossProj) != "" {
+		b, parseErr := strconv.ParseBool(strings.TrimSpace(*crossProj))
+		if parseErr != nil {
+			return fmt.Errorf("invalid --cross-project %q (expected true|false)", *crossProj)
+		}
+		searchCfg.Recall.CrossProject = b
+	}
 	if *mode == "decision" || (searchCfg.Recall.Mode == "decision" && *mode == "") {
 		if searchCfg.Recall.TimeoutMS < 3000 {
 			searchCfg.Recall.TimeoutMS = 3000
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 	defer cancel()
 
 	engine := recall.NewEngine(homeDir, searchCfg, st)
@@ -411,17 +422,39 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 		printJSON(res)
 		return nil
 	}
-	if len(res.Facts) == 0 {
+	if len(res.Facts) == 0 && len(res.ReferenceHints) == 0 {
 		fmt.Printf("No matching memories found (mode=%s).\n", res.ModeUsed)
 		return nil
 	}
 	fmt.Printf("# Recall mode: %s", res.ModeUsed)
+	if res.RouteSource != "" {
+		var names []string
+		for _, rp := range res.RoutedProjects {
+			names = append(names, fmt.Sprintf("%s(%s)", rp.Name, rp.Role))
+		}
+		fmt.Printf(" | routed(%s): %s", res.RouteSource, strings.Join(names, ", "))
+	}
 	if res.FallbackErr != "" {
 		fmt.Printf(" (decision fallback reason: %s)", res.FallbackErr)
 	}
 	fmt.Println()
 	for _, f := range res.Facts {
-		fmt.Printf("[%s] (%s/%s score=%.2f) %s\n", f.ID, f.Scope, f.Category, f.Score, f.Content)
+		scopeLabel := f.Scope
+		if f.Scope == store.ScopeProject && f.ProjectKey != proj.Key {
+			name := res.ProjectNames[f.ProjectKey]
+			if name == "" {
+				name = f.ProjectKey
+			}
+			scopeLabel = "ref:" + name
+		}
+		fmt.Printf("[%s] (%s/%s score=%.2f) %s\n", f.ID, scopeLabel, f.Category, f.Score, f.Content)
+	}
+	for _, rp := range res.ReferenceHints {
+		if strings.TrimSpace(rp.Summary) != "" {
+			fmt.Printf("[ref-project:%s | %s] path=%s — %s\n", rp.Name, rp.Role, rp.Root, rp.Summary)
+		} else {
+			fmt.Printf("[ref-project:%s | %s] path=%s\n", rp.Name, rp.Role, rp.Root)
+		}
 	}
 	return nil
 }

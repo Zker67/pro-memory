@@ -157,8 +157,9 @@ pro-memory import-legacy /path/to/workspace --recursive --dry-run
 | `pro-memory setup` | 初始化 `~/.pro-memory/config.json`，支持 `--bootstrap-wake` |
 | `pro-memory config list \| set <k> <v> \| unset <llm.api_key\|recall.api_key>` | 查看（脱敏）或修改配置与本机隔离凭据 |
 | `pro-memory sync [--dry-run] [--bootstrap] [--wait-idle] [--idle-grace N] [--max-wait N]` | 增量读取 Wake / Hook 队列并用自配模型整理 |
-| `pro-memory add "<text>" [--global] [--category ...]` | 手动记录一条记忆并立即刷新硬上限 Markdown |
-| `pro-memory search "<query>" [--mode local\|decision] [--limit 5]` | 检索记忆（支持指定本地程序化或 Jev 决策模式对照） |
+| `pro-memory add "<text>" [--global] [--category preference\|decision\|pitfall\|workflow\|planned\|fact]` | 手动记录一条记忆并立即刷新硬上限 Markdown |
+| `pro-memory search "<query>" [--mode local\|decision] [--cross-project true\|false] [--limit 5]` | 检索记忆（支持指定模式与跨项目路由开关） |
+| `pro-memory projects list \| set \| scan \| bootstrap` | 管理项目注册表（`project`/`hub`/`reference`）、通用冷启动画像与总目录扫描 |
 | `pro-memory list [--global] [--status active]` | 列出当前记忆条目与 ID |
 | `pro-memory forget <id-prefix>` | 将过时/错误记忆标记删除并刷新笔记 |
 | `pro-memory show` | 查看当前的全局 `profile.md` 和项目 `notes.md` |

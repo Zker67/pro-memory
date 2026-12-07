@@ -25,10 +25,11 @@ const (
 	DefaultSyncMaxWaitS      = 600
 	DefaultSyncMaxBatches    = 5
 	DefaultMaxMessageAgeDays = 14
-	DefaultDecisionTimeoutMS = 450
-	DefaultMaxCandidates     = 80
-	DefaultMinNoul           = 0.45
-	EnvHome                  = "PRO_MEMORY_HOME"
+	DefaultDecisionTimeoutMS  = 450
+	DefaultMaxCandidates      = 80
+	DefaultMinNoul            = 0.45
+	DefaultCrossProjectLimit  = 2
+	EnvHome                   = "PRO_MEMORY_HOME"
 )
 
 // Config defines persistent local configuration stored in ~/.pro-memory/config.json.
@@ -62,15 +63,19 @@ type LLMConfig struct {
 }
 
 type RecallConfig struct {
-	Mode          string  `json:"mode"`                     // local | decision
-	Provider      string  `json:"provider,omitempty"`       // jev
-	BaseURL       string  `json:"base_url,omitempty"`       // https://api.typesafe.ai
-	Model         string  `json:"model,omitempty"`          // jev-latest
-	APIKeyEnv     string  `json:"api_key_env,omitempty"`    // TYPESAFE_API_KEY
-	TimeoutMS     int     `json:"timeout_ms"`               // 450
-	MaxCandidates int     `json:"max_candidates"`           // 80 (<=255)
-	MinNoul       float64 `json:"min_noul"`                 // 0.45
-	FallbackLocal bool    `json:"fallback_local"`           // true
+	Mode              string  `json:"mode"`                      // local | decision
+	Provider          string  `json:"provider,omitempty"`        // jev
+	BaseURL           string  `json:"base_url,omitempty"`        // https://api.typesafe.ai
+	Model             string  `json:"model,omitempty"`           // jev-latest
+	APIKeyEnv         string  `json:"api_key_env,omitempty"`     // TYPESAFE_API_KEY
+	TimeoutMS         int     `json:"timeout_ms"`                // 450
+	MaxCandidates     int     `json:"max_candidates"`            // 80 (<=255)
+	MinNoul           float64 `json:"min_noul"`                  // 0.45
+	FallbackLocal     bool    `json:"fallback_local"`            // true
+	CrossProject      bool    `json:"cross_project"`             // true
+	CrossProjectLimit int     `json:"cross_project_limit"`       // 2 (1..5)
+	HubRouteAll       bool    `json:"hub_route_all"`             // true
+	ProjectJevRoute   bool    `json:"project_jev_route"`         // false
 }
 
 type localCredentials struct {
@@ -93,12 +98,14 @@ type InjectionConfig struct {
 }
 
 type SyncConfig struct {
-	AutoTrigger      bool `json:"auto_trigger"`
-	CooldownSeconds  int  `json:"cooldown_seconds"`
-	MinNewMessages   int  `json:"min_new_messages"`
-	IdleGraceSeconds int  `json:"idle_grace_seconds"`
-	MaxWaitSeconds   int  `json:"max_wait_seconds"`
-	MaxBatchesPerRun int  `json:"max_batches_per_run"`
+	AutoTrigger            bool `json:"auto_trigger"`
+	CooldownSeconds        int  `json:"cooldown_seconds"`
+	MinNewMessages         int  `json:"min_new_messages"`
+	IdleGraceSeconds       int  `json:"idle_grace_seconds"`
+	MaxWaitSeconds         int  `json:"max_wait_seconds"`
+	MaxBatchesPerRun       int  `json:"max_batches_per_run"`
+	RouteFromHub           bool `json:"route_from_hub"`
+	AllowCrossProjectWrite bool `json:"allow_cross_project_write"`
 }
 
 func Default() Config {
@@ -121,15 +128,19 @@ func Default() Config {
 			TimeoutS:  DefaultLLMTimeoutS,
 		},
 		Recall: RecallConfig{
-			Mode:          "local",
-			Provider:      "jev",
-			BaseURL:       "https://api.typesafe.ai",
-			Model:         "jev-latest",
-			APIKeyEnv:     "TYPESAFE_API_KEY",
-			TimeoutMS:     DefaultDecisionTimeoutMS,
-			MaxCandidates: DefaultMaxCandidates,
-			MinNoul:       DefaultMinNoul,
-			FallbackLocal: true,
+			Mode:              "local",
+			Provider:          "jev",
+			BaseURL:           "https://api.typesafe.ai",
+			Model:             "jev-latest",
+			APIKeyEnv:         "TYPESAFE_API_KEY",
+			TimeoutMS:         DefaultDecisionTimeoutMS,
+			MaxCandidates:     DefaultMaxCandidates,
+			MinNoul:           DefaultMinNoul,
+			FallbackLocal:     true,
+			CrossProject:      true,
+			CrossProjectLimit: DefaultCrossProjectLimit,
+			HubRouteAll:       true,
+			ProjectJevRoute:   false,
 		},
 		Limits: LimitsConfig{
 			GlobalProfileMaxLines: DefaultGlobalMaxLines,
@@ -144,12 +155,14 @@ func Default() Config {
 			Enabled:      true,
 		},
 		Sync: SyncConfig{
-			AutoTrigger:      true,
-			CooldownSeconds:  DefaultSyncCooldownS,
-			MinNewMessages:   DefaultSyncMinMessages,
-			IdleGraceSeconds: DefaultSyncIdleGraceS,
-			MaxWaitSeconds:   DefaultSyncMaxWaitS,
-			MaxBatchesPerRun: DefaultSyncMaxBatches,
+			AutoTrigger:            true,
+			CooldownSeconds:        DefaultSyncCooldownS,
+			MinNewMessages:         DefaultSyncMinMessages,
+			IdleGraceSeconds:       DefaultSyncIdleGraceS,
+			MaxWaitSeconds:         DefaultSyncMaxWaitS,
+			MaxBatchesPerRun:       DefaultSyncMaxBatches,
+			RouteFromHub:           true,
+			AllowCrossProjectWrite: false,
 		},
 	}
 }
@@ -289,6 +302,12 @@ func (c *Config) Normalize() {
 	}
 	if c.Recall.MinNoul <= 0 || c.Recall.MinNoul >= 1 {
 		c.Recall.MinNoul = DefaultMinNoul
+	}
+	if c.Recall.CrossProjectLimit <= 0 {
+		c.Recall.CrossProjectLimit = DefaultCrossProjectLimit
+	}
+	if c.Recall.CrossProjectLimit > 5 {
+		c.Recall.CrossProjectLimit = 5
 	}
 	if c.Limits.GlobalProfileMaxLines <= 0 {
 		c.Limits.GlobalProfileMaxLines = DefaultGlobalMaxLines
@@ -536,6 +555,30 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid recall.fallback_local %q (expected true|false)", value)
 		}
 		c.Recall.FallbackLocal = b
+	case "recall.cross_project":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid recall.cross_project %q (expected true|false)", value)
+		}
+		c.Recall.CrossProject = b
+	case "recall.cross_project_limit":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > 5 {
+			return fmt.Errorf("invalid recall.cross_project_limit %q (expected integer 1..5)", value)
+		}
+		c.Recall.CrossProjectLimit = n
+	case "recall.hub_route_all":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid recall.hub_route_all %q (expected true|false)", value)
+		}
+		c.Recall.HubRouteAll = b
+	case "recall.project_jev_route":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid recall.project_jev_route %q (expected true|false)", value)
+		}
+		c.Recall.ProjectJevRoute = b
 	case "limits.global_profile_max_lines":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 5 || n > 200 {
@@ -620,6 +663,18 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid sync.max_batches_per_run %q (expected integer 1..50)", value)
 		}
 		c.Sync.MaxBatchesPerRun = n
+	case "sync.route_from_hub":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid sync.route_from_hub %q (expected true|false)", value)
+		}
+		c.Sync.RouteFromHub = b
+	case "sync.allow_cross_project_write":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid sync.allow_cross_project_write %q (expected true|false)", value)
+		}
+		c.Sync.AllowCrossProjectWrite = b
 	default:
 		return fmt.Errorf("unknown config key %q", key)
 	}
@@ -666,16 +721,20 @@ func (c Config) SanitizedMap(homeDir string) map[string]any {
 			"timeout_s":      c.LLM.TimeoutS,
 		},
 		"recall": map[string]any{
-			"mode":           c.Recall.Mode,
-			"provider":       c.Recall.Provider,
-			"base_url":       c.Recall.BaseURL,
-			"model":          c.Recall.Model,
-			"api_key_env":    c.Recall.APIKeyEnv,
-			"api_key_status": recallKeyStatus,
-			"timeout_ms":     c.Recall.TimeoutMS,
-			"max_candidates": c.Recall.MaxCandidates,
-			"min_noul":       c.Recall.MinNoul,
-			"fallback_local": c.Recall.FallbackLocal,
+			"mode":                c.Recall.Mode,
+			"provider":            c.Recall.Provider,
+			"base_url":            c.Recall.BaseURL,
+			"model":               c.Recall.Model,
+			"api_key_env":         c.Recall.APIKeyEnv,
+			"api_key_status":      recallKeyStatus,
+			"timeout_ms":          c.Recall.TimeoutMS,
+			"max_candidates":      c.Recall.MaxCandidates,
+			"min_noul":            c.Recall.MinNoul,
+			"fallback_local":      c.Recall.FallbackLocal,
+			"cross_project":       c.Recall.CrossProject,
+			"cross_project_limit": c.Recall.CrossProjectLimit,
+			"hub_route_all":       c.Recall.HubRouteAll,
+			"project_jev_route":   c.Recall.ProjectJevRoute,
 		},
 		"limits":    c.Limits,
 		"injection": c.Injection,

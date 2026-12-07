@@ -19,10 +19,14 @@ import (
 
 // Result describes recalled facts along with which engine produced them.
 type Result struct {
-	Facts        []store.Fact `json:"facts"`
-	ModeUsed     string       `json:"mode_used"`               // local | decision | local (fallback)
-	DecisionNoul float64      `json:"decision_noul,omitempty"` // 0..1 when decision model evaluated
-	FallbackErr  string       `json:"fallback_err,omitempty"`
+	Facts          []store.Fact          `json:"facts"`
+	ModeUsed       string                `json:"mode_used"`                 // local | decision | local (fallback)
+	DecisionNoul   float64               `json:"decision_noul,omitempty"`   // 0..1 when decision model evaluated
+	FallbackErr    string                `json:"fallback_err,omitempty"`
+	RoutedProjects []store.ProjectRecord `json:"routed_projects,omitempty"` // external projects routed for cross-project recall
+	RouteSource    string                `json:"route_source,omitempty"`    // none | local | jev
+	ProjectNames   map[string]string     `json:"project_names,omitempty"`   // project_key -> display name for cross-project labels
+	ReferenceHints []store.ProjectRecord `json:"reference_hints,omitempty"` // routed projects without recalled facts (e.g. cold/reference repos)
 }
 
 // Engine unifies programmatic local recall and decision-model (Jev) recall with graceful fallback.
@@ -62,35 +66,102 @@ func (e *Engine) Recall(ctx context.Context, projectKey, query string, limit int
 		mode = modeOverride
 	}
 
-	if mode == "decision" {
-		res, err := e.recallWithJev(ctx, projectKey, query, limit, excludeIDs, staticContext)
-		if err == nil {
-			return res, nil
+	route := e.RouteProjects(ctx, projectKey, query, modeOverride)
+	var extraKeys []string
+	projectNames := make(map[string]string)
+	for _, tp := range route.Targets {
+		if tp.Key != "" && tp.Key != projectKey {
+			extraKeys = append(extraKeys, tp.Key)
+			projectNames[tp.Key] = tp.Name
 		}
-		if !e.cfg.Recall.FallbackLocal {
-			return Result{ModeUsed: "decision", FallbackErr: err.Error()}, err
-		}
-		// Graceful fail-over to programmatic local recall when Jev is unconfigured, offline, or slow.
-		localFacts, localErr := e.recallLocal(ctx, projectKey, query, limit, excludeIDs, staticContext)
-		if localErr != nil {
-			return Result{ModeUsed: "local (fallback)", FallbackErr: err.Error()}, localErr
-		}
-		return Result{
-			Facts:       localFacts,
-			ModeUsed:    "local (fallback)",
-			FallbackErr: err.Error(),
-		}, nil
 	}
 
-	facts, err := e.recallLocal(ctx, projectKey, query, limit, excludeIDs, staticContext)
-	if err != nil {
-		return Result{ModeUsed: "local"}, err
+	var res Result
+	var err error
+	if mode == "decision" {
+		res, err = e.recallWithJev(ctx, projectKey, extraKeys, projectNames, query, limit, excludeIDs, staticContext)
+		if err != nil {
+			if !e.cfg.Recall.FallbackLocal {
+				return Result{
+					ModeUsed:       "decision",
+					FallbackErr:    err.Error(),
+					RoutedProjects: route.Targets,
+					RouteSource:    route.Source,
+					ProjectNames:   projectNames,
+				}, err
+			}
+			// Graceful fail-over to programmatic local recall when Jev is unconfigured, offline, or slow.
+			localFacts, localErr := e.recallLocal(ctx, projectKey, extraKeys, query, limit, excludeIDs, staticContext)
+			if localErr != nil {
+				return Result{
+					ModeUsed:       "local (fallback)",
+					FallbackErr:    err.Error(),
+					RoutedProjects: route.Targets,
+					RouteSource:    route.Source,
+					ProjectNames:   projectNames,
+				}, localErr
+			}
+			res = Result{
+				Facts:       localFacts,
+				ModeUsed:    "local (fallback)",
+				FallbackErr: err.Error(),
+			}
+			err = nil
+		}
+	} else {
+		facts, localErr := e.recallLocal(ctx, projectKey, extraKeys, query, limit, excludeIDs, staticContext)
+		if localErr != nil {
+			return Result{ModeUsed: "local"}, localErr
+		}
+		res = Result{Facts: facts, ModeUsed: "local"}
 	}
-	return Result{Facts: facts, ModeUsed: "local"}, nil
+
+	res.RoutedProjects = route.Targets
+	if route.Source != "" && route.Source != "none" {
+		res.RouteSource = route.Source
+	}
+	if len(projectNames) > 0 {
+		res.ProjectNames = projectNames
+	}
+	if len(route.Targets) > 0 {
+		res.ReferenceHints = collectMissingTargetHints(route.Targets, res.Facts, excludeIDs)
+	}
+	return res, err
 }
 
-func (e *Engine) recallLocal(ctx context.Context, projectKey, query string, limit int, excludeIDs map[string]bool, staticContext string) ([]store.Fact, error) {
-	raw, err := e.store.Search(ctx, projectKey, query, limit*3)
+func collectMissingTargetHints(targets []store.ProjectRecord, recalled []store.Fact, excludeIDs map[string]bool) []store.ProjectRecord {
+	covered := make(map[string]bool, len(recalled))
+	for _, f := range recalled {
+		if f.Scope == store.ScopeProject && f.ProjectKey != "" {
+			covered[f.ProjectKey] = true
+		}
+	}
+	var hints []store.ProjectRecord
+	for _, tp := range targets {
+		if covered[tp.Key] {
+			continue
+		}
+		if excludeIDs != nil && excludeIDs["refproj:"+tp.Key] {
+			continue
+		}
+		if strings.TrimSpace(tp.Root) == "" && strings.TrimSpace(tp.Summary) == "" {
+			continue
+		}
+		hints = append(hints, tp)
+	}
+	return hints
+}
+
+func (e *Engine) recallLocal(ctx context.Context, projectKey string, extraKeys []string, query string, limit int, excludeIDs map[string]bool, staticContext string) ([]store.Fact, error) {
+	var (
+		raw []store.Fact
+		err error
+	)
+	if len(extraKeys) > 0 {
+		raw, err = e.store.SearchMultiProject(ctx, projectKey, extraKeys, true, query, limit*3)
+	} else {
+		raw, err = e.store.Search(ctx, projectKey, query, limit*3)
+	}
 	if err != nil || len(raw) == 0 {
 		return nil, err
 	}
@@ -117,19 +188,28 @@ func (e *Engine) recallLocal(ctx context.Context, projectKey, query string, limi
 //   - Noul ("needs_memory"): decides whether this prompt benefits from memory at all
 //   - Choice ("rank"): listwise relative ranking across the candidate pool (no "none" trap)
 //   - Score ("how_many"): ordered cut-point (0..limit) determining how many top cards to return
-func (e *Engine) recallWithJev(ctx context.Context, projectKey, query string, limit int, excludeIDs map[string]bool, staticContext string) (Result, error) {
+func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys []string, projectNames map[string]string, query string, limit int, excludeIDs map[string]bool, staticContext string) (Result, error) {
 	apiKey, _ := e.cfg.ResolveRecallAPIKey(e.homeDir)
 	if apiKey == "" {
 		return Result{}, fmt.Errorf("missing recall API key (set env %s or `pro-memory config set recall.api_key <key>`)", e.cfg.Recall.APIKeyEnv)
 	}
 
-	// Build candidate pool: fetch active facts for global + current project up to max_candidates.
+	// Build candidate pool: fetch active facts for global + current project (+ routed external projects) up to max_candidates.
 	// Using the full active pool (up to 80..255) bypasses keyword blind spots on synonyms.
 	poolCap := e.cfg.Recall.MaxCandidates
 	if poolCap <= 0 || poolCap > 255 {
 		poolCap = config.DefaultMaxCandidates
 	}
-	allActive, err := e.store.ListFacts("", projectKey, store.StatusActive, poolCap+32)
+	var (
+		allActive []store.Fact
+		err       error
+	)
+	if len(extraKeys) > 0 {
+		keys := append([]string{projectKey}, extraKeys...)
+		allActive, err = e.store.ListActiveFactsForProjects(keys, true, poolCap+32)
+	} else {
+		allActive, err = e.store.ListFacts("", projectKey, store.StatusActive, poolCap+32)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -160,7 +240,15 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey, query string, li
 	choiceCriteria := make(map[string]string, len(candidates))
 	for _, f := range candidates {
 		byID[f.ID] = f
-		label := fmt.Sprintf("(%s/%s) %s", f.Scope, f.Category, f.Content)
+		scopeTag := f.Scope
+		if f.Scope == store.ScopeProject && f.ProjectKey != projectKey {
+			name := projectNames[f.ProjectKey]
+			if name == "" {
+				name = f.ProjectKey
+			}
+			scopeTag = "ref:" + name
+		}
+		label := fmt.Sprintf("(%s/%s) %s", scopeTag, f.Category, f.Content)
 		choiceCriteria[f.ID] = label
 		fmt.Fprintf(&stateBuf, "- [%s] %s\n", f.ID, label)
 	}

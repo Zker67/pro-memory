@@ -1,0 +1,89 @@
+package project
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestInspectStandardSignalsAndEmptyDir(t *testing.T) {
+	// 1) README + go.mod
+	repoA := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoA, "README.md"), []byte("# CoolTool\n\nA fast local build helper for Go services.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoA, "go.mod"), []byte("module github.com/example/cool-tool\n\ngo 1.26\n"), 0o644)
+	hA := Inspect(repoA)
+	if !strings.Contains(hA.Summary, "CoolTool") || !strings.Contains(hA.Summary, "fast local build helper") {
+		t.Fatalf("unexpected README summary: %q", hA.Summary)
+	}
+	if !strings.Contains(strings.Join(hA.Aliases, ","), "cool-tool") {
+		t.Fatalf("expected go.mod alias cool-tool, got %v", hA.Aliases)
+	}
+
+	// 2) No README, only docker-compose.yml (ops repo)
+	repoB := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoB, "docker-compose.yml"), []byte("services:\n  caddy:\n    image: caddy\n  bot:\n    image: node\n"), 0o644)
+	hB := Inspect(repoB)
+	if !strings.Contains(hB.Summary, "caddy") || !strings.Contains(hB.Summary, "bot") {
+		t.Fatalf("expected compose services summary, got %q", hB.Summary)
+	}
+
+	// 3) No README, only package.json
+	repoC := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoC, "package.json"), []byte(`{"name":"my-widget","description":"Interactive desktop widget"}`), 0o644)
+	hC := Inspect(repoC)
+	if hC.Summary != "Interactive desktop widget" {
+		t.Fatalf("expected package.json description, got %q", hC.Summary)
+	}
+
+	// 4) Completely empty folder -> stays honestly empty
+	repoEmpty := t.TempDir()
+	hEmpty := Inspect(repoEmpty)
+	if hEmpty.Summary != "" {
+		t.Fatalf("expected empty summary for empty dir, got %q", hEmpty.Summary)
+	}
+}
+
+func TestScanSubprojectsSkipsReferencesUnlessExplicit(t *testing.T) {
+	hub := t.TempDir()
+	// Own project
+	ownRepo := filepath.Join(hub, "my-app")
+	_ = os.MkdirAll(filepath.Join(ownRepo, ".git"), 0o755)
+	_ = os.WriteFile(filepath.Join(ownRepo, "README.md"), []byte("# MyApp\n\nPersonal app.\n"), 0o644)
+
+	// Reference repo inside _reference/
+	refDir := filepath.Join(hub, "_reference")
+	extRepo := filepath.Join(refDir, "third-party-lib")
+	_ = os.MkdirAll(filepath.Join(extRepo, ".git"), 0o755)
+	_ = os.WriteFile(filepath.Join(extRepo, "README.md"), []byte("# ThirdPartyLib\n\nUpstream reference.\n"), 0o644)
+
+	// Default scan on hub must only include my-app, skipping _reference
+	ownList, err := ScanSubprojects(hub, ScanOptions{Role: RoleProject, MaxDepth: 2})
+	if err != nil {
+		t.Fatalf("ScanSubprojects default: %v", err)
+	}
+	if len(ownList) != 1 || ownList[0].Identity.Name != "my-app" || ownList[0].Role != RoleProject {
+		t.Fatalf("expected only my-app as project, got %+v", ownList)
+	}
+
+	// Explicit reference scan on _reference registers third-party-lib as read-only reference
+	refList, err := ScanSubprojects(refDir, ScanOptions{Role: RoleReference, MaxDepth: 2})
+	if err != nil {
+		t.Fatalf("ScanSubprojects reference: %v", err)
+	}
+	if len(refList) != 1 || refList[0].Identity.Name != "third-party-lib" || refList[0].Role != RoleReference {
+		t.Fatalf("expected third-party-lib as reference, got %+v", refList)
+	}
+}
+
+func TestIsSubPath(t *testing.T) {
+	if !IsSubPath(`C:\Vibe_Coding\IndieArk`, `C:\Vibe_Coding\IndieArk\4-qa-agent`) {
+		t.Fatal("expected child path to be inside parent")
+	}
+	if IsSubPath(`C:\Vibe_Coding\IndieArk`, `C:\Vibe_Coding\IndieArk2\app`) {
+		t.Fatal("sibling prefix must not be treated as subpath")
+	}
+	if IsSubPath(`C:\Vibe_Coding\IndieArk`, `C:\Vibe_Coding\IndieArk`) {
+		t.Fatal("same path must not be treated as strict subpath")
+	}
+}

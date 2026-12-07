@@ -29,7 +29,7 @@
   "id": "mem_01234567-89a",
   "scope": "global | project",
   "project_key": "pro-memory-1a2b3c4d",
-  "category": "preference | decision | pitfall | workflow | fact",
+  "category": "preference | decision | pitfall | workflow | planned | fact",
   "content": "简洁、脱敏后的长期事实",
   "tags": "comma,separated",
   "status": "active | superseded | deleted",
@@ -65,7 +65,14 @@
   - 若 `sync.auto_trigger=false` 或未配置可用整理模型/凭据，`<1ms` 零开销静默跳过，不派生任何后台进程；
   - 每次触发刷新 `~/.pro-memory/activity.ts`；若已有后台进程持锁运行（`sync.lock`），直接返回 `{}`，运行中的空闲防抖进程会自动顺延等待；
   - 未加锁时异步派生脱离终端的 `pro-memory sync --background --wait-idle`：等待对话连续静默满 `sync.idle_grace_seconds`（默认 120s，可配置；长对话受 `sync.max_wait_seconds` 默认 600s 上限兜底）后一次性整理整段有效消息（默认 `sync.min_new_messages=1`，纯寒暄/工具噪音本地过滤、0 次 LLM 调用），整理后自动退出；`last_sync_at` 仅在真正调用 LLM 整理后更新，空跑绝不消耗 `sync.cooldown_seconds`。
-- SQLite 通过 `PRAGMA user_version = 2` 快速跳过已初始化库的重复 DDL，降低冷启动延迟。
+- SQLite 通过 `PRAGMA user_version = 3` 快速跳过已初始化库的重复 DDL，降低冷启动延迟；`projects` 表维护项目注册表（`role=project|hub|reference`、`aliases`、`summary`、`parent_key`、`status=active|archived`），首次见到新项目时自动通过行业通用信号（`README.md`/`AGENTS.md`/`CLAUDE.md` → 语言/部署清单 → 顶层骨架与 Git 线索）生成轻量冷启动画像，不硬编码个人索引文件名。
+- 跨项目按需调取（`recall.cross_project=true`，默认）：
+  - 普通项目默认走本地名称/别名快匹配直达（0 额外 Jev 延迟），`hub` 目录在 `decision` 模式下默认启用 Jev 语义路由锁定 1～2 个目标项目（`recall.hub_route_all=true`）；
+  - 跨项目卡片注入强制带 `(ref:<project>/<category>)` 前缀与防串台警示头；未聊过的 `reference` 只读仓或冷启动项目命中后输出 `(ref-project:<name> | <role>) path=...` 定位提示（按会话去重）。
+- Hub 总目录后台分流（`sync.route_from_hub=true`，默认）：
+  - 当待整理对话来自 `role='hub'` 目录时，将白名单内的活跃 `role='project'` 子项目（严格排除 `reference` 只读仓与 `archived` 项目）及对应旧卡送入整理模型；
+  - 模型可在白名单内指定 `target_project_key` 将事实精准落库至子项目（非法/未登记 key 一律安全回退当前项目），自动留快照刷新子项目 `notes.md`，并在子项目开启 `repo` 模式时联动更新 `.pro-memory/`；
+  - 项目首次整理（`notes.md` 为空）时自动附带通用冷启动定位线索（≤2KB），0 额外 LLM 调用生成带 2～3 行定位的首版笔记与 `summary`。
 
 ## 4. LLM 整理协议与采集降噪（`internal/collector` + `internal/llm`）
 

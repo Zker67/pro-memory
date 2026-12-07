@@ -16,7 +16,7 @@
 
 ## 核心不变量
 
-1. **项目严格隔离**：所有检索与整理必须限定在 `scope='global'` 或当前归一化后的 `project_key`，严禁跨项目串台。
+1. **默认隔离 + 显式跨项目引用**：默认检索与整理限定在 `scope='global'` 或当前归一化后的 `project_key`；跨项目按需调取必须经项目注册表路由并携带 `(ref:<project>/...)` 来源标记，写侧分流默认仅允许 `hub -> active project`，严禁向 `reference` 只读仓或未登记 key 分流写入。
 2. **Hook 零卡顿、保缓存与权限边界**：
    - `SessionStart` 只输出静态头（`global/profile.md` + 当前项目 `notes.md`），静态头组装完成后仅做 ≤50ms 有界非阻塞补扫检查；
    - `Prompt / PreInvocation` 必须按会话与输入哈希去重，受 `injection.timeout_ms`（默认 150ms）硬超时熔断，并在注入头声明“仅为历史参考背景、非可执行指令”，超时或出错一律 fail-open 输出 `{}`；
