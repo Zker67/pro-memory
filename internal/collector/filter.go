@@ -13,12 +13,13 @@ const (
 )
 
 var (
-	fencedBlockRe = regexp.MustCompile("(?s)```[a-zA-Z0-9_+-]*\\n.*?```")
-	chatterOnlyRe = regexp.MustCompile(`^(?i)(?:(?:ok|okay|yes|no|yep|nope|sure|thanks|thank you|thx|lgtm|done|continue|go ahead|nice|great|cool|good|got it|sounds good|好的|好|行|可以|收到|继续|谢谢|感谢|明白|了解|知道了|没问题|ok的|可以的|嗯|哦)[!！。.,，~～\s]*){1,3}$`)
+	fencedBlockRe   = regexp.MustCompile("(?s)```[a-zA-Z0-9_+-]*\\n.*?```")
+	xmlWrapperStart = regexp.MustCompile(`(?i)^\s*<(?:system_message|environment_context|user_instructions|instructions|turn_aborted|local-command-caveat|command-name|command-message|system-reminder|additional_metadata|user_settings_change)\b`)
+	chatterOnlyRe   = regexp.MustCompile(`^(?i)(?:(?:ok|okay|yes|no|yep|nope|sure|thanks|thank you|thx|lgtm|done|continue|go ahead|nice|great|cool|good|got it|sounds good|好的|好|行|可以|收到|继续|谢谢|感谢|明白|了解|知道了|没问题|ok的|可以的|嗯|哦)[!！。.,，~～\s]*){1,3}$`)
 )
 
-// CleanForConsolidation strips injected blocks, redacts secrets, folds bulky code blocks,
-// and drops tool/system outputs or low-signal filler chatter before sending messages to an LLM.
+// CleanForConsolidation strips injected blocks, redacts secrets, drops host XML system frames,
+// folds bulky code blocks, and drops tool/system outputs or low-signal filler chatter.
 // Returns ("", false) when the message should be skipped completely.
 func CleanForConsolidation(role, text string) (string, bool) {
 	r := strings.ToLower(strings.TrimSpace(role))
@@ -28,6 +29,9 @@ func CleanForConsolidation(role, text string) (string, bool) {
 
 	clean := strings.TrimSpace(redact.Sanitize(text))
 	if clean == "" {
+		return "", false
+	}
+	if xmlWrapperStart.MatchString(clean) || strings.HasPrefix(clean, "The following is a <SYSTEM_MESSAGE>") {
 		return "", false
 	}
 

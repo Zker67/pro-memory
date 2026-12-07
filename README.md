@@ -31,8 +31,8 @@
 | --- | --- |
 | **多宿主 Hook 自动注入** | 原生支持 Claude Code、Codex、Antigravity、Gemini CLI；支持一键 `hooks install / uninstall / status`（改前自动 `.bak` 备份）。 |
 | **自动后台整理 + 防重入** | `Stop` Hook 内置冷却防抖（默认 5 分钟 / ≥6 条新消息）、`sync.lock` 防重入锁与无窗口异步派生；**未配置整理模型时 `<1ms` 静默短路跳过**。 |
-| **保缓存 & 防重读** | `SessionStart` 仅注入静态头；`Prompt/PreInvocation` 带相关性门槛、会话级 `fact_id` 去重且跳过静态笔记已有内容；注入块显式声明禁止重复手读 `.pro-memory/` 或 `.ai_memory/`。 |
-| **本地降噪省 Token** | 送进整理模型前自动过滤 `tool` 输出与寒暄短句、折叠长代码块为 `[code block omitted]`，并设静默期窗口避免半截收割进行中的对话。 |
+| **保缓存 & 防重读** | `SessionStart` 仅注入静态头；`Prompt/PreInvocation` 支持 `injection.prompt_recall` 一键开关、英文技术词优先 + 中文虚词剥离分词、相关性门槛与会话级 `fact_id` 去重；注入块显式声明禁止重复手读 `.pro-memory/` 或 `.ai_memory/`。 |
+| **本地降噪省 Token** | 送进整理模型前自动过滤宿主 XML 系统包装帧、`tool` 输出与寒暄短句、折叠长代码块为 `[code block omitted]`，并设静默期窗口避免半截收割进行中的对话。 |
 | **双采集源（开源友好）** | 自动检测本机 `Wake` (`wake.db`) 只读增量采集；无 Wake 环境自动使用 `Stop/SessionEnd` Hook 队列兜底。 |
 | **跨机随行模式 (`repo`)** | 项目根目录存在 `.pro-memory/` 时自动识别；另一台机器 `git pull` 后按 SHA-256 增量合并进本机 FTS5，无变化 `<1ms` 跳过。 |
 | **安全边界** | 写入前自动剥离注入块防递归放大，自动脱敏常见 API Key / Bearer / 私钥；凭据仅通过环境变量引用。 |

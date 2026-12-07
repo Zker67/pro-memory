@@ -97,6 +97,17 @@ func TestHookSessionStartPromptDedupAndAntiReread(t *testing.T) {
 	if !strings.Contains(string(outClaude), "hookSpecificOutput") || !strings.Contains(string(outClaude), "UserPromptSubmit") || !strings.Contains(string(outClaude), "CGO_ENABLED=0") {
 		t.Fatalf("unexpected claude output: %s", string(outClaude))
 	}
+
+	// 6) Turning off injection.prompt_recall cleanly disables per-prompt recall while keeping SessionStart intact
+	cfgOff := cfg
+	cfgOff.Injection.PromptRecall = false
+	outOff, err := Execute(home, cfgOff, HostClaude, EventPrompt, projDir, strings.NewReader(`{"session_id":"claude-2","cwd":`+mustJSON(projDir)+`,"prompt":"package Go releases"}`))
+	if err != nil {
+		t.Fatalf("prompt recall off err: %v", err)
+	}
+	if strings.TrimSpace(string(outOff)) != "{}" {
+		t.Fatalf("expected empty {} when prompt_recall=false, got: %s", string(outOff))
+	}
 }
 
 func TestStopHookShortCircuitsWithoutModelAndDebouncesWithModel(t *testing.T) {

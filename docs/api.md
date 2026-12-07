@@ -53,6 +53,8 @@
 
 - `SessionStart`：仅注入静态头，并携带防重读声明（`mode=repo|local, sha256=...`），保证 Prompt Cache 前缀稳定。
 - `Prompt / PreInvocation`：
+  - 受 `injection.prompt_recall`（默认 `true`）控制；设为 `false` 时仅保留 `SessionStart` 静态头、彻底关闭逐轮翻卡片；
+  - 检索分词按“英文/代码词优先 → 剥离中文口语虚词 → 2 字步长 1 滑窗”提取实词，避免长口语挤掉技术词或劈碎双字词；
   - 按 `session_id + sha256(prompt)` 去重，同一提问在多步工具循环中只跑一次；
   - 按 `injection.min_score`（默认 `2.2`）过滤低相关命中，跳过已存在于静态 `notes.md` 摘要中的内容，并记录 `inject_state.injected_fact_ids` 确保同一条记忆整场会话最多注入一次。
 - `Stop`：

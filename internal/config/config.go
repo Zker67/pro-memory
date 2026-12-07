@@ -63,10 +63,11 @@ type LimitsConfig struct {
 }
 
 type InjectionConfig struct {
-	TimeoutMS   int     `json:"timeout_ms"`
-	RecallLimit int     `json:"recall_limit"`
-	MinScore    float64 `json:"min_score"`
-	Enabled     bool    `json:"enabled"`
+	TimeoutMS    int     `json:"timeout_ms"`
+	RecallLimit  int     `json:"recall_limit"`
+	MinScore     float64 `json:"min_score"`
+	PromptRecall bool    `json:"prompt_recall"`
+	Enabled      bool    `json:"enabled"`
 }
 
 type SyncConfig struct {
@@ -99,10 +100,11 @@ func Default() Config {
 			SyncBatchMessages:     DefaultBatchSize,
 		},
 		Injection: InjectionConfig{
-			TimeoutMS:   DefaultInjectTimeoutMS,
-			RecallLimit: DefaultRecallLimit,
-			MinScore:    DefaultRecallMinScore,
-			Enabled:     true,
+			TimeoutMS:    DefaultInjectTimeoutMS,
+			RecallLimit:  DefaultRecallLimit,
+			MinScore:     DefaultRecallMinScore,
+			PromptRecall: true,
+			Enabled:      true,
 		},
 		Sync: SyncConfig{
 			AutoTrigger:      true,
@@ -408,6 +410,12 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid injection.min_score %q (expected float 0..20)", value)
 		}
 		c.Injection.MinScore = f
+	case "injection.prompt_recall":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid injection.prompt_recall %q (expected true|false)", value)
+		}
+		c.Injection.PromptRecall = b
 	case "injection.enabled":
 		b, err := strconv.ParseBool(value)
 		if err != nil {

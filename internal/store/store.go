@@ -780,8 +780,38 @@ func scanFacts(rows *sql.Rows) ([]Fact, error) {
 var stopWords = map[string]bool{
 	"the": true, "and": true, "for": true, "with": true, "that": true, "this": true,
 	"from": true, "have": true, "what": true, "how": true, "why": true, "can": true,
-	"you": true, "please": true, "帮我": true, "一下": true, "这个": true, "那个": true,
-	"怎么": true, "什么": true, "可以": true, "我们": true, "需要": true, "现在": true,
+	"you": true, "please": true, "ok": true, "okay": true, "yes": true, "no": true,
+	"are": true, "was": true, "were": true, "will": true, "would": true, "should": true,
+	"could": true, "about": true, "into": true, "just": true, "also": true, "then": true,
+	"than": true, "them": true, "they": true, "their": true, "there": true, "here": true,
+	"codeg": true, "session": true, "http": true, "https": true,
+}
+
+// Multi-character Chinese filler/function phrases stripped before slicing real content words.
+// Ordered longer-first so compound colloquial phrases split cleanly.
+var cjkStopPhrases = []string{
+	"我觉得", "我认为", "不知道", "有没有", "能不能", "是不是", "为什么", "怎么样", "什么时候",
+	"不好意思", "顺便问下", "帮我看下", "帮我看看", "看一下", "看下", "试一下",
+	"我们", "你们", "他们", "自己", "其实", "就是", "然后", "但是", "因为", "所以", "如果",
+	"还有", "以及", "或者", "已经", "可以", "需要", "应该", "比较", "一下", "怎么", "什么",
+	"哪里", "不是", "不会", "不要", "没有", "目前", "现在", "之前", "之后", "这个", "那个",
+	"这些", "那些", "这里", "那里", "还是", "而且", "不过", "比如", "大概", "可能", "好像",
+	"觉得", "知道", "明白", "希望", "想要", "打算", "准备", "开始", "继续", "完成", "做好",
+	"一下吧", "了吧", "吗呢", "的话", "之类的", "一样", "这么", "那么", "非常", "特别",
+	"帮我", "给我", "让我", "跟我", "好的", "可以的", "没问题", "谢谢", "收到", "稍等",
+}
+
+// Single-character Chinese particles/pronouns/connectors treated as split boundaries.
+var cjkSplitChars = map[rune]bool{
+	'的': true, '了': true, '吗': true, '呢': true, '吧': true, '啊': true, '呀': true, '嘛': true,
+	'哦': true, '嗯': true, '和': true, '与': true, '跟': true, '把': true, '被': true, '在': true,
+	'对': true, '从': true, '向': true, '给': true, '让': true, '就': true, '都': true, '也': true,
+	'还': true, '很': true, '太': true, '更': true, '最': true, '只': true, '才': true, '又': true,
+	'再': true, '要': true, '会': true, '能': true, '想': true, '看': true, '说': true, '做': true,
+	'用': true, '去': true, '来': true, '是': true, '有': true, '我': true, '你': true, '他': true,
+	'她': true, '它': true, '这': true, '那': true, '个': true, '些': true, '着': true, '过': true,
+	'得': true, '地': true, '而': true, '且': true, '或': true, '但': true, '却': true, '并': true,
+	'不': true, '没': true, '别': true, '挺': true,
 }
 
 func extractQueryTokens(query string) []string {
@@ -789,63 +819,107 @@ func extractQueryTokens(query string) []string {
 	if query == "" {
 		return nil
 	}
+
+	const maxTokens = 16
 	seen := make(map[string]bool)
-	var out []string
-	add := func(tok string) {
-		tok = strings.TrimSpace(strings.ToLower(tok))
-		if len([]rune(tok)) < 2 || stopWords[tok] || seen[tok] {
+	var techTokens []string
+	var cjkTokens []string
+
+	addTech := func(tok string) {
+		tok = strings.Trim(strings.ToLower(strings.TrimSpace(tok)), "._-")
+		if len(tok) < 2 || stopWords[tok] || isPureNumberOrBullet(tok) || seen[tok] {
 			return
 		}
 		seen[tok] = true
-		out = append(out, tok)
+		techTokens = append(techTokens, tok)
+	}
+	addCJK := func(tok string) {
+		tok = strings.TrimSpace(tok)
+		if len([]rune(tok)) < 2 || seen[tok] {
+			return
+		}
+		seen[tok] = true
+		cjkTokens = append(cjkTokens, tok)
 	}
 
+	// Pass 1: Extract ALL English/code/CLI/model/path identifiers first so Chinese chatter never crowds them out.
 	var asciiBuf []rune
-	var cjkBuf []rune
 	flushASCII := func() {
 		if len(asciiBuf) >= 2 {
-			add(string(asciiBuf))
+			addTech(string(asciiBuf))
 		}
 		asciiBuf = asciiBuf[:0]
 	}
-	flushCJK := func() {
-		n := len(cjkBuf)
-		if n >= 2 {
-			if n <= 4 {
-				add(string(cjkBuf))
-			} else {
-				// Emit overlapping 2-3 char segments for better Chinese phrase recall.
-				for i := 0; i < n-1 && len(out) < 12; i += 2 {
-					end := i + 3
-					if end > n {
-						end = n
-					}
-					if end-i >= 2 {
-						add(string(cjkBuf[i:end]))
-					}
-				}
-			}
-		}
-		cjkBuf = cjkBuf[:0]
-	}
-
 	for _, r := range query {
-		switch {
-		case unicode.Is(unicode.Han, r):
-			flushASCII()
-			cjkBuf = append(cjkBuf, r)
-		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.':
-			flushCJK()
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
 			asciiBuf = append(asciiBuf, r)
-		default:
+		} else {
 			flushASCII()
-			flushCJK()
 		}
 	}
 	flushASCII()
+
+	// Pass 2: Strip multi-char Chinese colloquial fillers, then split on particles/punctuation
+	// so real Chinese content words remain intact.
+	cjkInput := query
+	for _, phrase := range cjkStopPhrases {
+		if strings.Contains(cjkInput, phrase) {
+			cjkInput = strings.ReplaceAll(cjkInput, phrase, " ")
+		}
+	}
+
+	var seg []rune
+	flushCJK := func() {
+		n := len(seg)
+		if n >= 2 {
+			if n <= 4 {
+				addCJK(string(seg))
+			}
+			// Emit overlapping 2-char bigrams (stride 1) for 3+ char segments so 2-char nouns are never split across boundaries.
+			if n >= 3 {
+				for i := 0; i <= n-2 && len(cjkTokens) < maxTokens; i++ {
+					addCJK(string(seg[i : i+2]))
+				}
+			}
+		}
+		seg = seg[:0]
+	}
+
+	for _, r := range cjkInput {
+		if unicode.Is(unicode.Han, r) && !cjkSplitChars[r] {
+			seg = append(seg, r)
+		} else {
+			flushCJK()
+		}
+	}
 	flushCJK()
-	if len(out) > 12 {
-		out = out[:12]
+
+	// Merge: technical/English tokens always take priority, then clean Chinese content terms.
+	out := make([]string, 0, maxTokens)
+	out = append(out, techTokens...)
+	for _, tok := range cjkTokens {
+		if len(out) >= maxTokens {
+			break
+		}
+		out = append(out, tok)
+	}
+	if len(out) > maxTokens {
+		out = out[:maxTokens]
 	}
 	return out
+}
+
+func isPureNumberOrBullet(s string) bool {
+	hasLetter := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			hasLetter = true
+			break
+		}
+	}
+	// Keep 4-digit ports (e.g., 8080, 5432), drop short numbering/bullets like "1", "2.", "10".
+	if !hasLetter && len(s) < 4 {
+		return true
+	}
+	return false
 }

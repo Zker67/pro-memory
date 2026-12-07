@@ -209,3 +209,23 @@ func TestCrossMachineRepoSyncAndFingerprintDedup(t *testing.T) {
 		t.Fatalf("expected imported fact on Machine B, got %+v", hits)
 	}
 }
+
+func TestExtractQueryTokensColloquialChineseAndTechPriority(t *testing.T) {
+	// 1) English/model identifiers at the end of a long Chinese sentence must never be crowded out.
+	toks1 := extractQueryTokens("我们检查了信息一致性吗，还有我们pro-memory是怎么调用ai的，有地址和api-key和模型号可以配置吗 deepseek-v4.1-flash合适吗")
+	joined1 := " " + strings.Join(toks1, " ") + " "
+	for _, want := range []string{"pro-memory", "api-key", "deepseek-v4.1-flash", "信息", "一致", "配置"} {
+		if !strings.Contains(joined1, " "+want+" ") {
+			t.Fatalf("expected token %q in %v", want, toks1)
+		}
+	}
+
+	// 2) Two-character Chinese verbs/nouns must stay intact rather than split with particles.
+	toks2 := extractQueryTokens("OK，是需要提交推送分发的都")
+	joined2 := " " + strings.Join(toks2, " ") + " "
+	for _, want := range []string{"提交", "推送", "分发"} {
+		if !strings.Contains(joined2, " "+want+" ") {
+			t.Fatalf("expected clean 2-char token %q in %v", want, toks2)
+		}
+	}
+}

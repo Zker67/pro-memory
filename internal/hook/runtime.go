@@ -155,6 +155,9 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		return formatOutput(host, event, contextText)
 
 	case EventPrompt:
+		if !cfg.Injection.PromptRecall {
+			return []byte("{}"), nil
+		}
 		promptText := redact.StripInjected(payload.ResolvePrompt())
 		if len([]rune(strings.TrimSpace(promptText))) < 4 {
 			return []byte("{}"), nil
