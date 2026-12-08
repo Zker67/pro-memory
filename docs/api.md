@@ -105,5 +105,5 @@
   - **校准独立 `Noul` 精筛（取代 `how_many`）**：
     - 候选池 ≤ 24 时，单次 HTTP 请求并行发送 `needs_memory`（`noul`）+ 每条候选独立 `fit::Mxx`（`noul`），按 `recall.min_noul`（默认 `0.55`）过滤并降序截取；
     - 候选池 > 24 时，Pass 1 用 `needs_memory` + `rank`（`choice`，`criteria` 为 `null`）粗排，剩余 `ctx` 预算充足（≥250ms）时 Pass 2 对 Top-K 短名单发并行 `fit::Mxx` 精复核；预算紧张或 Pass 2 失败时自动退化为 Pass 1 相对概率截断；跨项目路由 `routeProjectsWithJev` 采用同等两档机制；
-  - **熔断、降级与可观测性**：受 `recall.timeout_ms`（默认 `1500ms`，Hook 跨项目路由追加 `+800ms` Keep-Alive 复用余量）超时限制；若未配 Key、网络超时或返回错误且 `recall.fallback_local=true`（默认），自动无缝降级为 `local` 模式；可通过 `pro-memory search --explain <query>` 查看路由来源、候选池构成、策略、逐条得分与延迟。
+  - **熔断、降级与可观测性**：受 `recall.timeout_ms`（默认 `2000ms`，Hook 跨项目路由追加 `+800ms` Keep-Alive 复用余量）超时限制；若未配 Key、网络超时或返回错误且 `recall.fallback_local=true`（默认），自动无缝降级为 `local` 模式；可通过 `pro-memory search --explain <query>` 查看路由来源、候选池构成、策略、逐条得分与延迟。
 

@@ -165,7 +165,7 @@ func InstallAtHome(home, host, binPath string, dryRun bool) (string, error) {
 				{"type": "command", "command": cmdBin + " hook --host antigravity --event session-start", "timeout": 2},
 			},
 			"PreInvocation": []map[string]any{
-				{"type": "command", "command": cmdBin + " hook --host antigravity --event prompt", "timeout": 3},
+				{"type": "command", "command": cmdBin + " hook --host antigravity --event prompt", "timeout": 4},
 			},
 			"Stop": []map[string]any{
 				{"type": "command", "command": cmdBin + " hook --host antigravity --event stop", "timeout": 2},
@@ -183,7 +183,7 @@ func InstallAtHome(home, host, binPath string, dryRun bool) (string, error) {
 		upsertGroupedHook(hooksObj, "UserPromptSubmit", map[string]any{
 			"matcher": "",
 			"hooks": []map[string]any{
-				{"type": "command", "command": cmdBin + " hook --host claude --event prompt", "timeout": 3},
+				{"type": "command", "command": cmdBin + " hook --host claude --event prompt", "timeout": 4},
 			},
 		})
 		upsertGroupedHook(hooksObj, "Stop", map[string]any{
@@ -205,7 +205,7 @@ func InstallAtHome(home, host, binPath string, dryRun bool) (string, error) {
 		})
 		upsertGroupedHook(target, "UserPromptSubmit", map[string]any{
 			"hooks": []map[string]any{
-				{"type": "command", "command": cmdBin + " hook --host codex --event prompt", "timeout": 3},
+				{"type": "command", "command": cmdBin + " hook --host codex --event prompt", "timeout": 4},
 			},
 		})
 		upsertGroupedHook(target, "Stop", map[string]any{
@@ -246,7 +246,7 @@ func InstallAtHome(home, host, binPath string, dryRun bool) (string, error) {
 		})
 		upsertGroupedHook(hooksObj, "beforeSubmitPrompt", map[string]any{
 			"command": cmdBin + " hook --host cursor --event prompt",
-			"timeout": 3,
+			"timeout": 4,
 		})
 		upsertGroupedHook(hooksObj, "postToolUse", map[string]any{
 			"command": cmdBin + " hook --host cursor --event tool-result",
@@ -270,7 +270,7 @@ func InstallAtHome(home, host, binPath string, dryRun bool) (string, error) {
 		})
 		upsertGroupedHook(root, "UserPromptSubmit", map[string]any{
 			"hooks": []map[string]any{
-				{"type": "command", "command": cmdBin + " hook --host factory --event prompt", "timeout": 3},
+				{"type": "command", "command": cmdBin + " hook --host factory --event prompt", "timeout": 4},
 			},
 		})
 		upsertGroupedHook(root, "Stop", map[string]any{
