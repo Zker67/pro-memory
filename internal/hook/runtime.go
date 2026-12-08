@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -65,6 +66,7 @@ type IncomingPayload struct {
 	LastUserInput       string   `json:"lastUserInput"`
 	HookEventName       string   `json:"hookEventName"`
 	EventName           string   `json:"hook_event_name"`
+	ToolName            string   `json:"tool_name"`
 }
 
 func (p IncomingPayload) ResolveCWD(fallback string) string {
@@ -133,9 +135,12 @@ func failOpenOutput(host, event string) []byte {
 // Execute runs a single hook invocation with a hard millisecond deadline.
 // On timeout or error it always fails open so it never stalls or blocks the user's session.
 func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string, stdin io.Reader) ([]byte, error) {
+	startedAt := time.Now()
 	needPromptCapture := event == EventPrompt && cfg.Collector.Mode != "wake"
 	if !cfg.Injection.Enabled && event != EventStop && !needPromptCapture {
-		return failOpenOutput(host, event), nil
+		out := failOpenOutput(host, event)
+		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, nil, 0, IncomingPayload{}, out)
+		return out, nil
 	}
 
 	raw, _ := io.ReadAll(io.LimitReader(stdin, 256<<10))
@@ -148,8 +153,9 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 	if timeout <= 0 {
 		timeout = 150 * time.Millisecond
 	}
-	// Stop runs post-turn (host timeout 2s); give it a 1s floor so SQLite + detached spawn never drop under heavy CPU load.
-	if event == EventStop && timeout < 1000*time.Millisecond {
+	// SessionStart, ToolResult, and Stop run with 2s+ outer host timeouts; give them a 1s floor
+	// so Windows process startup + SQLite WAL open never fail-open under the 150ms local-recall default.
+	if (event == EventSessionStart || event == EventToolResult || event == EventStop) && timeout < 1000*time.Millisecond {
 		timeout = 1000 * time.Millisecond
 	}
 	// When decision-model recall (e.g. Jev) is enabled for Prompt events, allow cold TLS + inference budget
@@ -178,8 +184,11 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 	}()
 
 	var out []byte
+	var innerErr error
+	timedOut := false
 	select {
 	case r := <-ch:
+		innerErr = r.err
 		if r.err != nil || len(r.out) == 0 {
 			out = failOpenOutput(host, event)
 		} else {
@@ -187,12 +196,60 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 		}
 	case <-ctx.Done():
 		// Hard circuit breaker: fail open immediately.
-		return failOpenOutput(host, event), nil
+		timedOut = true
+		out = failOpenOutput(host, event)
+		maybeWriteHookTrace(homeDir, host, event, timeout, startedAt, timedOut, ctx.Err(), len(raw), payload, out)
+		return out, nil
 	}
 	if event == EventSessionStart {
 		runBoundedCatchup(homeDir, cfg, catchupBudget)
 	}
+	maybeWriteHookTrace(homeDir, host, event, timeout, startedAt, timedOut, innerErr, len(raw), payload, out)
 	return out, nil
+}
+
+func maybeWriteHookTrace(homeDir, host, event string, timeout time.Duration, startedAt time.Time, timedOut bool, err error, stdinLen int, payload IncomingPayload, out []byte) {
+	if homeDir == "" {
+		return
+	}
+	if os.Getenv("PRO_MEMORY_HOOK_TRACE") != "1" {
+		if _, statErr := os.Stat(filepath.Join(homeDir, "hook-trace.enabled")); statErr != nil {
+			return
+		}
+	}
+	entry := map[string]any{
+		"ts":                     time.Now().Format(time.RFC3339Nano),
+		"host":                   host,
+		"event":                  event,
+		"elapsed_ms":             time.Since(startedAt).Milliseconds(),
+		"timeout_ms":             timeout.Milliseconds(),
+		"timed_out":              timedOut,
+		"stdin_len":              stdinLen,
+		"hook_event_name":        payload.EventName,
+		"hookEventName":          payload.HookEventName,
+		"session_id":             payload.SessionID,
+		"conversation_id":        payload.ConversationIDSnake,
+		"conversationId":         payload.ConversationID,
+		"generation_id":          payload.GenerationID,
+		"tool_name":              payload.ToolName,
+		"cwd":                    payload.CWD,
+		"workspace_roots":        payload.WorkspaceRoots,
+		"out_len":                len(out),
+		"has_additional_context": strings.Contains(string(out), "additional_context") || strings.Contains(string(out), "additionalContext"),
+	}
+	if err != nil {
+		entry["error"] = err.Error()
+	}
+	line, mErr := json.Marshal(entry)
+	if mErr != nil {
+		return
+	}
+	f, openErr := os.OpenFile(filepath.Join(homeDir, "hook-trace.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if openErr != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(line, '\n'))
 }
 
 func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, event, fallbackCWD string, payload IncomingPayload) ([]byte, error) {

@@ -1081,12 +1081,25 @@ func (s *Store) ClaimPendingDelivery(ctx context.Context, sessionID, generationI
 	now := time.Now().Unix()
 	_, _ = conn.ExecContext(ctx, `DELETE FROM pending_deliveries WHERE expires_at <= ?`, now)
 
+	matchedGen := generationID
 	var factCSV, contextText string
 	err = conn.QueryRowContext(ctx, `
 		SELECT fact_ids, context_text
 		FROM pending_deliveries
 		WHERE session_id = ? AND generation_id = ? AND expires_at > ?
 	`, sessionID, generationID, now).Scan(&factCSV, &contextText)
+	if errors.Is(err, sql.ErrNoRows) && generationID == sessionID {
+		// Cursor's postToolUse / postToolUseFailure payloads populate generation_id with conversation_id
+		// rather than the per-turn UUID sent in beforeSubmitPrompt. Fall back atomically to the latest
+		// staged delivery for the same conversation_id inside this BEGIN IMMEDIATE transaction.
+		err = conn.QueryRowContext(ctx, `
+			SELECT generation_id, fact_ids, context_text
+			FROM pending_deliveries
+			WHERE session_id = ? AND expires_at > ?
+			ORDER BY created_at DESC, rowid DESC
+			LIMIT 1
+		`, sessionID, now).Scan(&matchedGen, &factCSV, &contextText)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		if _, cErr := conn.ExecContext(ctx, `COMMIT`); cErr == nil {
 			committed = true
@@ -1097,7 +1110,7 @@ func (s *Store) ClaimPendingDelivery(ctx context.Context, sessionID, generationI
 		return "", false, err
 	}
 
-	res, err := conn.ExecContext(ctx, `DELETE FROM pending_deliveries WHERE session_id = ? AND generation_id = ?`, sessionID, generationID)
+	res, err := conn.ExecContext(ctx, `DELETE FROM pending_deliveries WHERE session_id = ? AND generation_id = ?`, sessionID, matchedGen)
 	if err != nil {
 		return "", false, err
 	}
@@ -1157,7 +1170,7 @@ func (s *Store) ClearPendingDelivery(sessionID, generationID string) error {
 	if sessionID == "" {
 		return nil
 	}
-	if generationID != "" {
+	if generationID != "" && generationID != sessionID {
 		_, err := s.db.Exec(`DELETE FROM pending_deliveries WHERE session_id = ? AND generation_id = ?`, sessionID, generationID)
 		return err
 	}

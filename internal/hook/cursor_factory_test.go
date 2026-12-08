@@ -602,3 +602,95 @@ func TestCursorSameGenerationMultiplePromptsMergePendingDeliveries(t *testing.T)
 		t.Fatalf("expected both %s and %s recorded as injected after atomic claim, got %+v", f1.ID, f2.ID, injected)
 	}
 }
+
+func TestCursorPostToolUseConversationIDGenerationFallback(t *testing.T) {
+	home := t.TempDir()
+	projDir := filepath.Join(t.TempDir(), "cursor-gen-fallback")
+	_ = os.MkdirAll(projDir, 0o755)
+	cfg := config.Default()
+	cfg.Collector.Mode = "hook"
+	cfg.Sync.AutoTrigger = false
+	cfg.Injection.MinScore = 1.0
+
+	st, err := store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	proj := project.Resolve(projDir)
+	_ = st.UpsertProject(proj)
+	f1, _ := st.AddFact(store.Fact{
+		Scope:      store.ScopeProject,
+		ProjectKey: proj.Key,
+		Category:   "decision",
+		Content:    "Always build with CGO_ENABLED=0 for Windows release binaries",
+		Tags:       "build,windows",
+	})
+	_ = st.Close()
+
+	// beforeSubmitPrompt receives a per-turn UUID as generation_id.
+	promptIn, _ := json.Marshal(map[string]any{
+		"conversation_id": "cur-conv-1",
+		"generation_id":   "turn-uuid-abc",
+		"workspace_roots": []string{projDir},
+		"prompt":          "Check CGO_ENABLED Windows release build flags",
+	})
+	outPrompt, err := Execute(home, cfg, HostCursor, EventPrompt, projDir, strings.NewReader(string(promptIn)))
+	if err != nil {
+		t.Fatalf("beforeSubmitPrompt err: %v", err)
+	}
+	if strings.TrimSpace(string(outPrompt)) != `{"continue":true}` {
+		t.Fatalf("expected continue:true, got %s", string(outPrompt))
+	}
+
+	// Another session must NOT claim cur-conv-1's staged card.
+	otherTool, _ := json.Marshal(map[string]any{
+		"conversation_id": "cur-conv-2",
+		"generation_id":   "cur-conv-2",
+		"workspace_roots": []string{projDir},
+		"tool_name":       "Shell",
+	})
+	if outOther, _ := Execute(home, cfg, HostCursor, EventToolResult, projDir, strings.NewReader(string(otherTool))); strings.Contains(string(outOther), "CGO_ENABLED=0") {
+		t.Fatalf("other session must not claim cur-conv-1 card: %s", string(outOther))
+	}
+
+	// Parallel postToolUse hooks receive generation_id == conversation_id (real Cursor behavior).
+	toolPayload, _ := json.Marshal(map[string]any{
+		"conversation_id": "cur-conv-1",
+		"generation_id":   "cur-conv-1",
+		"workspace_roots": []string{projDir},
+		"tool_name":       "Shell",
+	})
+	const workers = 4
+	results := make([][]byte, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			out, _ := Execute(home, cfg, HostCursor, EventToolResult, projDir, strings.NewReader(string(toolPayload)))
+			results[idx] = out
+		}(i)
+	}
+	wg.Wait()
+
+	delivered := 0
+	for _, out := range results {
+		if strings.Contains(string(out), "CGO_ENABLED=0") {
+			delivered++
+		}
+	}
+	if delivered != 1 {
+		t.Fatalf("expected exactly 1 atomic delivery across %d parallel tool calls, got %d", workers, delivered)
+	}
+
+	st, _ = store.Open(home, config.StateDBPath(home))
+	injected := st.GetInjectedFactIDs("cur-conv-1")
+	pending, _ := st.PendingDeliveryCount()
+	st.Close()
+	if !injected[f1.ID] {
+		t.Fatalf("expected %s recorded in inject_state after fallback claim, got %+v", f1.ID, injected)
+	}
+	if pending != 0 {
+		t.Fatalf("expected 0 pending deliveries left, got %d", pending)
+	}
+}
