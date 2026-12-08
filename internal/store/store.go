@@ -1160,6 +1160,61 @@ func (s *Store) ClaimPendingDelivery(ctx context.Context, sessionID, generationI
 	return contextText, true, nil
 }
 
+// ClaimSessionHeaderDelivery atomically marks inject_state.session_started = 1 for sessionID inside a
+// BEGIN IMMEDIATE transaction, returning true at most once per session so parallel tool hooks cannot
+// deliver fallback static session headers more than once.
+func (s *Store) ClaimSessionHeaderDelivery(ctx context.Context, sessionID string) (bool, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	var started int
+	err = conn.QueryRowContext(ctx, `SELECT session_started FROM inject_state WHERE session_id = ?`, sessionID).Scan(&started)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if err == nil && started != 0 {
+		if _, cErr := conn.ExecContext(ctx, `COMMIT`); cErr == nil {
+			committed = true
+		}
+		return false, nil
+	}
+
+	now := time.Now().Unix()
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO inject_state(session_id, last_prompt_hash, injected_fact_ids, session_started, updated_at)
+		VALUES (?, '', '', 1, ?)
+		ON CONFLICT(session_id) DO UPDATE SET session_started = 1, updated_at = excluded.updated_at
+	`, sessionID, now); err != nil {
+		return false, err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return false, err
+	}
+	committed = true
+	return true, nil
+}
+
 // ClearPendingDelivery deletes undelivered staged cards for a turn (or whole session if generationID is empty)
 // without marking their fact IDs as injected, so undelivered facts remain eligible in future turns.
 func (s *Store) ClearPendingDelivery(sessionID, generationID string) error {

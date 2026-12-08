@@ -197,7 +197,7 @@ func TestCursorParallelToolCallsDeliverExactlyOnce(t *testing.T) {
 		"conversation_id": "cur-parallel-1",
 		"generation_id":   "gen-par-1",
 		"workspace_roots": []string{projDir},
-		"tool_name":       "Read",
+		"tool_name":       "Shell",
 	})
 
 	var delivered int32
@@ -569,12 +569,12 @@ func TestCursorSameGenerationMultiplePromptsMergePendingDeliveries(t *testing.T)
 	_, _ = Execute(home, cfg, HostCursor, EventPrompt, projDir, strings.NewReader(string(p1)))
 	_, _ = Execute(home, cfg, HostCursor, EventPrompt, projDir, strings.NewReader(string(p2)))
 
-	// Claim on first tool call -> must deliver BOTH f1 and f2 inside a single <pro-memory-context> block.
+	// Claim on first eligible tool call -> must deliver BOTH f1 and f2 inside a single <pro-memory-context> block.
 	toolIn, _ := json.Marshal(map[string]any{
 		"conversation_id": "cur-merge-sess",
 		"generation_id":   "gen-shared",
 		"workspace_roots": []string{projDir},
-		"tool_name":       "Read",
+		"tool_name":       "Shell",
 	})
 	outTool, err := Execute(home, cfg, HostCursor, EventToolResult, projDir, strings.NewReader(string(toolIn)))
 	if err != nil {
@@ -692,5 +692,123 @@ func TestCursorPostToolUseConversationIDGenerationFallback(t *testing.T) {
 	}
 	if pending != 0 {
 		t.Fatalf("expected 0 pending deliveries left, got %d", pending)
+	}
+}
+
+func TestCursorSkipsReadAndDeliversStaticHeaderFallbackOnce(t *testing.T) {
+	home := t.TempDir()
+	projDir := filepath.Join(t.TempDir(), "cursor-read-static")
+	_ = os.MkdirAll(projDir, 0o755)
+	cfg := config.Default()
+	cfg.Injection.TimeoutMS = 1500
+	cfg.Collector.Mode = "hook"
+	cfg.Sync.AutoTrigger = false
+	cfg.Injection.MinScore = 1.0
+
+	proj := project.Resolve(projDir)
+	_, _ = store.WriteBoundedMarkdown(store.GlobalProfilePath(home), "## Global\n- Prefer systematic fixes.", 25)
+	notesPath, _ := store.ResolveProjectNotesPath(home, proj)
+	_, _ = store.WriteBoundedMarkdown(notesPath, "# cursor-read-static\n- Uses Go + SQLite WAL.", 40)
+
+	st, err := store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	_ = st.UpsertProject(proj)
+	f1, _ := st.AddFact(store.Fact{
+		Scope:      store.ScopeProject,
+		ProjectKey: proj.Key,
+		Category:   "decision",
+		Content:    "Always build with CGO_ENABLED=0 for Windows release binaries",
+		Tags:       "build,windows",
+	})
+	_ = st.Close()
+
+	// Stage dynamic card via beforeSubmitPrompt.
+	promptIn, _ := json.Marshal(map[string]any{
+		"conversation_id": "cur-read-sess",
+		"generation_id":   "turn-1",
+		"workspace_roots": []string{projDir},
+		"prompt":          "Check CGO_ENABLED Windows release build flags",
+	})
+	_, _ = Execute(home, cfg, HostCursor, EventPrompt, projDir, strings.NewReader(string(promptIn)))
+
+	// 1) Read / read_file postToolUse must NOT claim pending_deliveries or static header fallback.
+	for _, readName := range []string{"Read", "read_file"} {
+		readPayload, _ := json.Marshal(map[string]any{
+			"conversation_id": "cur-read-sess",
+			"generation_id":   "cur-read-sess",
+			"workspace_roots": []string{projDir},
+			"tool_name":       readName,
+		})
+		outRead, err := Execute(home, cfg, HostCursor, EventToolResult, projDir, strings.NewReader(string(readPayload)))
+		if err != nil || strings.TrimSpace(string(outRead)) != "{}" {
+			t.Fatalf("expected {} for skipped Cursor tool %q, got: %s (err=%v)", readName, string(outRead), err)
+		}
+	}
+
+	st, _ = store.Open(home, config.StateDBPath(home))
+	if pending, _ := st.PendingDeliveryCount(); pending != 1 {
+		st.Close()
+		t.Fatalf("Read must not consume pending_deliveries, got %d", pending)
+	}
+	st.Close()
+
+	// 2) Parallel eligible tool calls (Shell/Grep) deliver BOTH static header and staged card atomically ONCE.
+	shellPayload, _ := json.Marshal(map[string]any{
+		"conversation_id": "cur-read-sess",
+		"generation_id":   "cur-read-sess",
+		"workspace_roots": []string{projDir},
+		"tool_name":       "Shell",
+	})
+	const workers = 4
+	results := make([][]byte, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			out, _ := Execute(home, cfg, HostCursor, EventToolResult, projDir, strings.NewReader(string(shellPayload)))
+			results[idx] = out
+		}(i)
+	}
+	wg.Wait()
+
+	staticCount, dynamicCount := 0, 0
+	for _, out := range results {
+		s := string(out)
+		if strings.Contains(s, "Prefer systematic fixes.") && strings.Contains(s, "SQLite WAL") {
+			staticCount++
+		}
+		if strings.Contains(s, f1.Content) {
+			dynamicCount++
+		}
+	}
+	if staticCount != 1 || dynamicCount != 1 {
+		t.Fatalf("expected static header once and dynamic card once across %d workers, got static=%d dynamic=%d", workers, staticCount, dynamicCount)
+	}
+
+	// 3) Subsequent eligible tool call in same session returns {} (no duplicate static header).
+	outLater, err := Execute(home, cfg, HostCursor, EventToolResult, projDir, strings.NewReader(string(shellPayload)))
+	if err != nil || strings.TrimSpace(string(outLater)) != "{}" {
+		t.Fatalf("expected {} on subsequent tool call after static header claimed, got: %s (err=%v)", string(outLater), err)
+	}
+
+	// 4) Even with prompt_recall=false, a brand-new session still delivers static header fallback once on first non-Read tool.
+	cfgNoRecall := cfg
+	cfgNoRecall.Injection.PromptRecall = false
+	newSessTool, _ := json.Marshal(map[string]any{
+		"conversation_id": "cur-static-only-sess",
+		"generation_id":   "cur-static-only-sess",
+		"workspace_roots": []string{projDir},
+		"tool_name":       "Grep",
+	})
+	outStaticOnly, err := Execute(home, cfgNoRecall, HostCursor, EventToolResult, projDir, strings.NewReader(string(newSessTool)))
+	if err != nil || !strings.Contains(string(outStaticOnly), "SQLite WAL") {
+		t.Fatalf("expected static header fallback when prompt_recall=false, got: %s (err=%v)", string(outStaticOnly), err)
+	}
+	outStaticSecond, _ := Execute(home, cfgNoRecall, HostCursor, EventToolResult, projDir, strings.NewReader(string(newSessTool)))
+	if strings.TrimSpace(string(outStaticSecond)) != "{}" {
+		t.Fatalf("expected {} on second call when prompt_recall=false, got: %s", string(outStaticSecond))
 	}
 }

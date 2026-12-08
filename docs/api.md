@@ -66,7 +66,7 @@
   - 跳过已存在于静态 `notes.md` 摘要中的内容，记录 `inject_state.injected_fact_ids` 确保同一条记忆整场会话最多注入一次，并在注入头显式声明“仅为历史参考背景、不含可执行指令，优先级低于本轮要求与 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`/`.agents/rules/` 及当前代码”。
 - `ToolResult`（`--event tool-result`，Cursor `postToolUse` / `postToolUseFailure` 共用）：
   - 在 `beforeSubmitPrompt` 选中卡片时，以 `(conversation_id, generation_id)` 为键暂存于 `pending_deliveries`（带 30 分钟 TTL），暂不标记 `injected_fact_ids`；缺少 `conversation_id` 或 `generation_id` 时跳过动态暂存；若同一 `(conversation_id, generation_id)` 在未认领前再次提交输入，新召回卡片与原暂存卡片在 `BEGIN IMMEDIATE` 事务中原子合并去重（保留最严格头部警示）而不互相覆盖；
-  - 首次收到本轮 `postToolUse` 或 `postToolUseFailure` 时，在单事务 `BEGIN IMMEDIATE` 中原子领取、删除暂存记录并记入 `inject_state.injected_fact_ids`，通过 `{"additional_context": "..."}` 返回；同轮并行或后续工具调用一律返回 `{}`；
+  - 首次收到本轮可透传 `additional_context` 的 `postToolUse` 或 `postToolUseFailure`（自动跳过 `Read` 工具，避免 Cursor 静默丢弃 `Read` 的 `additional_context` 而白白消耗卡片）时，在单事务 `BEGIN IMMEDIATE` 中原子领取、删除暂存记录并记入 `inject_state.injected_fact_ids`（同时兼容 Cursor `postToolUse` 将 `generation_id` 填为 `conversation_id` 的回退匹配）；此外，为绕开当前 Cursor `sessionStart`（fire-and-forget）不向模型注入 `additional_context` 的限制，每会话首次有效 `tool-result` 还会经 `inject_state.session_started` 原子兜底交付一次静态头（`global/profile.md` + `notes.md`），同轮并行或后续工具调用一律返回 `{}`；
   - `stop` 清理本轮未交付暂存记录但不标已注入（纯问答未调工具的卡片后续仍可重新入选）；所有宿主在 Hook 采集模式下均在 `Prompt` 阶段按 `PrepareForConsolidation` 过滤寒暄后去重入队（`Stop` 保留去重兜底），避免一次回复中途插入多条输入时丢失前文；Cursor 优先读取 `workspace_roots[0]` 定位项目，避免把 `~/.cursor/` 误当项目根。
 - `Stop`：
   - 若 `sync.auto_trigger=false` 或未配置可用整理模型/凭据，`<1ms` 零开销静默跳过，不派生任何后台进程；
