@@ -149,6 +149,10 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 		if maxAgeSec > 0 && msgSec > 0 && nowSec-msgSec > maxAgeSec {
 			continue
 		}
+		// Skip ephemeral scratch/chat-session directories while advancing watermark so they never pollute the registry.
+		if project.IsEphemeralPath(projPath) {
+			continue
+		}
 		if sessKey != "" && filePath != "" {
 			meta, ok := sessionMeta[sessKey]
 			if !ok {

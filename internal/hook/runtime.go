@@ -273,7 +273,7 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		generationID := payload.ResolveGenerationID()
 
 		_, okCapture := collector.PrepareForConsolidation("user", promptText)
-		shouldCaptureAtSubmit := cfg.Collector.Mode != "wake" && okCapture
+		shouldCaptureAtSubmit := cfg.Collector.Mode != "wake" && okCapture && !project.IsEphemeralPath(proj.Root)
 		canRecall := cfg.Injection.Enabled && cfg.Injection.PromptRecall && !shouldSkipPromptRecall(promptText)
 		if host == HostCursor && (sessionID == "" || generationID == "") {
 			// Cursor deferred delivery is strictly scoped to (conversation_id, generation_id); skip dynamic staging if missing.
@@ -604,6 +604,9 @@ func maybeSpawnCatchupSync(homeDir string, cfg config.Config) {
 	if withinWindow(st, LastSyncWatermarkKey, now, cfg.Sync.CooldownSeconds) {
 		return
 	}
+	if withinWindow(st, syncer.LastSyncErrorAtKey, now, cfg.Sync.CooldownSeconds) {
+		return
+	}
 
 	var maturePending int64
 	wake := collector.NewWakeAdapter(cfg.Collector)
@@ -680,7 +683,7 @@ func shouldSkipCursorToolDelivery(toolName string) bool {
 
 var (
 	attachmentPlaceholderRe = regexp.MustCompile(`(?i)\[(?:image|img|file|attachment|screenshot|audio|video)(?:\s*#?\d+)?\]`)
-	shortChoiceReplyRe      = regexp.MustCompile(`^(?:按)?(?:第?\s*[1-9一二三四五]\s*(?:种|个|条|项)|方案\s*[1-9a-dA-D一二三四五])(?:改|做|来|吧|执行)?$`)
+	shortChoiceReplyRe      = regexp.MustCompile(`^(?:(?:好的|可以|行|ok|okay|嗯))?(?:(?:按|选|照)(?:第?[1-9一二三四五](?:种|个|条|项)|方案[1-9a-d一二三四五]|(?:你|您)的?(?:建议|方案|思路|说的)|这(?:个|套)?(?:方案|建议)?)|就这么|直接)(?:直接)?(?:动手|开始)?(?:改|做|来|办|干|执行|实施|推进|落地)?(?:吧|就行|就好|即可)?$`)
 )
 
 // lowSignalShortPrompts captures high-frequency conversational acks/continuations (observed in real Wake logs)

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -847,4 +849,81 @@ func dedupeNonEmptyStrings(items []string) []string {
 		out = append(out, t)
 	}
 	return out
+}
+
+// PruneAction describes one registry hygiene operation performed (or previewed) by PruneProjects.
+type PruneAction struct {
+	ProjectKey  string `json:"project_key"`
+	Name        string `json:"name"`
+	Root        string `json:"root"`
+	Reason      string `json:"reason"` // ephemeral | missing_root
+	Action      string `json:"action"` // remove | archive
+	ActiveFacts int64  `json:"active_facts"`
+}
+
+// PruneProjects removes ephemeral scratch/chat-session projects and cleans up missing-root entries
+// (archiving missing-root projects that still hold active facts instead of deleting user knowledge).
+func (s *Store) PruneProjects(dryRun bool) ([]PruneAction, error) {
+	records, err := s.ListProjectRecords("all", "all")
+	if err != nil {
+		return nil, err
+	}
+	var actions []PruneAction
+	now := time.Now().Unix()
+	for _, rec := range records {
+		isEphemeral := project.IsEphemeralPath(rec.Root)
+		missingRoot := false
+		if !isEphemeral && strings.TrimSpace(rec.Root) != "" {
+			if _, statErr := os.Stat(rec.Root); errors.Is(statErr, os.ErrNotExist) {
+				missingRoot = true
+			}
+		}
+		if !isEphemeral && !missingRoot {
+			continue
+		}
+
+		act := PruneAction{
+			ProjectKey:  rec.Key,
+			Name:        rec.Name,
+			Root:        rec.Root,
+			ActiveFacts: rec.ActiveFacts,
+		}
+		if isEphemeral {
+			act.Reason = "ephemeral"
+			act.Action = "remove"
+		} else {
+			act.Reason = "missing_root"
+			if rec.ActiveFacts == 0 {
+				act.Action = "remove"
+			} else {
+				if rec.Status == project.StatusArchived {
+					continue
+				}
+				act.Action = "archive"
+			}
+		}
+		actions = append(actions, act)
+		if dryRun {
+			continue
+		}
+		if act.Action == "remove" {
+			if _, err := s.db.Exec(`DELETE FROM facts WHERE scope = 'project' AND project_key = ?`, rec.Key); err != nil {
+				return actions, err
+			}
+			if _, err := s.db.Exec(`UPDATE capture_queue SET processed = 1 WHERE processed = 0 AND project_key = ?`, rec.Key); err != nil {
+				return actions, err
+			}
+			if _, err := s.db.Exec(`DELETE FROM projects WHERE project_key = ?`, rec.Key); err != nil {
+				return actions, err
+			}
+			if s.homeDir != "" {
+				_ = os.RemoveAll(filepath.Dir(ProjectNotesPath(s.homeDir, rec.Key)))
+			}
+		} else if act.Action == "archive" {
+			if _, err := s.db.Exec(`UPDATE projects SET status = ?, updated_at = ? WHERE project_key = ?`, project.StatusArchived, now, rec.Key); err != nil {
+				return actions, err
+			}
+		}
+	}
+	return actions, nil
 }

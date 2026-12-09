@@ -14,6 +14,8 @@ import (
 const (
 	DefaultGlobalMaxLines    = 25
 	DefaultProjectMaxLines   = 40
+	DefaultGlobalMaxBytes    = 2400
+	DefaultProjectMaxBytes   = 4096
 	DefaultInjectTimeoutMS   = 150
 	DefaultRecallLimit       = 3
 	DefaultRecallMinScore    = 2.2
@@ -86,6 +88,8 @@ type localCredentials struct {
 type LimitsConfig struct {
 	GlobalProfileMaxLines int `json:"global_profile_max_lines"`
 	ProjectNotesMaxLines  int `json:"project_notes_max_lines"`
+	GlobalProfileMaxBytes int `json:"global_profile_max_bytes"`
+	ProjectNotesMaxBytes  int `json:"project_notes_max_bytes"`
 	SyncBatchMessages     int `json:"sync_batch_messages"`
 }
 
@@ -145,6 +149,8 @@ func Default() Config {
 		Limits: LimitsConfig{
 			GlobalProfileMaxLines: DefaultGlobalMaxLines,
 			ProjectNotesMaxLines:  DefaultProjectMaxLines,
+			GlobalProfileMaxBytes: DefaultGlobalMaxBytes,
+			ProjectNotesMaxBytes:  DefaultProjectMaxBytes,
 			SyncBatchMessages:     DefaultBatchSize,
 		},
 		Injection: InjectionConfig{
@@ -314,6 +320,12 @@ func (c *Config) Normalize() {
 	}
 	if c.Limits.ProjectNotesMaxLines <= 0 {
 		c.Limits.ProjectNotesMaxLines = DefaultProjectMaxLines
+	}
+	if c.Limits.GlobalProfileMaxBytes <= 0 {
+		c.Limits.GlobalProfileMaxBytes = DefaultGlobalMaxBytes
+	}
+	if c.Limits.ProjectNotesMaxBytes <= 0 {
+		c.Limits.ProjectNotesMaxBytes = DefaultProjectMaxBytes
 	}
 	if c.Limits.SyncBatchMessages <= 0 {
 		c.Limits.SyncBatchMessages = DefaultBatchSize
@@ -591,6 +603,18 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid limits.project_notes_max_lines %q (expected integer 5..300)", value)
 		}
 		c.Limits.ProjectNotesMaxLines = n
+	case "limits.global_profile_max_bytes":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 512 || n > 16384 {
+			return fmt.Errorf("invalid limits.global_profile_max_bytes %q (expected integer 512..16384)", value)
+		}
+		c.Limits.GlobalProfileMaxBytes = n
+	case "limits.project_notes_max_bytes":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 512 || n > 32768 {
+			return fmt.Errorf("invalid limits.project_notes_max_bytes %q (expected integer 512..32768)", value)
+		}
+		c.Limits.ProjectNotesMaxBytes = n
 	case "limits.sync_batch_messages":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 5 || n > 500 {

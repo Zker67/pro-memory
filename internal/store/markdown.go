@@ -102,17 +102,27 @@ func ReadMarkdown(path string) (string, error) {
 	return strings.TrimSpace(string(raw)), nil
 }
 
-// WriteBoundedMarkdown sanitizes content, collapses blank lines, enforces maxLines hard cap,
+// WriteBoundedMarkdown sanitizes content, collapses blank lines, enforces maxLines and default byte cap,
 // and atomically writes the Markdown file so memory notes can never bloat unboundedly.
 func WriteBoundedMarkdown(path, content string, maxLines int) (int, error) {
+	return WriteBoundedMarkdownWithBytes(path, content, maxLines, config.DefaultProjectMaxBytes)
+}
+
+// WriteBoundedMarkdownWithBytes enforces both a line cap and a UTF-8 byte budget so static session headers
+// stay compact even when individual bullets are verbose.
+func WriteBoundedMarkdownWithBytes(path, content string, maxLines, maxBytes int) (int, error) {
 	if maxLines <= 0 {
-		maxLines = 40
+		maxLines = config.DefaultProjectMaxLines
+	}
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultProjectMaxBytes
 	}
 	clean := redact.Sanitize(content)
 	lines := normalizeLines(clean)
 	if len(lines) > maxLines {
 		lines = lines[:maxLines]
 	}
+	lines = trimLinesToByteBudget(lines, maxBytes)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return 0, fmt.Errorf("create markdown dir: %w", err)
 	}
@@ -131,17 +141,72 @@ func WriteBoundedMarkdown(path, content string, maxLines int) (int, error) {
 	return len(lines), nil
 }
 
-// RenderDeterministicNotes builds a clean bounded Markdown note directly from active facts
-// (used when LLM consolidation is disabled or immediately after manual add/forget/import).
-func RenderDeterministicNotes(title string, facts []Fact, maxLines int) string {
-	if maxLines <= 0 {
-		maxLines = 40
+func trimLinesToByteBudget(lines []string, maxBytes int) []string {
+	if maxBytes <= 0 || len(lines) == 0 {
+		return lines
 	}
-	var lines []string
-	lines = append(lines, "# "+title)
+	var kept []string
+	used := 0
+	for _, ln := range lines {
+		lineBytes := len(ln) + 1 // trailing newline
+		if used+lineBytes <= maxBytes {
+			kept = append(kept, ln)
+			used += lineBytes
+			continue
+		}
+		if len(kept) == 0 {
+			// Always keep at least one truncated line rather than producing an empty file.
+			kept = append(kept, truncateUTF8Bytes(ln, maxBytes-1))
+		}
+		break
+	}
+	for len(kept) > 0 && kept[len(kept)-1] == "" {
+		kept = kept[:len(kept)-1]
+	}
+	return kept
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "…"
+	if maxBytes <= len(ellipsis) {
+		return ""
+	}
+	limit := maxBytes - len(ellipsis)
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len()+len(string(r)) > limit {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimRight(b.String(), " \t") + ellipsis
+}
+
+const deterministicBulletMaxRunes = 110
+
+// RenderDeterministicNotes builds a clean bounded Markdown note directly from active facts
+// (used when LLM consolidation is disabled, as hub-route fallback, or after manual add/forget/import).
+func RenderDeterministicNotes(title string, facts []Fact, maxLines int) string {
+	return RenderDeterministicNotesWithBytes(title, facts, maxLines, config.DefaultProjectMaxBytes)
+}
+
+// RenderDeterministicNotesWithBytes renders active facts into compact single-line bullets bounded by
+// both line count and UTF-8 byte budget so fallback notes never bloat session headers.
+func RenderDeterministicNotesWithBytes(title string, facts []Fact, maxLines, maxBytes int) string {
+	if maxLines <= 0 {
+		maxLines = config.DefaultProjectMaxLines
+	}
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultProjectMaxBytes
+	}
+	lines := []string{"# " + title}
 	if len(facts) == 0 {
 		return strings.Join(lines, "\n")
 	}
+	usedBytes := len(lines[0]) + 1
 	for _, f := range facts {
 		if len(lines) >= maxLines {
 			break
@@ -150,11 +215,19 @@ func RenderDeterministicNotes(title string, facts []Fact, maxLines int) string {
 		if oneLine == "" {
 			continue
 		}
+		if runes := []rune(oneLine); len(runes) > deterministicBulletMaxRunes {
+			oneLine = strings.TrimRight(string(runes[:deterministicBulletMaxRunes]), " \t，。；,;:") + "…"
+		}
 		prefix := "- "
 		if f.Category != "" && f.Category != "fact" {
 			prefix = "- [" + f.Category + "] "
 		}
-		lines = append(lines, prefix+oneLine)
+		entry := prefix + oneLine
+		if usedBytes+len(entry)+1 > maxBytes {
+			break
+		}
+		lines = append(lines, entry)
+		usedBytes += len(entry) + 1
 	}
 	return strings.Join(lines, "\n")
 }
@@ -166,8 +239,8 @@ func (s *Store) SyncMarkdownFromFacts(id project.Identity, globalMax, projectMax
 		return err
 	}
 	if len(gFacts) > 0 {
-		body := RenderDeterministicNotes("Global Profile", gFacts, globalMax)
-		if _, err := WriteBoundedMarkdown(GlobalProfilePath(s.homeDir), body, globalMax); err != nil {
+		body := RenderDeterministicNotesWithBytes("Global Profile", gFacts, globalMax, config.DefaultGlobalMaxBytes)
+		if _, err := WriteBoundedMarkdownWithBytes(GlobalProfilePath(s.homeDir), body, globalMax, config.DefaultGlobalMaxBytes); err != nil {
 			return err
 		}
 	}

@@ -608,12 +608,18 @@ func tokenRelevanceWeight(lowTok string) (weight float64, specific bool) {
 }
 
 func (s *Store) GetWatermark(source string) (string, error) {
-	var cursor string
-	err := s.db.QueryRow(`SELECT cursor FROM watermarks WHERE source = ?`, source).Scan(&cursor)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
+	cursor, _, err := s.GetWatermarkWithTime(source)
 	return cursor, err
+}
+
+func (s *Store) GetWatermarkWithTime(source string) (string, int64, error) {
+	var cursor string
+	var updatedAt int64
+	err := s.db.QueryRow(`SELECT cursor, updated_at FROM watermarks WHERE source = ?`, source).Scan(&cursor, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, nil
+	}
+	return cursor, updatedAt, err
 }
 
 func (s *Store) GetFileHash(path string) (string, error) {
@@ -709,6 +715,11 @@ func (s *Store) SetWatermark(source, cursor string) error {
 		VALUES (?, ?, ?)
 		ON CONFLICT(source) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at
 	`, source, cursor, now)
+	return err
+}
+
+func (s *Store) DeleteWatermark(source string) error {
+	_, err := s.db.Exec(`DELETE FROM watermarks WHERE source = ?`, source)
 	return err
 }
 

@@ -455,3 +455,127 @@ func TestSingleSessionDistinctChangesAcrossMultipleProjectsAndBatchCap(t *testin
 	}
 }
 
+func TestConsolidatorRetriesNonJSONAndReturnsParseError(t *testing.T) {
+	home := t.TempDir()
+	st, err := store.Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	proj := project.Identity{Key: "demo-11111111", Name: "demo", Root: filepath.Join(home, "demo")}
+	_ = os.MkdirAll(proj.Root, 0o755)
+
+	// 1) First reply is conversational Chinese prose, second retry returns valid JSON -> self-heals cleanly.
+	calls := 0
+	healSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		content := "我无法从这条消息中提取长期记忆。"
+		if calls >= 2 {
+			content = `{"add_facts":[],"supersede":[],"global_profile_md":"","project_notes_md":"","project_summary":"","project_aliases":""}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+		})
+	}))
+	defer healSrv.Close()
+
+	cfg := config.Default()
+	cfg.LLM.Provider = "openai"
+	cfg.LLM.BaseURL = healSrv.URL
+	cfg.LLM.Model = "mock-model"
+	_ = config.SaveAPIKey(home, "mock-key")
+
+	cons := NewConsolidator(cfg, st)
+	msgs := []collector.Message{{AgentID: "claude", Role: "user", Project: proj, Text: "请确认一下这里的配置逻辑"}}
+	if _, _, err := cons.ConsolidateMessages(context.Background(), proj, msgs, true); err != nil {
+		t.Fatalf("expected retry to self-heal non-JSON response, got err=%v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected exactly 2 calls (initial + 1 strict JSON retry), got %d", calls)
+	}
+
+	// 2) Persistent non-JSON response returns *ParseError so callers can isolate poison-pill batches.
+	badCalls := 0
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		badCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "我依然输出自然语言而不是 JSON"}}},
+		})
+	}))
+	defer badSrv.Close()
+
+	cfg.LLM.BaseURL = badSrv.URL
+	consBad := NewConsolidator(cfg, st)
+	_, _, err = consBad.ConsolidateMessages(context.Background(), proj, msgs, true)
+	if err == nil || !IsParseError(err) {
+		t.Fatalf("expected IsParseError(err)==true after persistent non-JSON, got err=%v", err)
+	}
+	if badCalls != 2 {
+		t.Fatalf("expected 2 attempts before failing with ParseError, got %d", badCalls)
+	}
+}
+
+func TestHubRoutingDoesNotBlindOverwriteExistingChildNotes(t *testing.T) {
+	home := t.TempDir()
+	st, err := store.Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	ws := t.TempDir()
+	hubDir := filepath.Join(ws, "hub")
+	childDir := filepath.Join(hubDir, "svc-child")
+	_ = os.MkdirAll(filepath.Join(childDir, ".git"), 0o755)
+	hubID := project.Resolve(hubDir)
+	childID := project.Resolve(childDir)
+	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: hubID.Key, Name: hubID.Name, Root: hubID.Root, Role: project.RoleHub, Status: project.StatusActive})
+	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: childID.Key, Name: childID.Name, Root: childID.Root, Role: project.RoleProject, ParentKey: hubID.Key, Status: project.StatusActive})
+	_, _ = st.AddFact(store.Fact{Scope: store.ScopeProject, ProjectKey: childID.Key, Category: "decision", Content: "existing core architecture fact for svc-child"})
+	_, _, _ = st.WriteProjectNotes(childID, "# Project Notes: svc-child\n- existing core architecture fact for svc-child", 40)
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outJSON := ConsolidationOutput{
+			AddFacts: []FactProposal{
+				{Scope: "project", Category: "fact", Content: "new batch fact for svc-child", TargetProjectKey: childID.Key},
+			},
+			// Simulate LLM blindly emitting only the current batch's 1 line in routed_project_notes_md.
+			RoutedProjectNotesMD: map[string]string{
+				childID.Key: "- only the brand new line",
+			},
+		}
+		rawOut, _ := json.Marshal(outJSON)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": string(rawOut)}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	cfg := config.Default()
+	cfg.LLM.Provider = "openai"
+	cfg.LLM.BaseURL = llmSrv.URL
+	cfg.LLM.Model = "mock-model"
+	cfg.Sync.RouteFromHub = true
+	_ = config.SaveAPIKey(home, "mock-key")
+
+	cons := NewConsolidator(cfg, st)
+	msgs := []collector.Message{{
+		AgentID:       "claude",
+		Role:          "assistant",
+		Project:       hubID,
+		Text:          "Updated svc-child with a new batch fact.",
+		ModifiedFiles: []string{filepath.Join(childID.Root, "main.go")},
+	}}
+	if _, _, err := cons.ConsolidateMessages(context.Background(), hubID, msgs, false); err != nil {
+		t.Fatalf("ConsolidateMessages: %v", err)
+	}
+	notes, _ := store.ReadMarkdown(store.ProjectNotesPath(home, childID.Key))
+	if !strings.Contains(notes, "existing core architecture fact") || !strings.Contains(notes, "new batch fact") {
+		t.Fatalf("expected existing child facts preserved alongside new fact, got:\n%s", notes)
+	}
+}
+

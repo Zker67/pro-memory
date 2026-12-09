@@ -18,7 +18,7 @@ var (
 	fencedBlockRe      = regexp.MustCompile("(?s)```[a-zA-Z0-9_+-]*\\n.*?```")
 	xmlWrapperStart    = regexp.MustCompile(`(?i)^\s*<(?:system_message|environment_context|user_instructions|instructions|turn_aborted|local-command-caveat|local-command-stdout|command-name|command-message|system-reminder|additional_metadata|user_settings_change|ide_opened_file|ide_selection|task-notification|conversation_history|codeg-now|skill)\b`)
 	chatterOnlyRe      = regexp.MustCompile(`^(?i)(?:(?:ok|okay|yes|no|yep|nope|sure|thanks|thank you|thx|lgtm|done|continue|go on|go ahead|proceed|looks good|try again|nice|great|cool|good|got it|sounds good|hello|hi|好的|好了|好|行|可以|收到|继续|继续吧|继续执行|接着做|往下走|谢谢|感谢|明白|了解|知道了|没问题|ok的|可以的|嗯|哦|现在呢|然后呢|过了|改吧|做吧|开始吧|再试一次|重试一下|你好|您好|你都做好吧|你继续看着)[!！。.,，?？~～\s]*){1,3}$`)
-	shortChoiceReplyRe = regexp.MustCompile(`^(?:按|选)?(?:第?\s*[1-9一二三四五]\s*(?:种|个|条|项)|方案\s*[1-9a-dA-D一二三四五])(?:改|做|来|吧|执行)?[!！。.,，\s]*$`)
+	shortChoiceReplyRe = regexp.MustCompile(`^(?i)(?:(?:好的|可以|行|ok|okay|嗯)[,，、\s]*)?(?:(?:按|选|照)(?:第?\s*[1-9一二三四五]\s*(?:种|个|条|项)|方案\s*[1-9a-dA-D一二三四五]|(?:你|您)(?:的)?(?:建议|方案|思路|说的)|这(?:个|套)?(?:方案|建议)?)|就这么|直接)(?:直接)?(?:动手|开始)?(?:改|做|来|办|干|执行|实施|推进|落地)?(?:吧|就行|就好|即可)?[!！。.,，?？~～\s]*$`)
 
 	// Paired host/IDE wrapper blocks that may either stand alone (pure noise) or be prepended to a real user prompt.
 	// Stripping the wrapper block preserves the user's actual prompt while dropping boilerplate-only messages.

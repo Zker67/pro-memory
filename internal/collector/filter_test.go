@@ -105,9 +105,13 @@ func TestWakeToolShellsHostWrappersAndShortCJKDirectives(t *testing.T) {
 			t.Fatalf("expected high-value short CJK directive %q to survive, got ok=%v %q", keep, ok, got)
 		}
 	}
-	for _, drop := range []string{"好了", "现在呢", "过了", "改吧", "按第 2 种改", "可以，你都做好吧", "fix it", "嗯？"} {
+	for _, drop := range []string{"好了", "现在呢", "过了", "改吧", "按第 2 种改", "可以，你都做好吧", "按你的建议直接动手做", "OK，按这个方案改吧", "就这么办", "fix it", "嗯？"} {
 		if got, ok := CleanForConsolidation("user", drop); ok {
 			t.Fatalf("expected low-signal prompt %q to be dropped, got %q", drop, got)
 		}
+	}
+	// Substantive instruction that starts with a confirmation phrase must NOT be dropped.
+	if got, ok := CleanForConsolidation("user", "按你的建议改，但是不要动数据库表结构"); !ok || !strings.Contains(got, "不要动数据库表结构") {
+		t.Fatalf("expected substantive directive to survive, got ok=%v %q", ok, got)
 	}
 }

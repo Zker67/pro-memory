@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 )
 
@@ -69,18 +70,23 @@ func ResolveProjectNotesPath(homeDir string, proj project.Identity) (path string
 // WriteProjectNotes writes the bounded project notes to the active target (repo or local),
 // prepending the anti-reread header when writing inside a Git-tracked .pro-memory/ folder.
 func (s *Store) WriteProjectNotes(proj project.Identity, content string, maxLines int) (string, int, error) {
+	return s.WriteProjectNotesWithBytes(proj, content, maxLines, config.DefaultProjectMaxBytes)
+}
+
+// WriteProjectNotesWithBytes writes bounded project notes enforcing both maxLines and maxBytes.
+func (s *Store) WriteProjectNotesWithBytes(proj project.Identity, content string, maxLines, maxBytes int) (string, int, error) {
 	targetPath, mode := ResolveProjectNotesPath(s.homeDir, proj)
 	body := strings.TrimSpace(content)
 	if mode == "repo" && body != "" && !strings.Contains(body, NotesManagedHeader) {
 		body = NotesManagedHeader + "\n\n" + body
 	}
-	n, err := WriteBoundedMarkdown(targetPath, body, maxLines)
+	n, err := WriteBoundedMarkdownWithBytes(targetPath, body, maxLines, maxBytes)
 	if err != nil {
 		return targetPath, 0, err
 	}
 	// Mirror a local copy as cache too when in repo mode so status/backup stay consistent.
 	if mode == "repo" {
-		_, _ = WriteBoundedMarkdown(ProjectNotesPath(s.homeDir, proj.Key), body, maxLines)
+		_, _ = WriteBoundedMarkdownWithBytes(ProjectNotesPath(s.homeDir, proj.Key), body, maxLines, maxBytes)
 	}
 	return targetPath, n, nil
 }

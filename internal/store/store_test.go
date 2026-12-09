@@ -296,3 +296,98 @@ func TestLexicalScorePreventsGenericWordInflation(t *testing.T) {
 		t.Fatalf("expected specific query LexicalScore >= 2.2, got %+v", specificHits)
 	}
 }
+
+func TestMarkdownByteBudgetAndDeterministicCap(t *testing.T) {
+	home := t.TempDir()
+	notePath := filepath.Join(home, "memory", "projects", "demo", "notes.md")
+
+	var bigLines []string
+	bigLines = append(bigLines, "# Project Notes: demo")
+	for i := 0; i < 40; i++ {
+		bigLines = append(bigLines, "- "+strings.Repeat("很长的项目设计决策说明内容", 15))
+	}
+	if _, err := WriteBoundedMarkdownWithBytes(notePath, strings.Join(bigLines, "\n"), 40, 2048); err != nil {
+		t.Fatalf("WriteBoundedMarkdownWithBytes: %v", err)
+	}
+	raw, err := os.ReadFile(notePath)
+	if err != nil {
+		t.Fatalf("read bounded markdown: %v", err)
+	}
+	if len(raw) > 2048 {
+		t.Fatalf("expected written markdown <= 2048 bytes, got %d bytes", len(raw))
+	}
+
+	var facts []Fact
+	for i := 0; i < 40; i++ {
+		facts = append(facts, Fact{
+			Category: "decision",
+			Content:  strings.Repeat("超长的历史决策细节描述文字", 20),
+		})
+	}
+	rendered := RenderDeterministicNotesWithBytes("Project Notes: demo", facts, 40, 2048)
+	if len(rendered) > 2048 {
+		t.Fatalf("expected RenderDeterministicNotesWithBytes <= 2048 bytes, got %d bytes", len(rendered))
+	}
+}
+
+func TestPruneProjects(t *testing.T) {
+	home := t.TempDir()
+	st, err := Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// 1) Ephemeral chat-session dir (even with a fact) -> remove
+	eph := project.Identity{
+		Key:  "81c9b09f-deadbeef",
+		Name: "81c9b09ff2644560b0478a310242c09b",
+		Root: `C:\Users\Windows\AppData\Roaming\app.codeg\chat-sessions\2026-11-26\81c9b09ff2644560b0478a310242c09b`,
+	}
+	_, _ = st.UpsertProjectRecord(ProjectRecord{Key: eph.Key, Name: eph.Name, Root: eph.Root, Role: project.RoleProject, Status: project.StatusActive})
+	_, _ = st.AddFact(Fact{Scope: ScopeProject, ProjectKey: eph.Key, Category: "fact", Content: "temp chat note"})
+
+	// 2) Missing root without facts -> remove
+	missingEmpty := filepath.Join(home, "non-existent-empty-repo")
+	_, _ = st.UpsertProjectRecord(ProjectRecord{Key: "missing-empty-11111111", Name: "missing-empty", Root: missingEmpty, Role: project.RoleProject, Status: project.StatusActive})
+
+	// 3) Missing root WITH active facts -> archive (preserve knowledge)
+	missingWithFacts := filepath.Join(home, "non-existent-valuable-repo")
+	_, _ = st.UpsertProjectRecord(ProjectRecord{Key: "missing-val-22222222", Name: "missing-val", Root: missingWithFacts, Role: project.RoleProject, Status: project.StatusActive})
+	_, _ = st.AddFact(Fact{Scope: ScopeProject, ProjectKey: "missing-val-22222222", Category: "decision", Content: "keep this decision"})
+
+	// 4) Existing valid project -> untouched
+	validDir := filepath.Join(home, "real-app")
+	_ = os.MkdirAll(validDir, 0o755)
+	_, _ = st.UpsertProjectRecord(ProjectRecord{Key: "real-app-33333333", Name: "real-app", Root: validDir, Role: project.RoleProject, Status: project.StatusActive})
+
+	preview, err := st.PruneProjects(true)
+	if err != nil {
+		t.Fatalf("PruneProjects dryRun: %v", err)
+	}
+	if len(preview) != 3 {
+		t.Fatalf("expected 3 prune actions in dry-run, got %+v", preview)
+	}
+
+	applied, err := st.PruneProjects(false)
+	if err != nil {
+		t.Fatalf("PruneProjects apply: %v", err)
+	}
+	if len(applied) != 3 {
+		t.Fatalf("expected 3 prune actions applied, got %+v", applied)
+	}
+
+	if _, err := st.GetProjectByKey(eph.Key); err == nil {
+		t.Fatal("expected ephemeral project to be removed")
+	}
+	if _, err := st.GetProjectByKey("missing-empty-11111111"); err == nil {
+		t.Fatal("expected empty missing-root project to be removed")
+	}
+	archived, err := st.GetProjectByKey("missing-val-22222222")
+	if err != nil || archived.Status != project.StatusArchived || archived.ActiveFacts != 1 {
+		t.Fatalf("expected missing-root project with facts to be archived intact, got %+v err=%v", archived, err)
+	}
+	if _, err := st.GetProjectByKey("real-app-33333333"); err != nil {
+		t.Fatalf("expected valid project to stay registered: %v", err)
+	}
+}

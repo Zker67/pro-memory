@@ -23,6 +23,9 @@ func FetchFromHookQueueWithGrace(st *store.Store, limit int, idleGraceSec int) (
 	var ids []int64
 	for _, ev := range events {
 		ids = append(ids, ev.ID)
+		if project.IsEphemeralPath(ev.ProjectRoot) {
+			continue
+		}
 		clean, ok := PrepareForConsolidation(ev.Role, ev.Text)
 		if !ok {
 			continue

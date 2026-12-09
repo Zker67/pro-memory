@@ -11,7 +11,12 @@ import (
 	"strings"
 )
 
-var nonSlug = regexp.MustCompile(`[^a-z0-9]+`)
+var (
+	nonSlug          = regexp.MustCompile(`[^a-z0-9]+`)
+	hexUUID32Re      = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	hyphenatedUUIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	longTimestampRe  = regexp.MustCompile(`^\d{10,}$`)
+)
 
 // Identity uniquely represents a project boundary (Git root when present, otherwise normalized CWD).
 type Identity struct {
@@ -130,4 +135,47 @@ func normalizeForHash(p string) string {
 		slash = strings.ToLower(slash)
 	}
 	return strings.TrimRight(slash, "/")
+}
+
+// IsEphemeralPath reports whether dir points to an auto-generated scratch/chat session directory
+// (e.g. app.codeg/chat-sessions/<date>/<uuid>, bare UUID/timestamp folder, or raw OS temp root)
+// that does not belong to a Git repository and should not be tracked as a durable project.
+func IsEphemeralPath(dir string) bool {
+	clean := normalizeInputPath(dir)
+	if clean == "" {
+		return false
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	clean = canonicalizeWindowsDrive(filepath.Clean(clean))
+	// Any directory inside a real Git repository resolves to that repo root and is never ephemeral.
+	if findGitRoot(clean) != "" {
+		return false
+	}
+	slash := strings.TrimRight(strings.ToLower(filepath.ToSlash(clean)), "/")
+	if slash == "" {
+		return false
+	}
+	// Bare OS temp roots themselves (not named project subdirs created inside temp during tests).
+	rawSlash := strings.TrimRight(strings.ToLower(filepath.ToSlash(strings.TrimSpace(dir))), "/")
+	if rawSlash == "/tmp" || rawSlash == "/var/tmp" ||
+		slash == "/tmp" || slash == "/var/tmp" ||
+		strings.HasSuffix(slash, "/appdata/local/temp") || strings.HasSuffix(slash, "/windows/temp") {
+		return true
+	}
+	if tmpDir := strings.TrimRight(strings.ToLower(filepath.ToSlash(filepath.Clean(os.TempDir()))), "/"); tmpDir != "" && slash == tmpDir {
+		return true
+	}
+	// Known host ephemeral chat-session containers (e.g. app.codeg/chat-sessions/2026-11-26/<uuid>).
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == "chat-sessions" || seg == "ephemeral-sessions" || seg == "scratch-sessions" {
+			return true
+		}
+	}
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(clean)))
+	if hexUUID32Re.MatchString(base) || hyphenatedUUIDRe.MatchString(base) || longTimestampRe.MatchString(base) {
+		return true
+	}
+	return false
 }

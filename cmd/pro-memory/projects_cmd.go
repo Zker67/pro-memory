@@ -29,8 +29,10 @@ func cmdProjects(homeDir string, cfg config.Config, args []string) error {
 		return cmdProjectsScan(homeDir, args[1:])
 	case "bootstrap":
 		return cmdProjectsBootstrap(homeDir, cfg, args[1:])
+	case "prune":
+		return cmdProjectsPrune(homeDir, args[1:])
 	default:
-		return fmt.Errorf("unknown projects subcommand %q (expected list|set|scan|bootstrap)", args[0])
+		return fmt.Errorf("unknown projects subcommand %q (expected list|set|scan|bootstrap|prune)", args[0])
 	}
 }
 
@@ -346,6 +348,30 @@ func cmdProjectsBootstrap(homeDir string, cfg config.Config, args []string) erro
 		"project": proj,
 		"hints":   hints,
 		"summary": sum,
+	})
+	return nil
+}
+
+func cmdProjectsPrune(homeDir string, args []string) error {
+	fs := flag.NewFlagSet("projects prune", flag.ContinueOnError)
+	dryRun := fs.Bool("dry-run", false, "Preview ephemeral and missing-root projects without modifying state.db")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	actions, err := st.PruneProjects(*dryRun)
+	if err != nil {
+		return err
+	}
+	printJSON(map[string]any{
+		"dry_run": *dryRun,
+		"count":   len(actions),
+		"actions": actions,
 	})
 	return nil
 }

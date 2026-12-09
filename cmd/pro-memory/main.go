@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -735,10 +736,22 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		batchesAllowed = 1
 	}
 
+	type syncProjectError struct {
+		ProjectKey string `json:"project_key"`
+		Project    string `json:"project"`
+		Kind       string `json:"kind"` // parse_error | llm_error
+		Error      string `json:"error"`
+	}
+
 	totalMsgs := 0
 	totalQueueDrained := 0
 	var lastWakeMax int64
 	var allSummaries []llm.ApplySummary
+	var allErrors []syncProjectError
+	syncMode := "foreground"
+	if *background {
+		syncMode = "background"
+	}
 
 	useWake := *source == "wake" || (*source == "auto" && wake.Available())
 	useHookQueue := *source == "hook" || *source == "auto"
@@ -756,15 +769,39 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		if !*background || cfg.Sync.CooldownSeconds <= 0 {
 			return time.Time{}
 		}
-		lastStr, wErr := st.GetWatermark(hook.LastSyncWatermarkKey)
-		if wErr != nil || lastStr == "" {
+		var latestTS int64
+		for _, key := range []string{hook.LastSyncWatermarkKey, syncer.LastSyncErrorAtKey} {
+			lastStr, wErr := st.GetWatermark(key)
+			if wErr != nil || lastStr == "" {
+				continue
+			}
+			if ts, pErr := strconv.ParseInt(lastStr, 10, 64); pErr == nil && ts > latestTS {
+				latestTS = ts
+			}
+		}
+		if latestTS <= 0 {
 			return time.Time{}
 		}
-		lastTs, pErr := strconv.ParseInt(lastStr, 10, 64)
-		if pErr != nil || lastTs <= 0 {
-			return time.Time{}
+		return time.Unix(latestTS, 0).Add(time.Duration(cfg.Sync.CooldownSeconds) * time.Second)
+	}
+
+	recordSyncFailure := func(proj project.Identity, kind string, msgCount int, err error) {
+		if *dryRun || err == nil {
+			return
 		}
-		return time.Unix(lastTs, 0).Add(time.Duration(cfg.Sync.CooldownSeconds) * time.Second)
+		nowStr := strconv.FormatInt(time.Now().Unix(), 10)
+		detail := fmt.Sprintf("project=%s (%s): %v", proj.Name, kind, err)
+		_ = st.SetWatermark(syncer.LastSyncErrorKey, detail)
+		_ = st.SetWatermark(syncer.LastSyncErrorAtKey, nowStr)
+		syncer.AppendSyncLog(homeDir, syncer.SyncLogEntry{
+			Level:      "error",
+			Mode:       syncMode,
+			ProjectKey: proj.Key,
+			Project:    proj.Name,
+			Kind:       kind,
+			Messages:   msgCount,
+			Detail:     err.Error(),
+		})
 	}
 
 	if !*waitIdle && *background {
@@ -854,17 +891,56 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 			}
 
 			grouped := collector.GroupByProject(msgs)
+			keys := make([]string, 0, len(grouped))
+			for k := range grouped {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+
 			ctx := context.Background()
-			for _, group := range grouped {
+			batchLLMCalls := 0
+			batchSuccesses := 0
+			batchParseErrs := 0
+			for _, k := range keys {
+				group := grouped[k]
 				proj := group[0].Project
+				batchLLMCalls++
 				_, sum, err := cons.ConsolidateMessages(ctx, proj, group, *dryRun)
 				if err != nil {
+					if llm.IsParseError(err) {
+						// Poison-pill model formatting failure (already retried once): isolate this project
+						// so sibling projects still proceed, while tracking whether the entire batch failed.
+						batchParseErrs++
+						allErrors = append(allErrors, syncProjectError{
+							ProjectKey: proj.Key,
+							Project:    proj.Name,
+							Kind:       "parse_error",
+							Error:      err.Error(),
+						})
+						recordSyncFailure(proj, "parse_error", len(group), err)
+						continue
+					}
+					// Infrastructure/network/auth error: record for doctor + cooldown backoff and stop retrying immediately.
+					recordSyncFailure(proj, "llm_error", len(group), err)
+					if *background {
+						return nil
+					}
 					return fmt.Errorf("consolidate project %s: %w", proj.Name, err)
 				}
+				batchSuccesses++
 				allSummaries = append(allSummaries, sum)
 				if lock != nil {
 					_ = lock.Touch()
 				}
+			}
+
+			// Guardrail against systemic model/proxy misconfiguration: if >=2 projects were attempted in this batch
+			// and EVERY SINGLE ONE failed JSON parsing (0 successes), halt without advancing cursors so memories are not lost.
+			if batchParseErrs >= 2 && batchSuccesses == 0 {
+				if *background {
+					return nil
+				}
+				return fmt.Errorf("all %d projects in batch failed JSON consolidation (upstream model/proxy may be ignoring JSON instructions; see sync.log)", batchParseErrs)
 			}
 
 			totalMsgs += len(msgs)
@@ -881,7 +957,13 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 					}
 					totalQueueDrained += len(queueIDs)
 				}
-				_ = st.SetWatermark(hook.LastSyncWatermarkKey, strconv.FormatInt(time.Now().Unix(), 10))
+				if batchLLMCalls > 0 {
+					_ = st.SetWatermark(hook.LastSyncWatermarkKey, strconv.FormatInt(time.Now().Unix(), 10))
+					if batchParseErrs == 0 && len(allErrors) == 0 {
+						_ = st.DeleteWatermark(syncer.LastSyncErrorKey)
+						_ = st.DeleteWatermark(syncer.LastSyncErrorAtKey)
+					}
+				}
 			}
 			if *dryRun {
 				break
@@ -903,13 +985,17 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		fmt.Println("No new signal messages to consolidate.")
 		return nil
 	}
-	printJSON(map[string]any{
+	out := map[string]any{
 		"dry_run":        *dryRun,
 		"messages_read":  totalMsgs,
 		"wake_watermark": lastWakeMax,
 		"queue_drained":  totalQueueDrained,
 		"projects":       allSummaries,
-	})
+	}
+	if len(allErrors) > 0 {
+		out["errors"] = allErrors
+	}
+	printJSON(out)
 	return nil
 }
 

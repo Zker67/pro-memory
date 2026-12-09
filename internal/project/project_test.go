@@ -134,3 +134,31 @@ func TestExtractNumericPrefixAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestIsEphemeralPath(t *testing.T) {
+	ephemeral := []string{
+		`C:\Users\Windows\AppData\Roaming\app.codeg\chat-sessions\2026-11-26\81c9b09ff2644560b0478a310242c09b`,
+		`C:\Users\Windows\AppData\Roaming\app.codeg\chat-sessions\2026-11-30\a22a8f7261624d36bf857f90164fdf96`,
+		`C:\1780886940345`,
+		`/tmp`,
+		os.TempDir(),
+	}
+	for _, p := range ephemeral {
+		if !IsEphemeralPath(p) {
+			t.Fatalf("expected %q to be detected as ephemeral", p)
+		}
+	}
+
+	// Real named directories and git repositories must not be treated as ephemeral.
+	ws := t.TempDir()
+	realApp := filepath.Join(ws, "my-real-app")
+	_ = os.MkdirAll(realApp, 0o755)
+	if IsEphemeralPath(realApp) {
+		t.Fatalf("expected named project dir %q NOT to be ephemeral", realApp)
+	}
+	gitNumeric := filepath.Join(ws, "1780886940345")
+	_ = os.MkdirAll(filepath.Join(gitNumeric, ".git"), 0o755)
+	if IsEphemeralPath(gitNumeric) {
+		t.Fatalf("expected git repo %q NOT to be ephemeral", gitNumeric)
+	}
+}

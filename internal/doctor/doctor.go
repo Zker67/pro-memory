@@ -3,12 +3,16 @@ package doctor
 import (
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/Zker67/pro-memory/internal/collector"
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/hook"
 	"github.com/Zker67/pro-memory/internal/llm"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/syncer"
 )
 
 type Check struct {
@@ -38,11 +42,21 @@ func Run(homeDir string, cfg config.Config) Report {
 	}
 
 	// 2. SQLite + FTS5 check
+	var (
+		stats       store.Stats
+		hasStore    bool
+		lastErrMsg  string
+		lastErrAt   int64
+		wakeLatest  int64
+		hasWakeInfo bool
+	)
 	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
 	if err != nil {
 		rep.Checks = append(rep.Checks, Check{Name: "sqlite_store", Status: "fail", Detail: err.Error()})
 	} else {
-		stats, _ := st.Stats("")
+		hasStore = true
+		stats, _ = st.Stats("")
+		lastErrMsg, lastErrAt, _ = st.GetWatermarkWithTime(syncer.LastSyncErrorKey)
 		_ = st.Close()
 		rep.Checks = append(rep.Checks, Check{
 			Name:   "sqlite_store",
@@ -55,6 +69,8 @@ func Run(homeDir string, cfg config.Config) Report {
 	wake := collector.NewWakeAdapter(cfg.Collector)
 	if wake.Available() {
 		if latest, err := wake.LatestCursor(); err == nil {
+			wakeLatest = latest
+			hasWakeInfo = true
 			rep.Checks = append(rep.Checks, Check{
 				Name:   "collector_wake",
 				Status: "ok",
@@ -73,6 +89,11 @@ func Run(homeDir string, cfg config.Config) Report {
 			Status: status,
 			Detail: "Wake DB not found; using hook-capture fallback when hooks are installed",
 		})
+	}
+
+	// 4. Sync pipeline health & lag observability
+	if hasStore {
+		rep.Checks = append(rep.Checks, buildSyncPipelineCheck(stats, lastErrMsg, lastErrAt, wakeLatest, hasWakeInfo))
 	}
 
 	// 4. LLM consolidator readiness (secret-safe)
@@ -115,4 +136,45 @@ func Run(homeDir string, cfg config.Config) Report {
 	}
 
 	return rep
+}
+
+func buildSyncPipelineCheck(stats store.Stats, lastErrMsg string, lastErrAt int64, wakeLatest int64, hasWake bool) Check {
+	var wakeLag int64
+	if hasWake && wakeLatest > 0 {
+		if curStr := stats.Watermarks[collector.WakeSourceName]; curStr != "" {
+			if cur, err := strconv.ParseInt(curStr, 10, 64); err == nil && wakeLatest > cur {
+				wakeLag = wakeLatest - cur
+			}
+		}
+	}
+	lastSyncTS, _ := strconv.ParseInt(stats.Watermarks[hook.LastSyncWatermarkKey], 10, 64)
+	lastSpawnTS, _ := strconv.ParseInt(stats.Watermarks[hook.LastSpawnWatermarkKey], 10, 64)
+	lastSyncStr := "never"
+	if lastSyncTS > 0 {
+		lastSyncStr = time.Unix(lastSyncTS, 0).Format(time.RFC3339)
+	}
+
+	if strings.TrimSpace(lastErrMsg) != "" {
+		errAtStr := "unknown"
+		if lastErrAt > 0 {
+			errAtStr = time.Unix(lastErrAt, 0).Format(time.RFC3339)
+		}
+		return Check{
+			Name:   "sync_pipeline",
+			Status: "warn",
+			Detail: fmt.Sprintf("last sync error at %s: %s (last_ok=%s, wake_lag=%d, queued=%d)", errAtStr, lastErrMsg, lastSyncStr, wakeLag, stats.PendingQueue),
+		}
+	}
+	if lastSpawnTS > 0 && lastSyncTS > 0 && lastSpawnTS-lastSyncTS > 1800 && (wakeLag > 0 || stats.PendingQueue > 0) {
+		return Check{
+			Name:   "sync_pipeline",
+			Status: "warn",
+			Detail: fmt.Sprintf("background sync stalled (last_sync=%s, last_spawn=%s, wake_lag=%d, queued=%d; inspect sync.log or run `pro-memory sync`)", lastSyncStr, time.Unix(lastSpawnTS, 0).Format(time.RFC3339), wakeLag, stats.PendingQueue),
+		}
+	}
+	return Check{
+		Name:   "sync_pipeline",
+		Status: "ok",
+		Detail: fmt.Sprintf("healthy (last_sync=%s, wake_lag=%d, queued=%d)", lastSyncStr, wakeLag, stats.PendingQueue),
+	}
 }
