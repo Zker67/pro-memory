@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -514,5 +516,114 @@ func TestMidTurnMultiplePromptsCapturedAtSubmitAndDeduplicatedOnStop(t *testing.
 
 	if cnt, _ := st.PendingCaptureCount(); cnt != 3 {
 		t.Fatalf("expected 3 captured user prompts (chatter skipped, stop deduped), got %d", cnt)
+	}
+}
+
+func TestRunBoundedCatchupWaitsForInFlightSpawn(t *testing.T) {
+	origCatchupSpawner := BackgroundSpawner
+	var spawnCompleted atomic.Bool
+	BackgroundSpawner = func(binPath string) error {
+		// Simulate Windows CreateProcessW crossing the check budget.
+		time.Sleep(120 * time.Millisecond)
+		spawnCompleted.Store(true)
+		return nil
+	}
+	defer func() { BackgroundSpawner = origCatchupSpawner }()
+
+	home := t.TempDir()
+	projDir := t.TempDir()
+	proj := project.Resolve(projDir)
+	cfg := config.Default()
+	cfg.Collector.Mode = "hook"
+	cfg.LLM.APIKeyEnv = "NON_EXISTENT_TEST_KEY_FOR_HOOK"
+	cfg.Sync.AutoTrigger = true
+	cfg.Sync.IdleGraceSeconds = 120
+	cfg.Sync.MinNewMessages = 1
+	cfg.Sync.CooldownSeconds = 300
+	if err := config.SaveAPIKey(home, "dummy-local-key"); err != nil {
+		t.Fatalf("save key: %v", err)
+	}
+
+	st, err := store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := st.EnqueueCapture(store.QueuedEvent{
+		Host:        HostClaude,
+		SessionID:   "stale-s",
+		ProjectKey:  proj.Key,
+		ProjectName: proj.Name,
+		ProjectRoot: proj.Root,
+		Role:        "user",
+		Text:        "Mature backlog entry waiting for catch-up sync",
+		CreatedAt:   time.Now().Unix() - 300,
+	}); err != nil {
+		t.Fatalf("enqueue mature: %v", err)
+	}
+	_ = st.Close()
+
+	// Budget (40ms) is shorter than the simulated CreateProcessW (120ms): runBoundedCatchup must wait for
+	// the in-flight spawn to finish instead of returning early and letting ExitProcess freeze the child.
+	runBoundedCatchup(home, cfg, 40*time.Millisecond)
+	if !spawnCompleted.Load() {
+		t.Fatalf("expected runBoundedCatchup to wait for in-flight BackgroundSpawner to finish")
+	}
+}
+
+func TestParallelStopHooksSpawnAtMostOneWorker(t *testing.T) {
+	origIdleSpawner := BackgroundIdleSpawner
+	var idleSpawns atomic.Int32
+	BackgroundIdleSpawner = func(binPath string) error {
+		idleSpawns.Add(1)
+		return nil
+	}
+	defer func() { BackgroundIdleSpawner = origIdleSpawner }()
+
+	home := t.TempDir()
+	projDir := t.TempDir()
+	cfg := config.Default()
+	cfg.Collector.Mode = "hook"
+	cfg.LLM.APIKeyEnv = "NON_EXISTENT_TEST_KEY_FOR_HOOK"
+	cfg.Sync.AutoTrigger = true
+	cfg.Sync.MinNewMessages = 1
+	if err := config.SaveAPIKey(home, "dummy-local-key"); err != nil {
+		t.Fatalf("save key: %v", err)
+	}
+
+	st, err := store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	proj := project.Resolve(projDir)
+	if err := st.EnqueueCapture(store.QueuedEvent{
+		Host:        HostClaude,
+		SessionID:   "stop-race",
+		ProjectKey:  proj.Key,
+		ProjectName: proj.Name,
+		ProjectRoot: proj.Root,
+		Role:        "user",
+		Text:        "Substantive decision ready for stop sync",
+	}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	_ = st.Close()
+
+	const parallel = 6
+	var wg sync.WaitGroup
+	startCh := make(chan struct{})
+	for i := 0; i < parallel; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			in := `{"session_id":"stop-race-` + strconv.Itoa(idx) + `","cwd":` + mustJSON(projDir) + `}`
+			<-startCh
+			_, _ = Execute(home, cfg, HostClaude, EventStop, projDir, strings.NewReader(in))
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+
+	if idleSpawns.Load() != 1 {
+		t.Fatalf("expected strictly 1 idle worker across %d parallel Stop hooks, got %d", parallel, idleSpawns.Load())
 	}
 }

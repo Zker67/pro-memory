@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/redact"
@@ -389,5 +392,74 @@ func TestPruneProjects(t *testing.T) {
 	}
 	if _, err := st.GetProjectByKey("real-app-33333333"); err != nil {
 		t.Fatalf("expected valid project to stay registered: %v", err)
+	}
+}
+
+func TestAtomicPromptAndSpawnWindowGates(t *testing.T) {
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "state.db")
+	st, err := Open(home, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// 1) Concurrent CheckAndMarkPrompt calls across separate connections must admit strictly one winner.
+	const workers = 8
+	var promptWins atomic.Int32
+	var wg sync.WaitGroup
+	startCh := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			connSt, openErr := Open(home, dbPath)
+			if openErr != nil {
+				return
+			}
+			defer connSt.Close()
+			<-startCh
+			if isNew, markErr := connSt.CheckAndMarkPrompt("sess-race", "hash-abc"); markErr == nil && isNew {
+				promptWins.Add(1)
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+	if promptWins.Load() != 1 {
+		t.Fatalf("expected strictly 1 CheckAndMarkPrompt winner under concurrency, got %d", promptWins.Load())
+	}
+
+	// 2) Concurrent TryClaimSpawnWindow calls within the guard window must admit strictly one winner.
+	now := time.Now().Unix()
+	var spawnWins atomic.Int32
+	startCh2 := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			connSt, openErr := Open(home, dbPath)
+			if openErr != nil {
+				return
+			}
+			defer connSt.Close()
+			<-startCh2
+			if claimed, claimErr := connSt.TryClaimSpawnWindow("last_spawn_at", now, 15); claimErr == nil && claimed {
+				spawnWins.Add(1)
+			}
+		}()
+	}
+	close(startCh2)
+	wg.Wait()
+	if spawnWins.Load() != 1 {
+		t.Fatalf("expected strictly 1 TryClaimSpawnWindow winner under concurrency, got %d", spawnWins.Load())
+	}
+
+	// 3) Re-claiming inside window fails; re-claiming after window elapses succeeds.
+	if claimed, err := st.TryClaimSpawnWindow("last_spawn_at", now+5, 15); err != nil || claimed {
+		t.Fatalf("expected claim inside 15s window to be rejected, got claimed=%v err=%v", claimed, err)
+	}
+	if claimed, err := st.TryClaimSpawnWindow("last_spawn_at", now+16, 15); err != nil || !claimed {
+		t.Fatalf("expected claim after 15s window to succeed, got claimed=%v err=%v", claimed, err)
 	}
 }

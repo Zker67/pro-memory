@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -41,9 +42,16 @@ const (
 	LastSyncWatermarkKey  = "last_sync_at"
 	LastSpawnWatermarkKey = "last_spawn_at"
 
-	spawnGuardSeconds  = 15
-	catchupBudget      = 50 * time.Millisecond
-	pendingDeliveryTTL = 30 * time.Minute
+	spawnGuardSeconds     = 15
+	catchupBudget         = 250 * time.Millisecond
+	catchupSpawnFinishCap = 1000 * time.Millisecond
+	pendingDeliveryTTL    = 30 * time.Minute
+)
+
+const (
+	catchupStateChecking int32 = iota
+	catchupStateSpawning
+	catchupStateTimedOut
 )
 
 // BackgroundSpawner is injectable for tests; defaults to detached immediate background sync (used for catch-up).
@@ -514,12 +522,6 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 			return []byte("{}"), nil
 		}
 
-		// Short anti-race guard prevents rapid parallel Stop hooks from spawning duplicate workers before sync.lock is created.
-		now := time.Now().Unix()
-		if withinWindow(st, LastSpawnWatermarkKey, now, spawnGuardSeconds) {
-			return []byte("{}"), nil
-		}
-
 		// For hook-only mode (no Wake), verify queue already reached the configured threshold before spawning.
 		// When Wake is active, Wake may lag a few seconds flushing the latest turn, so spawn the idle-debounce
 		// worker and let it evaluate mature messages after idle_grace_seconds.
@@ -532,7 +534,17 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 			}
 		}
 
-		_ = st.SetWatermark(LastSpawnWatermarkKey, strconv.FormatInt(now, 10))
+		if ctx.Err() != nil {
+			return []byte("{}"), nil
+		}
+
+		// Atomically claim the short anti-race window so rapid parallel Stop hooks cannot spawn duplicate workers
+		// before sync.lock is created.
+		now := time.Now().Unix()
+		claimed, claimErr := st.TryClaimSpawnWindow(LastSpawnWatermarkKey, now, spawnGuardSeconds)
+		if claimErr != nil || !claimed {
+			return []byte("{}"), nil
+		}
 		if exe, err := os.Executable(); err == nil && exe != "" {
 			_ = BackgroundIdleSpawner(exe)
 		}
@@ -567,7 +579,9 @@ func withinWindow(st *store.Store, key string, now int64, windowSec int) bool {
 }
 
 // runBoundedCatchup checks for mature unconsolidated backlog on SessionStart after static header output is built,
-// ensuring catch-up never delays or breaks SessionStart injection.
+// ensuring catch-up never delays or breaks SessionStart injection while guaranteeing that once a child process spawn
+// (CreateProcessW on Windows) has started, the parent waits for cmd.Start() to finish before exiting so no suspended
+// zombie child process can ever be leaked.
 func runBoundedCatchup(homeDir string, cfg config.Config, budget time.Duration) {
 	if !cfg.Sync.AutoTrigger || syncer.IsLocked(homeDir) {
 		return
@@ -575,22 +589,38 @@ func runBoundedCatchup(homeDir string, cfg config.Config, budget time.Duration) 
 	if err := llm.NewClient(homeDir, cfg).Ready(); err != nil {
 		return
 	}
+	var state atomic.Int32
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		maybeSpawnCatchupSync(homeDir, cfg)
+		maybeSpawnCatchupSync(homeDir, cfg, &state)
 	}()
 	if budget <= 0 {
 		<-done
 		return
 	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(budget):
+		return
+	case <-timer.C:
+		if state.CompareAndSwap(catchupStateChecking, catchupStateTimedOut) {
+			// Cancelled cleanly before spawn started; safe to return immediately.
+			return
+		}
+		// Goroutine already transitioned into catchupStateSpawning: wait for cmd.Start() to complete
+		// so Windows ExitProcess never aborts CreateProcessW before NtResumeThread.
+		finishTimer := time.NewTimer(catchupSpawnFinishCap)
+		defer finishTimer.Stop()
+		select {
+		case <-done:
+		case <-finishTimer.C:
+		}
 	}
 }
 
-func maybeSpawnCatchupSync(homeDir string, cfg config.Config) {
+func maybeSpawnCatchupSync(homeDir string, cfg config.Config, state *atomic.Int32) {
 	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
 	if err != nil {
 		return
@@ -608,24 +638,47 @@ func maybeSpawnCatchupSync(homeDir string, cfg config.Config) {
 		return
 	}
 
-	var maturePending int64
-	wake := collector.NewWakeAdapter(cfg.Collector)
-	if cfg.Collector.Mode == "wake" || (cfg.Collector.Mode == "auto" && wake.Available()) {
-		cur, _ := st.GetWatermark(collector.WakeSourceName)
-		if n, err := wake.CountMatureSince(cur, cfg.Sync.IdleGraceSeconds); err == nil {
-			maturePending += n
-		}
+	minRequired := int64(cfg.Sync.MinNewMessages)
+	if minRequired < 1 {
+		minRequired = 1
 	}
+
+	var maturePending int64
+	// Check local hook capture_queue first (sub-millisecond on tiny state.db) so we avoid opening a large wake.db
+	// whenever hook captures already meet the threshold.
 	if cfg.Collector.Mode == "hook" || cfg.Collector.Mode == "auto" {
 		if n, err := st.PendingMatureCaptureCount(cfg.Sync.IdleGraceSeconds); err == nil {
 			maturePending += n
 		}
 	}
-	if maturePending < int64(cfg.Sync.MinNewMessages) {
+	if maturePending < minRequired {
+		if state != nil && state.Load() == catchupStateTimedOut {
+			return
+		}
+		wake := collector.NewWakeAdapter(cfg.Collector)
+		if cfg.Collector.Mode == "wake" || (cfg.Collector.Mode == "auto" && wake.Available()) {
+			cur, _ := st.GetWatermark(collector.WakeSourceName)
+			if n, err := wake.CountMatureSince(cur, cfg.Sync.IdleGraceSeconds); err == nil {
+				maturePending += n
+			}
+		}
+	}
+	if maturePending < minRequired {
+		return
+	}
+	if syncer.IsLocked(homeDir) {
 		return
 	}
 
-	_ = st.SetWatermark(LastSpawnWatermarkKey, strconv.FormatInt(now, 10))
+	// Commit to spawning only if the check budget has not expired; once CAS succeeds, runBoundedCatchup waits for done.
+	if state != nil && !state.CompareAndSwap(catchupStateChecking, catchupStateSpawning) {
+		return
+	}
+
+	claimed, claimErr := st.TryClaimSpawnWindow(LastSpawnWatermarkKey, time.Now().Unix(), spawnGuardSeconds)
+	if claimErr != nil || !claimed {
+		return
+	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		_ = BackgroundSpawner(exe)
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -718,6 +719,59 @@ func (s *Store) SetWatermark(source, cursor string) error {
 	return err
 }
 
+// TryClaimSpawnWindow atomically checks whether key is outside windowSec and records now as the new cursor
+// inside a BEGIN IMMEDIATE transaction, preventing concurrent hooks from spawning duplicate background workers.
+func (s *Store) TryClaimSpawnWindow(key string, now int64, windowSec int) (bool, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return true, nil
+	}
+	conn, err := s.db.Conn(context.Background())
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	if windowSec > 0 {
+		var prev string
+		err := conn.QueryRowContext(context.Background(), `SELECT cursor FROM watermarks WHERE source = ?`, key).Scan(&prev)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		if err == nil && prev != "" {
+			if lastTs, parseErr := strconv.ParseInt(prev, 10, 64); parseErr == nil && now-lastTs < int64(windowSec) {
+				if _, cErr := conn.ExecContext(context.Background(), `COMMIT`); cErr == nil {
+					committed = true
+				}
+				return false, nil
+			}
+		}
+	}
+
+	if _, err := conn.ExecContext(context.Background(), `
+		INSERT INTO watermarks(source, cursor, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(source) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at
+	`, key, strconv.FormatInt(now, 10), now); err != nil {
+		return false, err
+	}
+	if _, err := conn.ExecContext(context.Background(), `COMMIT`); err != nil {
+		return false, err
+	}
+	committed = true
+	return true, nil
+}
+
 func (s *Store) DeleteWatermark(source string) error {
 	_, err := s.db.Exec(`DELETE FROM watermarks WHERE source = ?`, source)
 	return err
@@ -809,26 +863,52 @@ func (s *Store) MarkCapturesProcessed(ids []int64) error {
 	return tx.Commit()
 }
 
-// CheckAndMarkPrompt returns true if promptHash is new for sessionID and updates the state.
+// CheckAndMarkPrompt atomically returns true if promptHash is new for sessionID and updates the state
+// inside a BEGIN IMMEDIATE transaction so concurrent hooks for the same turn cannot pass twice.
 func (s *Store) CheckAndMarkPrompt(sessionID, promptHash string) (bool, error) {
 	if sessionID == "" || promptHash == "" {
 		return true, nil
 	}
+	conn, err := s.db.Conn(context.Background())
+	if err != nil {
+		return true, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
+		return true, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
 	var prev string
-	err := s.db.QueryRow(`SELECT last_prompt_hash FROM inject_state WHERE session_id = ?`, sessionID).Scan(&prev)
+	err = conn.QueryRowContext(context.Background(), `SELECT last_prompt_hash FROM inject_state WHERE session_id = ?`, sessionID).Scan(&prev)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return true, err
 	}
 	if prev == promptHash {
+		if _, cErr := conn.ExecContext(context.Background(), `COMMIT`); cErr == nil {
+			committed = true
+		}
 		return false, nil
 	}
 	now := time.Now().Unix()
-	_, err = s.db.Exec(`
+	if _, err := conn.ExecContext(context.Background(), `
 		INSERT INTO inject_state(session_id, last_prompt_hash, injected_fact_ids, session_started, updated_at)
 		VALUES (?, ?, '', 0, ?)
 		ON CONFLICT(session_id) DO UPDATE SET last_prompt_hash = excluded.last_prompt_hash, updated_at = excluded.updated_at
-	`, sessionID, promptHash, now)
-	return true, err
+	`, sessionID, promptHash, now); err != nil {
+		return true, err
+	}
+	if _, err := conn.ExecContext(context.Background(), `COMMIT`); err != nil {
+		return true, err
+	}
+	committed = true
+	return true, nil
 }
 
 // GetInjectedFactIDs returns the set of fact IDs already injected in this session.
