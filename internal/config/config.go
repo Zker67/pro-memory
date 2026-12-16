@@ -31,7 +31,7 @@ const (
 	DefaultMaxCandidates     = 80
 	DefaultMinNoul           = 0.55
 	DefaultCrossProjectLimit = 2
-	DefaultPlannedTTLDays    = 30
+	DefaultPlannedTTLDays    = 7
 	DefaultTombstoneDays     = 180
 	DefaultProjectIndexLines = 6
 	DefaultProjectIndexBytes = 600
@@ -107,6 +107,9 @@ type InjectionConfig struct {
 	MinScore     float64 `json:"min_score"`
 	PromptRecall bool    `json:"prompt_recall"`
 	Enabled      bool    `json:"enabled"`
+	// HubLightHeader keeps SessionStart in role=hub roots to the global profile plus a minimal hub block,
+	// and mounts a targeted sub-project's notes on demand at prompt time instead of the hub's mixed notes.
+	HubLightHeader bool `json:"hub_light_header"`
 }
 
 type SyncConfig struct {
@@ -167,11 +170,12 @@ func Default() Config {
 			ProjectIndexMaxBytes:  DefaultProjectIndexBytes,
 		},
 		Injection: InjectionConfig{
-			TimeoutMS:    DefaultInjectTimeoutMS,
-			RecallLimit:  DefaultRecallLimit,
-			MinScore:     DefaultRecallMinScore,
-			PromptRecall: true,
-			Enabled:      true,
+			TimeoutMS:      DefaultInjectTimeoutMS,
+			RecallLimit:    DefaultRecallLimit,
+			MinScore:       DefaultRecallMinScore,
+			PromptRecall:   true,
+			Enabled:        true,
+			HubLightHeader: true,
 		},
 		Sync: SyncConfig{
 			AutoTrigger:            true,
@@ -703,6 +707,12 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid injection.enabled %q (expected true|false)", value)
 		}
 		c.Injection.Enabled = b
+	case "injection.hub_light_header":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid injection.hub_light_header %q (expected true|false)", value)
+		}
+		c.Injection.HubLightHeader = b
 	case "sync.auto_trigger":
 		b, err := strconv.ParseBool(value)
 		if err != nil {

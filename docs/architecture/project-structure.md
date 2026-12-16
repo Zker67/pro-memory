@@ -27,7 +27,7 @@ pro-memory/
 │   │   └── reposync.go           # 跨机随行模式（.pro-memory/notes.md + facts.jsonl）、SHA-256 指纹增量同步
 │   ├── collector/
 │   │   ├── collector.go          # 统一 Message 模型、按会话折叠连续 assistant 与按项目分组
-│   │   ├── filter.go             # 本地噪音预过滤（跳过 tool/寒暄、剥离 IDE/宿主 XML 包裹块、折叠长代码块）
+│   │   ├── filter.go             # 本地噪音预过滤（跳过 tool/寒暄、丢弃并剥离 Wake 工具调用壳、剥离 IDE/宿主 XML 包裹块、折叠长代码块）
 │   │   ├── wake.go               # Wake SQLite 严格只读增量适配器（水位线、静默期窗口、子代理/侧链跳过与陈年重索引防护）
 │   │   ├── hookqueue.go          # 无 Wake 环境下的 Hook 队列适配器（支持静默期过滤）
 │   │   └── legacy.go             # 遗留 .ai_memory/ 扫描、空模板过滤与只读提炼
@@ -44,11 +44,14 @@ pro-memory/
 │   ├── syncer/
 │   │   ├── activity.go           # ~/.pro-memory/activity.ts 轻量活跃时间戳（零 SQLite 锁竞争）
 │   │   ├── wait.go               # 脱离式空闲防抖等待循环（idle_grace_seconds / max_wait_seconds / cooldown）
-│   │   ├── lock.go               # ~/.pro-memory/sync.lock 原子防重入文件锁（支持 Touch 续期与陈旧锁接管）
+│   │   ├── lock.go               # ~/.pro-memory/sync.lock 原子防重入文件锁（Touch 续期、PID 存活校验回收孤儿锁、waiting/running 状态与前台让锁）
+│   │   ├── pid_windows.go        # Windows 进程存活探测（OpenProcess + GetExitCodeProcess）
+│   │   ├── pid_unix.go           # macOS / Linux 进程存活探测（kill 0）
 │   │   ├── spawn_windows.go      # Windows 无黑框脱离终端后台派生（CREATE_NO_WINDOW | DETACHED_PROCESS）
 │   │   └── spawn_unix.go         # macOS / Linux 脱离会话后台派生（Setsid）
 │   ├── hook/
 │   │   ├── runtime.go            # 毫秒级 Hook 执行器（硬超时熔断、四宿主协议适配、空闲防抖触发与 SessionStart 补扫）
+│   │   ├── hub.go                # role=hub 轻静态头与提问时子项目按需挂载（会话去重、realm 硬边界、有界预算）
 │   │   └── installer.go          # Claude Code / Codex / Antigravity / Gemini CLI hooks 安装与卸载（自动备份）
 │   ├── ops/                      # CLI 与 pkg/app 共用的操作（新增/编辑/遗忘/恢复/复核及其批量版、精确检索、项目编辑/扫描/画像/随行），见目录内 README.md
 │   └── doctor/doctor.go          # 脱敏健康检查

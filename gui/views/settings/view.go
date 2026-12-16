@@ -208,6 +208,7 @@ func policy(m *model.Model) {
 	rules := newForm(m, "注入与隔离", []spec{
 		{Key: "injection.enabled", Label: "自动注入记忆", Kind: kBool},
 		{Key: "injection.prompt_recall", Label: "提问时召回", Hint: "关闭后只在会话开场注入笔记", Kind: kBool},
+		{Key: "injection.hub_light_header", Label: "工作区根目录按需带入子项目", Hint: "开场只放全局档案，提到具体子项目时再带上它的笔记", Kind: kBool},
 		{Key: "recall.enforce_realm", Label: "场域隔离", Hint: "不同场域的项目之间互不召回、互不写入", Kind: kBool},
 		{Key: "sync.planned_ttl_days", Label: "计划有效期（天）", Hint: "填 0 不过期", Kind: kNum, Min: 0, Max: 3650, Step: 1},
 		{Key: "sync.tombstone_days", Label: "防复活墓碑（天）", Hint: "遗忘的记忆在这段时间内不会被整理写回", Kind: kNum, Min: 0, Max: 3650, Step: 1},

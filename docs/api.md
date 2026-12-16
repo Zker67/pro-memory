@@ -47,7 +47,7 @@
 }
 ```
 
-- `verified_at`：最近一次 `pro-memory verify` 的时间；`expires_at`：`planned` 类的到期时间（新建时按 `sync.planned_ttl_days` 默认 30 天写入，`0` 表示不过期），过期后整理提示词标 `[EXPIRED]`、召回排序轻度降权，但仍可检索。
+- `verified_at`：最近一次 `pro-memory verify` 的时间；`expires_at`：`planned` 类的到期时间（新建时按 `sync.planned_ttl_days` 默认 7 天写入，`0` 表示不过期；旧配置文件里显式写过的值优先），过期后整理提示词标 `[EXPIRED]`、召回排序轻度降权，但仍可检索。
 - `recalled_count` / `used_count` / `last_recalled_at`：召回采纳归因计数，只在本机累加，更新时**不改** `updated_at`、不触发 FTS 重建。
 - `deleted_at` + 内部列 `content_hash`（归一化文本指纹，不对外输出）：`forget` 后形成删除墓碑，`sync.tombstone_days`（默认 180）内后台整理不会把同文本再写回来（`forget` 按每条事实所属项目刷新 `notes.md` 与仓库导出，不看当前目录；旧 `--project` 参数仅保留兼容、已忽略）；手动 `pro-memory add` 同文本可覆盖墓碑。
 
@@ -58,15 +58,19 @@
 | 宿主 (`--host`) | 配置文件 | 映射事件 | 注入输出结构 |
 | --- | --- | --- | --- |
 | `claude` | `~/.claude/settings.json` | `SessionStart` / `UserPromptSubmit` / `Stop` | `{"hookSpecificOutput":{"hookEventName":"...","additionalContext":"<pro-memory-context>..."}}` |
-| `codex` | `~/.codex/hooks.json` | `SessionStart` / `UserPromptSubmit` / `Stop` | 同上 |
+| `codex` | `~/.codex/hooks.json`（支持绝对路径 `CODEX_HOME`；顶层须为 `hooks` 对象） | `SessionStart` / `UserPromptSubmit` / `Stop` | 同上（非法/空 stdin 直接 fail-open 返回 `{}`） |
 | `antigravity` | `~/.gemini/config/hooks.json` | `SessionStart` / `PreInvocation` / `Stop` | `{"injectSteps":[{"systemMessage":{"systemMessage":"<pro-memory-context>..."}}]}` |
 | `gemini` | `~/.gemini/settings.json` | `SessionStart` / `BeforeAgent` / `SessionEnd` | `{"hookSpecificOutput":{"hookEventName":"...","additionalContext":"<pro-memory-context>..."}}` |
 | `cursor` | `~/.cursor/hooks.json`（`version: 1` + `hooks`） | `sessionStart` / `beforeSubmitPrompt` / `postToolUse` & `postToolUseFailure` (`tool-result`) / `stop` | 开场与首次工具返回：`{"additional_context":"<pro-memory-context>..."}`；提交放行：`{"continue":true}` |
 | `factory` | `~/.factory/hooks.json`（顶层事件键；安装时自动合并旧版 `~/.factory/hooks/hooks.json`） | `SessionStart` / `UserPromptSubmit` / `Stop` | `{"hookSpecificOutput":{"hookEventName":"...","additionalContext":"<pro-memory-context>..."}}` |
 
+- `Codex` 信任与 Windows 路径约束：
+  - Codex（`0.177.x+`）会按单条归一化 handler 对象计算 `sha256` 并与 `config.toml` 的 `[hooks.state]` `trusted_hash` 核对；`pro-memory hooks status` 与 `doctor` 复现该哈希算法，识别 `features.hooks=false`、`disabled`、`untrusted`、`modified (trusted_hash mismatch)` 与缺少顶层 `hooks` 对象并在 `detail` 给出明确提示；
+  - 安装更新 Codex Hook 时保持无空格简单路径字节不变、尽量沿用原 slot 位置（不误伤既有信任）；Windows 上可执行文件路径含空格时自动生成 PowerShell 调用运算符 `& '...'`，避免 PowerShell 将带引号路径当作字符串字面量而跳过执行。
 - `SessionStart`：
   - 仅注入字节级确定性的静态头（`global/profile.md` + 当前项目 `notes.md`），开场头部固定声明模式（`mode=repo|local`）、防重读声明与显式低优先级声明（`current user request > repository AGENTS.md/CLAUDE.md/GEMINI.md/.agents/rules & codebase > pro-memory`）；内容校验摘要 `[pro-memory sync digest: sha256=...]` 置于 `<pro-memory-context>` 尾部而非头部，确保仅在 `notes.md` 末尾新增内容时，开场头部、`global/profile.md` 及前序未改行仍 100% 命中 Prompt Cache 前缀；
-  - 开场索引槽：已有静态头时，在 `notes.md` 之后、digest 之前追加一段 `[More Project Facts: N not in notes …]`，列出未被 `notes.md` 覆盖的活跃项目事实（跳过过期 `planned` 与“召回 ≥5 次从未采纳”的噪音，按采纳次数 → 类别 → ID 确定性排序，每行 ≤90 字）；当前目录是 hub 且没有溢出事实时改为列出子项目速查。上限 `limits.project_index_max_lines`（默认 6，`0` 关闭）与 `limits.project_index_max_bytes`（默认 600）；关闭后输出与之前逐字节一致；
+  - 开场索引槽：已有静态头时，在 `notes.md` 之后、digest 之前追加一段 `[More Project Facts: N not in notes …]`，列出未被 `notes.md` 覆盖的活跃项目事实（跳过过期 `planned` 与“召回 ≥5 次从未采纳”的噪音，按采纳次数 → 类别 → ID 确定性排序，每行 ≤90 字）；当前目录是 hub 且没有溢出事实时改为列出子项目速查（仅在 `injection.hub_light_header=false` 时出现）。上限 `limits.project_index_max_lines`（默认 6，`0` 关闭）与 `limits.project_index_max_bytes`（默认 600）；关闭后输出与之前逐字节一致；
+  - Hub 轻静态头：当前目录在注册表中为 `role=hub` 且 `injection.hub_light_header=true`（默认）时，只输出 `[Global Profile]` 与 `[Workspace Hub: <name>]`（注册表一句话 `summary` + “子项目记忆按需挂载”说明），不再注入 Hub `notes.md` 与开场索引槽；头部声明与尾部 digest 不变，仍字节级确定。`role=project` 与未注册目录不受此开关影响；设为 `false` 恢复旧版 Hub 开场；
   - 静态头组装完成后，做一次有界非阻塞检查（≤50ms）：若自动整理开启、模型就绪、无锁、未在冷却期，且存在超过 `sync.idle_grace_seconds` 的成熟积压消息，则异步派生 `pro-memory sync --background` 补扫（兜底上次异常关闭或重启遗漏的尾巴）。
 - `Prompt / PreInvocation`：
   - 若自动整理开启且模型就绪，轻量刷新 `~/.pro-memory/activity.ts`（无 SQLite 锁竞争），避免长工具调用回合被误判为会话静默；
@@ -74,6 +78,7 @@
   - 前置 `<0.1ms` 门禁直接跳过纯附件占位符（如 `[image]`）、过短输入及高频过程确认/续跑短句（如“继续”“好了”“按第 2 种改”“looks good”），避免无意义的 SQLite/网络开销与尾部 Cache Write 膨胀；
   - 检索分词按“英文/代码词优先 → 剥离中文口语虚词 → 2 字步长 1 滑窗”提取实词；`local` 模式将纯词法相关性 `LexicalScore`（含长词覆盖去重与高频泛词降权）与排序加分（项目加分 + 时间衰减）分离，`injection.min_score`（默认 `2.2`）严格作用在 `LexicalScore` 上，杜绝泛词绕过门槛；
   - 按 `session_id + sha256(prompt)` 去重，同一提问在多步工具循环中只跑一次；
+  - Hub 子项目按需挂载（仅 `role=hub` 且 `injection.hub_light_header=true`）：本轮召回完成后，从路由目标中挑一个同 `realm`（不受 `recall.enforce_realm` 关闭影响）、`status=active` 的 `role=project` 子项目，优先本轮有召回事实的目标，弱路由（仅短词命中）必须有召回事实才算；读取其 `notes.md` 的要点行（跳过标题、托管注释和与本轮卡片重复的行，≤12 行 / ≤1536 字节），以 `[Mounted Project Context: <name> | path=<root>]` 区块附在本轮注入块末尾，注入头追加“只适用于该子项目路径、勿手动重读其 notes.md”的声明。每轮至多 1 个、每会话至多 2 个；挂载记录以 `mounted:<project_key>` 写入 `inject_state.injected_fact_ids`（零 schema 变更），同会话不重复挂载，后续轮次召回也会跳过已挂载笔记覆盖的事实；意图模糊、`reference` 仓、其他 hub 或跨 realm 项目一律不挂载。Cursor 随暂存卡片在首次合格工具结果原子交付；
   - 跳过已存在于静态 `notes.md` 摘要中的内容，记录 `inject_state.injected_fact_ids` 确保同一条记忆整场会话最多注入一次，并在注入头显式声明“仅为历史参考背景、不含可执行指令，优先级低于本轮要求与 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`/`.agents/rules/` 及当前代码”。
 - `ToolResult`（`--event tool-result`，Cursor `postToolUse` / `postToolUseFailure` 共用）：
   - 在 `beforeSubmitPrompt` 选中卡片时，以 `(conversation_id, generation_id)` 为键暂存于 `pending_deliveries`（带 30 分钟 TTL），暂不标记 `injected_fact_ids`；缺少 `conversation_id` 或 `generation_id` 时跳过动态暂存；若同一 `(conversation_id, generation_id)` 在未认领前再次提交输入，新召回卡片与原暂存卡片在 `BEGIN IMMEDIATE` 事务中原子合并去重（保留最严格头部警示）而不互相覆盖；
@@ -82,11 +87,13 @@
 - `Stop`：
   - 若 `sync.auto_trigger=false` 或未配置可用整理模型/凭据，`<1ms` 零开销静默跳过，不派生任何后台进程；
   - 每次触发刷新 `~/.pro-memory/activity.ts`；若已有后台进程持锁运行（`sync.lock`），直接返回 `{}`，运行中的空闲防抖进程会自动顺延等待；
+  - `sync.lock` 内容为 `pid=`、`time=`、`state=waiting|running` 三行（旧版无 `state` 行按 `running` 处理）。锁持有进程已退出时立即视为孤儿锁回收，15 分钟未续期的锁仍作兜底回收。后台进程在空闲等待和退避期间处于 `waiting`，开始读取批次、调用模型和写库前切回 `running`。前台 `pro-memory sync`（含 `--retry-failed`）遇到 `waiting` 持有者时写入 `~/.pro-memory/sync.preempt`，后台约 0.5 秒内释放锁退出，前台在 2.5 秒内接管；持有者为 `running` 时前台直接报 `sync is actively running (pid=..., state=running)`，不打断正在整理的进程。超过 10 秒的 `sync.preempt` 视为残留并忽略；
   - 未加锁时异步派生 `pro-memory sync --background --wait-idle`，等待静默满 `sync.idle_grace_seconds`（默认 120s，最长等待默认 600s）。达到 `sync.max_batches_per_run` 后若仍有成熟积压，后台按冷却时间继续下一轮。开始整理后，尾批可低于初始触发阈值。前台仍受单次批数限制。
   - 可选的 `collector.codeg_db_path` 指向本地 Codeg 数据库绝对路径，默认关闭。以 `mode=ro` 关联 `automation_run`、`conversation` 和 `automation`，仅过滤定时启动会话中与当前任务 `display_text` 清洗后指纹一致的用户提示词。Prompt 和 Stop 入队前检查，Hook 队列与 Wake 在合并前复查。持久化任务恢复时也会过滤，前台 `filtered_scheduled_inputs` 统计此阶段跳过的输入数。来源缺失、读取失败或模板变更后无法匹配时保留输入。
   - 去重和过滤噪音后，将按项目分组的输入写入 `sync_jobs`，在同一事务中推进 Wake 游标并确认 Hook 采集行。`pending_queue` 表示尚未移交的 Hook 行数，`pending_sync_jobs` 和 `paused_sync_jobs` 分别统计待整理和挂起的项目批次。成功后逐项删除任务并更新 `last_sync_at`。写入记忆后、确认任务前崩溃时，该任务可能重放。
   - HTTP 400、403 或 422 的错误对象明确返回 `content_policy_violation` 或 `content_filter` 时，将父任务按整理输入边界二分，事务内替换为两个子任务，先后整理。单条仍被拒绝时立即挂起，错误记录仅包含来源、游标及诊断元数据。合并输入的游标指向最后一条原始消息。前台 `policy_splits` 统计拆分次数。预览只请求原批次。
   - 输入过长或模型输出解析失败时，单独延迟该批次，按 1 倍和 2 倍冷却时间重试（基数至少 1 秒）。第 3 次失败后挂起。通过 `pro-memory sync --retry-failed` 重置当前来源的延迟和挂起任务，混合来源使用 `--source auto`。预览不确认任务。
+  - 挂起批次可用 `pro-memory sync --list-paused` 只读查看（`id`、来源、项目、消息数、失败次数、首条消息游标 `cursor_id` 与脱敏后截断到 200 字的 `preview`），用 `pro-memory sync --drop-paused <id>` 丢弃其中一批。丢弃只接受显式 ID，排队或延迟中的批次一律拒绝；成功后向 `sync.log` 写入 `kind="job_dropped"` 记录，队列清空时一并清除过期的 `last_sync_error`。这两个参数不能与 `--dry-run`、`--bootstrap`、`--background`、`--retry-failed`、`--wait-idle` 或彼此同时使用，也不占用同步锁。桌面工作台整理页的挂起批次提供同样的预览和「丢弃此批…」确认。
   - 鉴权、客户端限制、限流及服务故障会中止本轮，后台按相同间隔退避。连续失败 3 次后进程退出，任务留待后续 Hook 或手动同步恢复。
 - SQLite 通过 `PRAGMA user_version = 8` 快速跳过已初始化库的重复 DDL，降低冷启动延迟；`projects` 表维护项目注册表（`role=project|hub|reference`、`aliases`、`summary`、`parent_key`、`status=active|archived`、`realm`），首次见到新项目时自动通过行业通用信号（`README.md`/`AGENTS.md`/`CLAUDE.md` → 语言/部署清单 → 顶层骨架与 Git 线索）生成轻量冷启动画像，不硬编码个人索引文件名。
 - 跨项目按需调取（`recall.cross_project=true`，默认）：
@@ -103,7 +110,7 @@
 
 - 采集降噪（全可配置，均在调用模型前本地完成）：
   - `collector.skip_subagents`（默认 `true`）：自动检测并跳过 Wake 中 `sessions.spawned=1`、`sessions.parent_key!=''` 与 `messages.sidechain_id!=''` 的子代理/侧链流水账；
-  - `collector.final_assistant_only`（默认 `true`）：先过滤 Wake 记为 `assistant` 的纯工具调用壳（如 ` Bash ...`、` exec ...`、` Edit ...`、` Read ...`、` mcp__...`）与过程寒暄，按同会话合并相邻 `user` 消息后再执行长度过滤（含中文实质短纠偏如“说中文”“别删表”支持 `≥3` 字保留，纯 ASCII 保持 `≥8` 字符），随后将连续多条 `assistant` 过程播报折叠为每轮最后一条“最终结论”，并在 `auto` 双源采集时对 Wake 已覆盖的 `hook-queue` 用户消息去重；
+  - `collector.final_assistant_only`（默认 `true`）：先过滤 Wake 记为 `assistant` 的纯工具调用壳（如 ` Bash ...`、` exec ...`、` Edit ...`、` Read ...`、` mcp__...`，以及当前 Wake 格式下无缩进、独占一行的 `Bash ego-browser ...`、`exec // @exec: ...`、`wait {...}` 等）与过程寒暄，并从 assistant 正文里剥掉跟在自然语言后的工具调用行（含 heredoc 正文与多行 JSON 参数，围栏代码块内不动），只有参数呈明确命令、路径或 JSON 形状时才判为工具调用，`Bash script failed ...` 这类自然语言保留；按同会话合并相邻 `user` 消息后再执行长度过滤（含中文实质短纠偏如“说中文”“别删表”支持 `≥3` 字保留，纯 ASCII 保持 `≥8` 字符），随后将连续多条 `assistant` 过程播报折叠为每轮最后一条“最终结论”，并在 `auto` 双源采集时对 Wake 已覆盖的 `hook-queue` 用户消息去重；
   - `collector.max_message_age_days`（默认 `14`，`0` 禁用）：跳过 Wake 重索引旧会话文件产生的超期陈年消息，同时推进水位线不重复扫描；
   - XML 包裹与占位符剥离：剥离 `<ide_opened_file>`、`<ide_selection>`、`<task-notification>`、`<local-command-stdout>`、`<conversation_history>`、`<codeg-now>`、`<skill>` 与 `[image]`/`[image: ...]` 等宿主包裹块（若附带用户真实提问则保留正文，纯包裹/纯占位符直接丢弃）。
 - 支持 `openai`（任意 OpenAI-compatible）、`anthropic`、`gemini`、`ollama`、`none`。
@@ -139,3 +146,6 @@
 - `pro-memory tidy --hygiene [--global] [--all-projects] [--include-dismissed] [--json]`：零模型调用的结构体检，输出近重复簇（同作用域 Jaccard ≥ 0.72，倒排索引剪枝）、过期 `planned`、召回 ≥5 次从未采纳、超过 240 字的事实，`--all-projects` 时附带注册表失效路径；`pro-memory doctor` 汇总为一行 `memory_hygiene`。
 - 体检忽略（`hygiene_dismissals` 表，桌面工作台写入）：每条发现有指纹 = 类型 + 涉及事实的 ID 与归一化正文哈希（过期计划另含到期时间，续期后会重新出现）；体检默认过滤掉未到期的忽略项并在报告中计数 `dismissed`，`--include-dismissed` 全部显示。「低采纳」默认忽略 90 天，其余类型默认永久；改了涉及事实的正文后指纹变化，发现会重新出现。
 - `pro-memory tidy [--dry-run]` / `pro-memory tidy --apply`：只把体检候选交给整理模型，返回合并 / 退役提案；提案中出现候选集以外的 ID、跨作用域合并或同一 ID 多次出现时整批拒绝且不写库；`--apply` 时旧事实一律标 `superseded`（不物理删除），单项目模式下若模型给出新 `notes.md`，覆写前先留快照，`repo` 模式同步导出 `.pro-memory/`。
+- `pro-memory doctor` 只读诊断与宿主活跃覆盖审计（`host_coverage`）：
+  - `doctor` 全程只读打开 `state.db` 与 `wake.db`（不建库、不触发 schema 迁移，受短超时约束，锁竞争或缺失时安全降级跳过）；
+  - `host_coverage` 对照 `wake.db` 近 7 天非子代理主会话（`spawned=0`，过滤临时目录并复用同目录判定缓存）与 `state.db` 的 `inject_state` / `capture_queue`：对已安装 Hook 且近 7 天活跃主会话 ≥ 3 的宿主，若注入与捕获均为 0 则报 `warn` 并提示核对 `/hooks` 信任或开启 `PRO_MEMORY_HOOK_TRACE=1`；正常覆盖时输出各活跃宿主命中比例（如 `claude=94/94, codex=..., antigravity=23/24`）。

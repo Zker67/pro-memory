@@ -62,6 +62,7 @@ type Result struct {
 	FallbackErr    string                `json:"fallback_err,omitempty"`
 	RoutedProjects []store.ProjectRecord `json:"routed_projects,omitempty"` // external projects routed for cross-project recall
 	RouteSource    string                `json:"route_source,omitempty"`    // none | local | jev
+	RouteConfident bool                  `json:"route_confident,omitempty"` // routed targets are high-confidence (not weak term hits)
 	ProjectNames   map[string]string     `json:"project_names,omitempty"`   // project_key -> display name for cross-project labels
 	ReferenceHints []store.ProjectRecord `json:"reference_hints,omitempty"` // routed projects without recalled facts (e.g. cold/reference repos)
 	Trace          *DecisionTrace        `json:"trace,omitempty"`
@@ -186,6 +187,7 @@ func (e *Engine) Recall(ctx context.Context, projectKey, query string, limit int
 		res.Trace.RouteNoul = route.RouteNoul
 	}
 	res.RoutedProjects = route.Targets
+	res.RouteConfident = route.Confident && len(route.Targets) > 0
 	if route.Source != "" && route.Source != "none" {
 		res.RouteSource = route.Source
 	}

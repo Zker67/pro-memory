@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/url"
@@ -72,6 +73,57 @@ func (w WakeAdapter) openRO() (*sql.DB, error) {
 		}
 	}
 	return db, nil
+}
+
+var wakeHookHosts = map[string]string{
+	"claude-code": "claude", "codex": "codex", "antigravity": "antigravity",
+	"cursor": "cursor", "factory": "factory", "factory-droid": "factory", "gemini": "gemini",
+}
+
+// ActiveHostSessionIDs returns distinct native IDs of recently active primary
+// sessions. Coverage always excludes subagents, regardless of sync preferences.
+func (w WakeAdapter) ActiveHostSessionIDs(sinceDays int) (map[string][]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	db, err := w.openRO()
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	cutoff := time.Now().Unix() - int64(sinceDays)*86400
+	query := `
+		SELECT COALESCE(agent_id, ''), native_id, COALESCE(project_path, '')
+		FROM sessions
+		WHERE COALESCE(spawned, 0) = 0 AND native_id <> ''
+		  AND ((updated_at < 1000000000000 AND updated_at >= ?) OR updated_at >= ?)`
+	if wakeHasColumn(db, "sessions", "parent_key") {
+		query += " AND COALESCE(parent_key, '') = ''"
+	}
+	rows, err := db.QueryContext(ctx, query, cutoff, cutoff*1000)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string][]string)
+	seen := make(map[[2]string]bool)
+	gitDirs := make(map[string]bool)
+	for rows.Next() {
+		var agent, id, path string
+		if err := rows.Scan(&agent, &id, &path); err != nil {
+			return nil, err
+		}
+		host := wakeHookHosts[agent]
+		id = strings.TrimSpace(id)
+		key := [2]string{host, id}
+		if host == "" || id == "" || seen[key] {
+			continue
+		}
+		if !project.IsEphemeralPathCached(path, gitDirs) {
+			seen[key] = true
+			out[host] = append(out[host], id)
+		}
+	}
+	return out, rows.Err()
 }
 
 // FetchSince reads up to limit messages whose id > cursor, skipping noisy/tool turns.

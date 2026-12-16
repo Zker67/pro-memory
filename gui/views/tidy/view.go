@@ -113,6 +113,7 @@ type page struct {
 
 	slim      *slimState
 	pruneOpen *ui.Signal[bool]
+	drop      *dropState
 }
 
 func (p *page) active() bool { return p.m.Page.Peek() == model.PageOrganize }
@@ -166,6 +167,7 @@ func View(m *model.Model) {
 		}
 	})
 	PruneDialog(m, p.pruneOpen)
+	p.dropDialog()
 	p.shortcuts()
 }
 

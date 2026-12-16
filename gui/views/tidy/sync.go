@@ -24,6 +24,7 @@ var kindNames = map[string]string{
 	"llm_param_downgrade": "参数降级重试",
 	"low_signal_skip":     "无有效信号",
 	"batch_ok":            "整理完成",
+	"job_dropped":         "已手动丢弃",
 }
 
 func kindName(k string) string {
@@ -88,6 +89,9 @@ func (p *page) jobDetail(j app.SyncJobInfo) {
 		title := fmt.Sprintf("批次 #%d", j.ID)
 		ui.Text(title).Style(kit.HeadTitle)
 	}, func() {
+		if j.Paused {
+			kit.Button("丢弃此批…", func() { p.askDrop(j) }, kit.ButtonOptions{Variant: kit.Danger, Icon: "Trash2"})
+		}
 		p.syncButton(j.Paused)
 	}, func() {
 		ui.Row().Style(kit.Line, s.Gap(10), s.Wrap(true)).Children(func() {
@@ -108,10 +112,60 @@ func (p *page) jobDetail(j app.SyncJobInfo) {
 			kit.SectionHead("涉及项目", nil, nil)
 			ui.Text(strings.Join(j.Projects, "、")).Style(kit.Small)
 		}
-		ui.Text("来源：" + j.Source).Style(kit.Faint)
+		if j.Preview != "" {
+			kit.SectionHead("首条消息", nil, nil)
+			ui.Text(j.Preview).Style(kit.Body, s.LineHeight(1.7)).Selectable()
+		}
+		if j.CursorID > 0 {
+			ui.Text(fmt.Sprintf("来源 %s · 游标 %d", j.Source, j.CursorID)).Style(kit.Faint)
+		} else {
+			ui.Text("来源：" + j.Source).Style(kit.Faint)
+		}
 		if j.Paused {
 			kit.Notice("TriangleAlert", theme.Warning, func() string { return "连续失败后已挂起，恢复后会再试一次" }, nil)
 		}
+	})
+}
+
+// dropState is the batch the drop confirmation is about.
+type dropState struct {
+	open *ui.Signal[bool]
+	job  app.SyncJobInfo
+}
+
+func (p *page) askDrop(j app.SyncJobInfo) {
+	p.drop.job = j
+	p.drop.open.Set(true)
+}
+
+// dropDialog confirms dropping a paused batch.
+func (p *page) dropDialog() {
+	p.drop = &dropState{open: ui.NewSignal(false)}
+	kit.Confirm(p.drop.open, kit.ConfirmOptions{
+		Title:        "丢弃这批消息？",
+		Text:         "丢弃后这些消息不再整理，也无法恢复。",
+		ConfirmLabel: "丢弃此批",
+		Destructive:  true,
+		Body: func() {
+			if preview := p.drop.job.Preview; preview != "" {
+				ui.Column().Style(kit.Well).Children(func() {
+					ui.Text(preview).Style(kit.Body, s.MaxLines(4))
+				})
+			}
+		},
+		OnConfirm: func() { p.doDrop(p.drop.job.ID) },
+	})
+}
+
+func (p *page) doDrop(id int64) {
+	c, m := p.c, p.m
+	kit.Async(c, func() (app.SyncJobInfo, error) { return m.Svc.DropPausedSyncJob(id) }, func(_ app.SyncJobInfo, err error) {
+		if err != nil {
+			kit.Fail(c, "没有丢弃", err)
+			return
+		}
+		m.Reload()
+		kit.Done(c, "已丢弃")
 	})
 }
 

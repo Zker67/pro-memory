@@ -53,6 +53,23 @@ func TestBuildSystemPromptContainsSignalDisciplineGuardrails(t *testing.T) {
 	}
 }
 
+func TestBuildSystemPromptRejectsProgressSnapshotsAndRestrainsPlanned(t *testing.T) {
+	prompt := buildSystemPrompt(25, 40)
+	for _, want := range []string{
+		"High-yield categories first",
+		`("preference")`, `("workflow")`, `("pitfall")`, `("decision")`,
+		"NEVER store short-lived progress snapshots",
+		"not yet committed/pushed", "packaged version 0.x.y", "unit tests all green", "review scored NN",
+		`"planned" is exceptional, NOT a default bucket`,
+		`at most 1 "planned" fact per batch`,
+		"never exceed 200 characters",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("expected distillation prompt to contain %q", want)
+		}
+	}
+}
+
 func TestHubConsolidationRoutingAllowListAndReferenceProtection(t *testing.T) {
 	home := t.TempDir()
 	st, err := store.Open(home, filepath.Join(home, "state.db"))

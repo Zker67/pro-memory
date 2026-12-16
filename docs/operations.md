@@ -37,8 +37,13 @@ go -C gui tool mygo build       # 打包：gui/build/windows-amd64/Pro Memory.ex
 
 ## 故障排查
 
-1. 运行 `pro-memory doctor` 与 `pro-memory config list` 检查配置（`sync.*`、`collector.*`）、SQLite FTS5、Wake 可读性、LLM 凭据状态与四宿主 Hook 状态。
-2. 如需排查 Hook 输出，可将样例 JSON 管道喂给 `pro-memory hook --host claude --event session-start` 观察 stdout 与耗时。
-3. 若后台整理模型误改 `profile.md` 或 `notes.md`，可从 `~/.pro-memory/snapshots/` 找到覆写前自动保留的最近 5 份滚动快照手工恢复。
-4. 所有宿主 Hook 安装都会在同目录生成 `*.pro-memory-<timestamp>.bak` 备份文件，随时可回滚或运行 `pro-memory hooks uninstall --host all`。
-5. 桌面工作台里「立即整理」和宿主 Hook 提示找不到 CLI 时：把 `pro-memory.exe` 放到 `Pro Memory.exe` 同目录，或确认它在 `PATH` 上。
+1. 运行 `pro-memory doctor` 与 `pro-memory config list` 检查配置（`sync.*`、`collector.*`）、SQLite FTS5、Wake 可读性、LLM 凭据、六宿主 Hook 状态与近 7 天宿主活跃覆盖率（`host_coverage`）；`doctor` 全程只读打开数据库，不会建库或迁移版本。
+2. 如 `doctor` 的 `host_coverage` 报某已装宿主 0 触发，或 `hooks status` 提示 `Codex: review pro-memory commands in /hooks`（如 `trusted_hash mismatch` / `untrusted` / `features.hooks=false`）：在 Codex 中运行 `/hooks` 重新审核信任，或将可执行文件放到无空格路径 / 重新运行 `pro-memory hooks install --host codex`（Windows 含空格路径会自动加 PowerShell `&` 调用符）；深度排障可设置 `PRO_MEMORY_HOOK_TRACE=1` 或创建 `~/.pro-memory/hook-trace.enabled` 查看 `hook-trace.log`。
+3. 如需排查 Hook 输出，可将样例 JSON 管道喂给 `pro-memory hook --host claude --event session-start` 观察 stdout 与耗时。
+4. 若后台整理模型误改 `profile.md` 或 `notes.md`，可从 `~/.pro-memory/snapshots/` 找到覆写前自动保留的最近 5 份滚动快照手工恢复。
+5. 所有宿主 Hook 安装都会在同目录生成 `*.pro-memory-<timestamp>.bak` 备份文件，随时可回滚或运行 `pro-memory hooks uninstall --host all`。
+6. `doctor` 的 `sync_pipeline` 报挂起批次时：先 `pro-memory sync --list-paused` 看脱敏预览与游标，能重试的用 `pro-memory sync --retry-failed`，确定不值得保留（如固定触发内容审核）的用 `pro-memory sync --drop-paused <id>` 丢弃，丢弃记录在 `sync.log`（`kind=job_dropped`）。
+7. 前台 `pro-memory sync` 报 `sync is actively running (pid=..., state=running)` 时，说明另一个进程正在整理，等它结束再试；后台空闲等待中的进程会自动让锁，不会拦住前台。异常退出留下的 `sync.lock` 会按 PID 存活检查立即回收，无需手动删除。
+8. Hub 根目录（如 `IndieArk`、`Zker67`）开场只看到全局档案和一句 Hub 说明属于预期：子项目笔记会在提问点名具体子项目时以 `[Mounted Project Context: ...]` 挂载。需要旧版整块 Hub 笔记时执行 `pro-memory config set injection.hub_light_header false`（或在桌面工作台设置页关闭「工作区根目录按需带入子项目」），无需重启。
+9. `planned` 默认 7 天到期（`sync.planned_ttl_days`，`0` 不过期）；配置文件里显式写过旧值的不会被改写，如需立即用 7 天执行 `pro-memory config set sync.planned_ttl_days 7`，想恢复 30 天执行 `pro-memory config set sync.planned_ttl_days 30`。已过期的旧 `planned` 由 `tidy --hygiene` 检出、`tidy --apply` 审校退役，不会被静默删除。
+10. 桌面工作台里「立即整理」和宿主 Hook 提示找不到 CLI 时：把 `pro-memory.exe` 放到 `Pro Memory.exe` 同目录，或确认它在 `PATH` 上。

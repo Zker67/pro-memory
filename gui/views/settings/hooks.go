@@ -26,11 +26,14 @@ const (
 	hostNotInstalled
 	hostPartial
 	hostInstalled
+	hostNeedsReview
 	hostBroken
 )
 
 func stateOf(h app.HostStatus) hostState {
 	switch {
+	case h.Host == "codex" && h.Installed && h.Detail != "":
+		return hostNeedsReview
 	case h.Installed:
 		return hostInstalled
 	case strings.HasPrefix(h.Detail, "invalid JSON"):
@@ -133,7 +136,9 @@ func hooks(m *model.Model) {
 					return
 				}
 				refresh()
-				if p.install {
+				if p.install && p.host == "codex" {
+					kit.Note(c, "Codex Hook 配置已写入", "在 Codex 的 /hooks 中审核变更，确认信任后新建会话")
+				} else if p.install {
 					kit.Done(c, HostNames[p.host]+" 已接入", "重启该 Agent 后生效")
 				} else {
 					kit.Done(c, "已从 "+HostNames[p.host]+" 移除 Hook")
@@ -159,6 +164,8 @@ func hostRow(h app.HostStatus, cliErr *ui.Signal[string], preview func(string, b
 				switch st {
 				case hostInstalled:
 					kit.Chip("已安装", theme.Success)
+				case hostNeedsReview:
+					kit.Chip("需检查信任设置", theme.Warning)
 				case hostPartial:
 					kit.Chip("配置需更新", theme.Warning)
 				case hostBroken:
@@ -170,15 +177,15 @@ func hostRow(h app.HostStatus, cliErr *ui.Signal[string], preview func(string, b
 				}
 			})
 			ui.Text(h.ConfigPath).Style(kit.Meta, kit.OneLine)
-			if st == hostBroken || st == hostPartial {
+			if st == hostBroken || st == hostPartial || st == hostNeedsReview {
 				ui.Text(h.Detail).Style(kit.Small, s.TextColor(theme.Warning), s.MaxLines(2))
 			}
 		})
-		if st == hostInstalled {
+		if h.Installed {
 			kit.Button("预览卸载", func() { preview(h.Host, false) }, kit.ButtonOptions{Small: true, Variant: kit.Ghost})
 		}
 		label := "预览安装"
-		if st == hostInstalled || st == hostPartial {
+		if h.Installed || st == hostPartial {
 			label = "预览更新"
 		}
 		kit.Button(label, func() { preview(h.Host, true) }, kit.ButtonOptions{Small: true}).
@@ -245,7 +252,7 @@ func doctor(m *model.Model) {
 
 var checkNames = map[string]string{
 	"config": "配置文件", "sqlite_store": "本地数据库", "memory_hygiene": "记忆体检", "collector_wake": "Wake 采集",
-	"llm_consolidator": "整理模型", "recall_engine": "召回", "sync_pipeline": "后台整理",
+	"llm_consolidator": "整理模型", "recall_engine": "召回", "sync_pipeline": "后台整理", "host_coverage": "Hook 会话覆盖率",
 }
 
 func checkName(n string) string {

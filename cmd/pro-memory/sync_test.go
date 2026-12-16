@@ -2,20 +2,24 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Zker67/pro-memory/internal/config"
+	"github.com/Zker67/pro-memory/internal/doctor"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/syncer"
 )
 
 func syncFixture(t *testing.T, handler http.HandlerFunc, names ...string) (string, config.Config, *store.Store) {
@@ -229,5 +233,98 @@ func TestSyncDrainsPastRoundLimit(t *testing.T) {
 	checkQueue(t, st, 0, 0, 0)
 	if calls.Load() != 9 {
 		t.Fatalf("calls=%d", calls.Load())
+	}
+}
+
+func TestListAndDropPausedJobs(t *testing.T) {
+	home, cfg, st := syncFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), "reject-fixture") {
+			http.Error(w, `{"error":{"code":"content_policy_violation"}}`, 403)
+			return
+		}
+		respondOK(w)
+	})
+	err := st.EnqueueCapture(store.QueuedEvent{
+		ProjectKey: "demo", ProjectName: "demo", ProjectRoot: filepath.Join(home, "demo"),
+		SessionID: "s1", Host: "test", Text: "Remember reject-fixture with token sk-abcdefghijklmnopqrstuvwx for the deploy.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error { return cmdSync(home, cfg, []string{"--list-paused"}) })
+	if err != nil || !strings.Contains(out, "No paused sync jobs.") {
+		t.Fatalf("empty list: %q %v", out, err)
+	}
+	if err := cmdSync(home, cfg, []string{"--background"}); err != nil {
+		t.Fatal(err)
+	}
+	checkQueue(t, st, 0, 0, 1)
+	jobs, _ := st.ListSyncJobs(0)
+	id := jobs[0].ID
+
+	out, err = captureStdout(t, func() error { return cmdSync(home, cfg, []string{"--list-paused"}) })
+	if err != nil || !strings.Contains(out, fmt.Sprintf(`"id": %d`, id)) || !strings.Contains(out, "reject-fixture") ||
+		!strings.Contains(out, `"cursor_id"`) || strings.Contains(out, "sk-abcdefghijklmnop") {
+		t.Fatalf("list output: %q %v", out, err)
+	}
+
+	for _, args := range [][]string{
+		{"--list-paused", "--drop-paused", "1"},
+		{"--drop-paused", "1", "--retry-failed"},
+		{"--list-paused", "--background"},
+		{"--drop-paused", "-3"},
+	} {
+		if err := cmdSync(home, cfg, args); err == nil {
+			t.Fatalf("expected %v to be rejected", args)
+		}
+	}
+	if err := cmdSync(home, cfg, []string{"--drop-paused", "9999"}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("missing id: %v", err)
+	}
+	checkQueue(t, st, 0, 0, 1)
+
+	out, err = captureStdout(t, func() error { return cmdSync(home, cfg, []string{"--drop-paused", strconv.FormatInt(id, 10)}) })
+	if err != nil || !strings.Contains(out, `"dropped"`) {
+		t.Fatalf("drop: %q %v", out, err)
+	}
+	checkQueue(t, st, 0, 0, 0)
+	if msg, _ := st.GetWatermark(syncer.LastSyncErrorKey); msg != "" {
+		t.Fatalf("stale last error kept after the queue emptied: %q", msg)
+	}
+	log, _ := os.ReadFile(filepath.Join(home, "sync.log"))
+	if !strings.Contains(string(log), `"kind":"job_dropped"`) {
+		t.Fatalf("missing audit line: %s", log)
+	}
+	for _, c := range doctor.Run(home, cfg).Checks {
+		if c.Name == "sync_pipeline" && c.Status != "ok" {
+			t.Fatalf("doctor still warns: %+v", c)
+		}
+	}
+}
+
+func TestForegroundSyncReportsRunningHolder(t *testing.T) {
+	home, cfg, _ := syncFixture(t, func(w http.ResponseWriter, r *http.Request) { respondOK(w) }, "alpha")
+	lock := fmt.Sprintf("pid=%d\ntime=%d\nstate=running\n", os.Getppid(), time.Now().Unix())
+	if err := os.WriteFile(syncer.LockPath(home), []byte(lock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := cmdSync(home, cfg, nil)
+	if !errors.Is(err, syncer.ErrAlreadyRunning) || !strings.Contains(err.Error(), "actively running") {
+		t.Fatalf("expected running-holder error, got %v", err)
+	}
+	// A waiting background holder hands over the lock.
+	lock = strings.Replace(lock, "running", "waiting", 1)
+	if err := os.WriteFile(syncer.LockPath(home), []byte(lock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for i := 0; i < 100 && !syncer.PreemptRequested(home); i++ {
+			time.Sleep(20 * time.Millisecond)
+		}
+		_ = os.Remove(syncer.LockPath(home))
+	}()
+	if err := cmdSync(home, cfg, nil); err != nil {
+		t.Fatalf("expected foreground takeover, got %v", err)
 	}
 }

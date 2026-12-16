@@ -1,6 +1,7 @@
 package tidy
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -304,5 +305,47 @@ func TestApplyingUsesTheReportTheProposalWasMadeFor(t *testing.T) {
 	}
 	if !merged {
 		t.Fatalf("the replacement lands in beta, where its originals were: %+v", active)
+	}
+}
+
+func TestDropPausedBatch(t *testing.T) {
+	f := uitest.New(t)
+	db, err := sql.Open("sqlite", filepath.Join(f.Svc.Home(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	msgs := `[{"source":"wake","cursor_id":77,"project":{"key":"beta","name":"beta"},"role":"user","text":"用 sk-abcdefghijklmnopqrstuvwx 部署   预发环境"}]`
+	if _, err := db.Exec(`INSERT INTO sync_jobs(source, messages, failures, retry_at) VALUES ('wake', ?, 1, -1)`, msgs); err != nil {
+		t.Fatal(err)
+	}
+	f.Model.Reload()
+	tt := mount(t, f)
+	f.Model.Navigate(model.Target{Page: model.PageOrganize, View: "jobs"})
+	waitFor(t, tt, "批次 #1 · 1 条消息")
+	clickOK(t, tt, "批次 #1 · 1 条消息")
+	waitFor(t, tt, "来源 wake · 游标 77")
+	for _, text := range tt.Texts() {
+		if strings.Contains(text, "sk-abcdefghijklmnop") {
+			t.Fatalf("preview leaks a key: %q", text)
+		}
+	}
+	if !tt.HasText("用 [REDACTED] 部署 预发环境") {
+		t.Fatalf("missing redacted preview: %q", tt.Texts())
+	}
+	clickOK(t, tt, "丢弃此批…")
+	waitFor(t, tt, "丢弃这批消息？")
+	clickOK(t, tt, "丢弃此批")
+	waitFor(t, tt, "已丢弃")
+	jobs, err := f.Svc.SyncJobs(0)
+	if err != nil || len(jobs) != 0 {
+		t.Fatalf("batch should be gone: %+v %v", jobs, err)
+	}
+	if st, _ := f.Svc.SyncStatus(); st.PausedJobs != 0 {
+		t.Fatalf("paused count not refreshed: %+v", st)
+	}
+	log, _ := os.ReadFile(filepath.Join(f.Svc.Home(), "sync.log"))
+	if !strings.Contains(string(log), `"kind":"job_dropped"`) || !strings.Contains(string(log), `"mode":"gui"`) {
+		t.Fatalf("missing audit line: %s", log)
 	}
 }

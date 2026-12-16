@@ -39,7 +39,7 @@ func Resolve(dir string) Identity {
 	if info, err := os.Stat(clean); err == nil && !info.IsDir() {
 		clean = filepath.Dir(clean)
 	}
-	root := findGitRoot(clean)
+	root := findGitRoot(clean, nil)
 	if root == "" {
 		root = clean
 	}
@@ -67,11 +67,18 @@ func Resolve(dir string) Identity {
 	}
 }
 
-func findGitRoot(start string) string {
+func findGitRoot(start string, gitDirs map[string]bool) string {
 	cur := start
 	for {
-		gitPath := filepath.Join(cur, ".git")
-		if _, err := os.Stat(gitPath); err == nil {
+		isRoot, known := gitDirs[cur]
+		if !known {
+			_, err := os.Stat(filepath.Join(cur, ".git"))
+			isRoot = err == nil
+			if gitDirs != nil {
+				gitDirs[cur] = isRoot
+			}
+		}
+		if isRoot {
 			return cur
 		}
 		parent := filepath.Dir(cur)
@@ -141,6 +148,12 @@ func normalizeForHash(p string) string {
 // (e.g. app.codeg/chat-sessions/<date>/<uuid>, bare UUID/timestamp folder, or raw OS temp root)
 // that does not belong to a Git repository and should not be tracked as a durable project.
 func IsEphemeralPath(dir string) bool {
+	return IsEphemeralPathCached(dir, nil)
+}
+
+// IsEphemeralPathCached shares .git probes for common ancestors within one scan.
+// Pass a fresh map for each scan so a newly created repository is never missed.
+func IsEphemeralPathCached(dir string, gitDirs map[string]bool) bool {
 	clean := normalizeInputPath(dir)
 	if clean == "" {
 		return false
@@ -149,10 +162,11 @@ func IsEphemeralPath(dir string) bool {
 		clean = abs
 	}
 	clean = canonicalizeWindowsDrive(filepath.Clean(clean))
-	// Any directory inside a real Git repository resolves to that repo root and is never ephemeral.
-	if findGitRoot(clean) != "" {
-		return false
-	}
+	// Ordinary project paths need no filesystem access.
+	return looksEphemeral(dir, clean) && findGitRoot(clean, gitDirs) == ""
+}
+
+func looksEphemeral(dir, clean string) bool {
 	slash := strings.TrimRight(strings.ToLower(filepath.ToSlash(clean)), "/")
 	if slash == "" {
 		return false

@@ -225,7 +225,7 @@ func TestFactsExactSearchForgetAndVerify(t *testing.T) {
 		t.Fatalf("a fresh plan is not expired: %d", len(expired))
 	}
 	verified, err := svc.VerifyFact(plan.ID)
-	if err != nil || len(verified) != 1 || verified[0].ExpiresAt < time.Now().Add(29*24*time.Hour).Unix() {
+	if err != nil || len(verified) != 1 || verified[0].ExpiresAt < time.Now().Add(time.Duration(config.DefaultPlannedTTLDays)*24*time.Hour-time.Hour).Unix() {
 		t.Fatalf("verify extends the TTL: %+v %v", verified, err)
 	}
 }

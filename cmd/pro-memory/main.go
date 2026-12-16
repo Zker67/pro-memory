@@ -752,6 +752,8 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	background := fs.Bool("background", false, "Background mode: silent exit if locked or LLM not configured")
 	waitIdle := fs.Bool("wait-idle", false, "Wait until conversation stays idle for idle-grace seconds before consolidating")
 	retryFailed := fs.Bool("retry-failed", false, "Resume paused and delayed project batches")
+	listPaused := fs.Bool("list-paused", false, "List paused project batches with a redacted preview (read only)")
+	dropPaused := fs.Int64("drop-paused", 0, "Delete one paused project batch by job id (queued batches are refused)")
 	limit := fs.Int("limit", cfg.Limits.SyncBatchMessages, "Max messages per sync batch")
 	maxBatches := fs.Int("max-batches", cfg.Sync.MaxBatchesPerRun, "Max batches per foreground run or background round")
 	idleGrace := fs.Int("idle-grace", -1, "Ignore messages newer than N seconds (default: config sync.idle_grace_seconds; 0 disables)")
@@ -766,9 +768,27 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	if *retryFailed && (*dryRun || *bootstrap || *background) {
 		return errors.New("--retry-failed requires a foreground sync without --dry-run or --bootstrap")
 	}
+	if *listPaused || *dropPaused != 0 {
+		if *listPaused && *dropPaused != 0 {
+			return errors.New("--list-paused and --drop-paused cannot be combined")
+		}
+		if *dryRun || *bootstrap || *background || *retryFailed || *waitIdle {
+			return errors.New("--list-paused and --drop-paused cannot be combined with --dry-run, --bootstrap, --background, --retry-failed or --wait-idle")
+		}
+		if *dropPaused < 0 {
+			return errors.New("--drop-paused requires a positive job id")
+		}
+		return cmdSyncPaused(homeDir, *dropPaused)
+	}
 	var lock *syncer.Lock
 	if !*dryRun && !*bootstrap {
-		acquired, err := syncer.AcquireLock(homeDir)
+		acquire := syncer.AcquireLock
+		if !*background {
+			acquire = func(home string) (*syncer.Lock, error) {
+				return syncer.AcquireLockForeground(home, syncer.DefaultPreemptGrace)
+			}
+		}
+		acquired, err := acquire(homeDir)
 		if err != nil {
 			if errors.Is(err, syncer.ErrAlreadyRunning) && *background {
 				return nil
@@ -881,14 +901,26 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 				CooldownUntil: until,
 				OnTick:        func() { _ = lock.Touch() },
 			}
+			if lock != nil && *background {
+				// Only a background idle waiter yields; nothing is in flight until the state flips back to running.
+				_ = lock.SetState(syncer.LockStateWaiting)
+				wait.ShouldYield = func() bool { return syncer.PreemptRequested(homeDir) }
+			}
 			if *waitIdle {
 				wait.IdleGrace = time.Duration(graceSec) * time.Second
 				wait.MaxWait = time.Duration(maxWaitSec) * time.Second
 				wait.LastActivity = func() (time.Time, bool) { return syncer.LastActivityTime(homeDir) }
 			}
-			syncer.WaitForIdle(wait)
-			if time.Now().Before(until) {
-				syncer.WaitForIdle(syncer.IdleWaitOptions{CooldownUntil: until, OnTick: wait.OnTick})
+			reason := syncer.WaitForIdle(wait)
+			if reason != "preempted" && time.Now().Before(until) {
+				reason = syncer.WaitForIdle(syncer.IdleWaitOptions{CooldownUntil: until, OnTick: wait.OnTick, ShouldYield: wait.ShouldYield})
+			}
+			if lock != nil && *background {
+				if reason == "preempted" || syncer.PreemptRequested(homeDir) {
+					// A foreground sync takes over; it reads the same queue and watermarks.
+					return nil
+				}
+				_ = lock.SetState(syncer.LockStateRunning)
 			}
 		}
 
@@ -981,6 +1013,41 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		out["errors"] = worker.failures
 	}
 	printJSON(out)
+	return nil
+}
+
+// cmdSyncPaused lists paused batches, or drops one when dropID > 0. Neither
+// takes the sync lock: listing is read only and the drop deletes only a row
+// that is still paused, so it cannot race a running batch.
+func cmdSyncPaused(homeDir string, dropID int64) error {
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if dropID > 0 {
+		job, err := ops.DropPausedSyncJob(st, dropID, "foreground")
+		if err != nil {
+			return err
+		}
+		printJSON(map[string]any{"dropped": job})
+		return nil
+	}
+	jobs, err := st.ListSyncJobs(0)
+	if err != nil {
+		return err
+	}
+	paused := []store.SyncJobInfo{}
+	for _, j := range jobs {
+		if j.Paused {
+			paused = append(paused, j)
+		}
+	}
+	if len(paused) == 0 {
+		fmt.Println("No paused sync jobs.")
+		return nil
+	}
+	printJSON(map[string]any{"paused": paused})
 	return nil
 }
 
@@ -1155,6 +1222,9 @@ func cmdHooks(args []string) error {
 				return fmt.Errorf("install hook for %s: %w", h, err)
 			}
 			fmt.Printf("[dry_run=%v] installed %s hooks -> %s\n", *dryRun, h, p)
+			if h == hook.HostCodex {
+				fmt.Println("Codex: review new or modified pro-memory commands in /hooks before use. Installation does not grant trust.")
+			}
 		}
 		return nil
 	case "uninstall":

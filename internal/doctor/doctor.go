@@ -29,9 +29,14 @@ type Report struct {
 }
 
 func Run(homeDir string, cfg config.Config) Report {
+	return RunWithHooks(homeDir, cfg, hook.StatusAll())
+}
+
+// RunWithHooks uses the same host inventory as the caller's hook management view.
+func RunWithHooks(homeDir string, cfg config.Config, hosts []hook.HostStatus) Report {
 	rep := Report{
 		HomeDir: homeDir,
-		Hooks:   hook.StatusAll(),
+		Hooks:   hosts,
 	}
 
 	// 1. Config file check
@@ -51,15 +56,20 @@ func Run(homeDir string, cfg config.Config) Report {
 		wakeLatest  int64
 		hasWakeInfo bool
 	)
-	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	st, err := store.OpenReadOnly(homeDir, config.StateDBPath(homeDir))
 	if err != nil {
-		rep.Checks = append(rep.Checks, Check{Name: "sqlite_store", Status: "fail", Detail: err.Error()})
+		check := Check{Name: "sqlite_store", Status: "fail", Detail: err.Error()}
+		if os.IsNotExist(err) {
+			check.Status = "warn"
+			check.Detail = "state.db not initialized yet (run `pro-memory setup`)"
+		}
+		rep.Checks = append(rep.Checks, check)
 	} else {
+		defer st.Close()
 		hasStore = true
 		stats, _ = st.Stats("")
 		lastErrMsg, lastErrAt, _ = st.GetWatermarkWithTime(syncer.LastSyncErrorKey)
 		hygiene, hygieneErr := tidy.Inspect(st, tidy.Options{IncludeGlobal: true})
-		_ = st.Close()
 		rep.Checks = append(rep.Checks, Check{
 			Name:   "sqlite_store",
 			Status: "ok",
@@ -149,6 +159,7 @@ func Run(homeDir string, cfg config.Config) Report {
 		})
 	}
 
+	rep.Checks = append(rep.Checks, buildHostCoverageCheck(wake, st, rep.Hooks))
 	return rep
 }
 
@@ -169,7 +180,7 @@ func buildSyncPipelineCheck(stats store.Stats, lastErrMsg string, lastErrAt int6
 	}
 
 	if stats.PausedSyncJobs > 0 {
-		return Check{Name: "sync_pipeline", Status: "warn", Detail: fmt.Sprintf("%d paused project batches; inspect sync.log then run pro-memory sync --retry-failed", stats.PausedSyncJobs)}
+		return Check{Name: "sync_pipeline", Status: "warn", Detail: fmt.Sprintf("%d paused project batches; inspect them with pro-memory sync --list-paused, then run pro-memory sync --retry-failed or drop one with --drop-paused <id>", stats.PausedSyncJobs)}
 	}
 	if strings.TrimSpace(lastErrMsg) != "" {
 		errAtStr := "unknown"

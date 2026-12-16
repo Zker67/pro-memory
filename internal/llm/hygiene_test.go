@@ -85,7 +85,7 @@ func TestConsolidatorAttributionTombstonesAndPlannedTTL(t *testing.T) {
 		t.Fatalf("consolidate: %v", err)
 	}
 
-	for _, want := range []string{"Recently Recalled Facts", used.ID, ignored.ID, "Recently Deleted Facts", "Use Redis for session cache", "[EXPIRED] " + stale.Content, `"used_fact_ids":[]`} {
+	for _, want := range []string{"Recently Recalled Facts", used.ID, ignored.ID, "Recently Deleted Facts", "Use Redis for session cache", "[EXPIRED] " + stale.Content, `"used_fact_ids":[]`, "skip short-lived progress snapshots", `at most 1 "planned" and only for an explicitly deferred must-do`} {
 		if !strings.Contains(capturedUser, want) {
 			t.Fatalf("expected consolidation prompt to contain %q", want)
 		}
@@ -112,8 +112,10 @@ func TestConsolidatorAttributionTombstonesAndPlannedTTL(t *testing.T) {
 			plannedNew = &active[i]
 		}
 	}
-	if plannedNew == nil || plannedNew.ExpiresAt < time.Now().Unix()+29*86400 {
-		t.Fatalf("expected new planned fact with ~30d TTL, got %+v", plannedNew)
+	// Default planned TTL is config.DefaultPlannedTTLDays (7 days).
+	now := time.Now().Unix()
+	if plannedNew == nil || plannedNew.ExpiresAt < now+6*86400 || plannedNew.ExpiresAt > now+7*86400+60 {
+		t.Fatalf("expected new planned fact with ~7d TTL, got %+v", plannedNew)
 	}
 }
 

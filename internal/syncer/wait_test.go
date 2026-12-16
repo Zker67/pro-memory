@@ -112,3 +112,34 @@ func TestActivityMarkerAndLockTouch(t *testing.T) {
 		t.Fatalf("lock.Touch: %v", err)
 	}
 }
+
+func TestWaitForIdleYieldsOnPreempt(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var slept []time.Duration
+	ticks := 0
+	reason := WaitForIdle(IdleWaitOptions{
+		IdleGrace:    120 * time.Second,
+		MaxWait:      600 * time.Second,
+		PollInterval: 10 * time.Second,
+		Now:          func() time.Time { return now },
+		Sleep: func(d time.Duration) {
+			slept = append(slept, d)
+			now = now.Add(d)
+		},
+		LastActivity: func() (time.Time, bool) { return time.Unix(1_700_000_000, 0), true },
+		OnTick:       func() { ticks++ },
+		// Preempt arrives 12s into the wait.
+		ShouldYield: func() bool { return now.Sub(time.Unix(1_700_000_000, 0)) >= 12*time.Second },
+	})
+	if reason != "preempted" {
+		t.Fatalf("expected reason=preempted, got %q", reason)
+	}
+	for _, d := range slept {
+		if d > defaultYieldPollInterval {
+			t.Fatalf("expected sleeps capped at %v while yieldable, got %v", defaultYieldPollInterval, d)
+		}
+	}
+	if ticks != 1 {
+		t.Fatalf("expected heartbeat once per 10s poll interval, got %d ticks", ticks)
+	}
+}

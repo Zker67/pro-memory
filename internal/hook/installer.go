@@ -38,6 +38,16 @@ func hostConfigPathForHome(home, host string) (string, error) {
 	case HostClaude:
 		return filepath.Join(home, ".claude", "settings.json"), nil
 	case HostCodex:
+		// Respect the CLI's config root without redirecting explicitly isolated
+		// AtHome callers (e.g. a GUI preview or tests) into the real config.
+		if custom := strings.TrimSpace(os.Getenv("CODEX_HOME")); custom != "" {
+			if user, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == filepath.Clean(user) {
+				if !filepath.IsAbs(custom) {
+					return "", fmt.Errorf("CODEX_HOME must be an absolute directory")
+				}
+				return filepath.Join(custom, "hooks.json"), nil
+			}
+		}
 		return filepath.Join(home, ".codex", "hooks.json"), nil
 	case HostAntigravity:
 		return filepath.Join(home, ".gemini", "config", "hooks.json"), nil
@@ -118,7 +128,11 @@ func StatusAtHome(home, host string) HostStatus {
 	}
 	installed, missing := inspectHostInstalled(host, root)
 	st.Installed = installed
-	if !installed && len(missing) > 0 && len(missing) < len(expectedEventsForHost(host)) {
+	if host == HostCodex && installed {
+		st.Detail = codexTrustDetail(p, root)
+	} else if host == HostCodex && root["hooks"] == nil && len(root) > 0 && hasProMemoryHookMarker(trimmed) {
+		st.Detail = "partial install, Codex requires a top-level hooks object; reinstall and review /hooks"
+	} else if !installed && len(missing) > 0 && len(missing) < len(expectedEventsForHost(host)) {
 		st.Detail = "partial install, missing events: " + strings.Join(missing, ", ")
 	}
 	return st
@@ -203,25 +217,9 @@ func planInstall(home, host, binPath string) (string, map[string]any, error) {
 		})
 
 	case HostCodex:
-		target := root
-		if _, hasHooks := root["hooks"]; hasHooks || len(root) == 0 {
-			target = ensureMap(root, "hooks")
+		if err := installCodexHooks(root, cmdBin); err != nil {
+			return p, nil, err
 		}
-		upsertGroupedHook(target, "SessionStart", map[string]any{
-			"hooks": []map[string]any{
-				{"type": "command", "command": cmdBin + " hook --host codex --event session-start", "timeout": 2},
-			},
-		})
-		upsertGroupedHook(target, "UserPromptSubmit", map[string]any{
-			"hooks": []map[string]any{
-				{"type": "command", "command": cmdBin + " hook --host codex --event prompt", "timeout": 4},
-			},
-		})
-		upsertGroupedHook(target, "Stop", map[string]any{
-			"hooks": []map[string]any{
-				{"type": "command", "command": cmdBin + " hook --host codex --event stop", "timeout": 2},
-			},
-		})
 
 	case HostGemini:
 		hooksObj := ensureMap(root, "hooks")
@@ -422,11 +420,13 @@ func inspectHostInstalled(host string, root map[string]any) (bool, []string) {
 	case HostFactory:
 		container = root
 	case HostCodex:
-		if hooksObj, ok := root["hooks"].(map[string]any); ok {
-			container = hooksObj
-		} else {
-			container = root
+		var missing []string
+		for _, event := range codexEvents {
+			if len(event.handlers(root)) == 0 {
+				missing = append(missing, event.name)
+			}
 		}
+		return len(missing) == 0, missing
 	}
 	if container == nil {
 		return false, events
@@ -584,12 +584,19 @@ func saveJSONObjectWithBackup(path string, obj map[string]any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if orig, err := os.ReadFile(path); err == nil {
-		bak := fmt.Sprintf("%s.pro-memory-%s.bak", path, time.Now().Format("20060102-150405"))
-		_ = os.WriteFile(bak, orig, 0o600)
-	}
 	data, err := encodeJSONObject(obj)
 	if err != nil {
+		return err
+	}
+	if orig, err := os.ReadFile(path); err == nil {
+		if string(orig) == string(data) {
+			return nil
+		}
+		bak := fmt.Sprintf("%s.pro-memory-%s.bak", path, time.Now().Format("20060102-150405.000000000"))
+		if err := os.WriteFile(bak, orig, 0o600); err != nil {
+			return fmt.Errorf("back up hooks before writing: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	tmp := path + ".tmp"

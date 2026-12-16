@@ -48,13 +48,17 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
    pro-memory list --status active
    # 删除后 180 天内后台整理不会再写回
    pro-memory forget <fact-id-prefix>
-   # 确认某条仍然有效；planned 类顺延到期时间
+   # 确认某条仍然有效；planned 类顺延到期时间（默认 7 天）
    pro-memory verify <fact-id-prefix>
    ```
 4. **手动触发增量整理（Wake / Hook 队列）**
    ```bash
    pro-memory sync --dry-run
    pro-memory sync
+   # doctor 报挂起批次时：先看，再重试或按 ID 丢弃
+   pro-memory sync --list-paused
+   pro-memory sync --retry-failed
+   pro-memory sync --drop-paused <job-id>
    ```
 5. **配置后台整理模型与翻卡片模式（`local` 程序化 / `decision` 决策模型 Jev）**
    ```bash

@@ -125,6 +125,18 @@ func TestHookChangesArePreviewedBeforeTheyAreWritten(t *testing.T) {
 	}
 }
 
+func TestCodexHookNeedsReviewAfterInstall(t *testing.T) {
+	f := uitest.New(t)
+	if err := f.Svc.ApplyHook("codex", true); err != nil {
+		t.Fatal(err)
+	}
+	tt := mount(t, f)
+	clickOK(t, tt, "宿主 Hook")
+	if !tt.HasText("需检查信任设置") || !tt.HasText("预览卸载") {
+		t.Fatalf("installed Codex hooks without trust must show a warning: %q", tt.Texts())
+	}
+}
+
 func TestDoctorAndPolicyTabsRender(t *testing.T) {
 	f := uitest.New(t)
 	tt := mount(t, f)
@@ -132,7 +144,7 @@ func TestDoctorAndPolicyTabsRender(t *testing.T) {
 	for i := 0; i < 10 && !tt.HasText("本地数据库"); i++ {
 		uitest.Settle(tt)
 	}
-	if !tt.HasText("本地数据库") || !tt.HasText("复制诊断信息") {
+	if !tt.HasText("本地数据库") || !tt.HasText("复制诊断信息") || !tt.HasText("Hook 会话覆盖率") {
 		t.Fatalf("doctor checks: %q", tt.Texts())
 	}
 	clickOK(t, tt, "预算与策略")

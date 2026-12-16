@@ -46,6 +46,9 @@ plans/
 
 | 计划 | 状态 | 说明 |
 | --- | --- | --- |
+| [2026-12-16 Codex Hook 0 覆盖率排查修复与 `doctor` 覆盖率审计](./2026-12-16-codex-hook-and-coverage-audit/00-overview.md) | `[done]` | 排查并修复近 7 天 Codex 0/110 未触发 Hook 的根因；在 `doctor` 新增只读 `host_coverage` 检查项对照 `wake.db` 与 `state.db` 消除假绿灯（2 阶段） |
+| [2026-12-16 Hub 轻静态头与首轮子项目挂载 + 提炼写入收紧](./2026-12-16-hub-light-header-and-distill-tightening/00-overview.md) | `[done]` | `role=hub` 开场改轻静态头、首轮命中子项目后按需挂载核心笔记；收紧提炼 Prompt 拒写短命进度快照并将默认 `planned` TTL 压至 7 天（2 阶段） |
+| [2026-12-16 同步管道健壮性修复](./2026-12-16-sync-pipeline-resilience/00-overview.md) | `[done]` | 同步锁 PID 存活校验与空闲等待礼貌让锁；CLI/GUI 补齐挂起批次查看与丢弃出口；`filter.go` 补全 Wake 无前导空格及尾部工具调用壳剥离（3 阶段） |
 | [2026-12-16 桌面工作台按 Kioku 布局重构](./2026-12-16-kioku-style-workbench/00-overview.md) | `[partial]` | 参照 `lonelyman0108/kioku` 的界面结构：顶栏页签 + 三栏工作台（导航 / 列表 / 详情）+ 原位编辑与历史 + 整理审校台 + 纸墨令牌；补跨作用域查询、取代式编辑、恢复、体检忽略和 CLI `edit` / `restore`（5 阶段） |
 | [2026-12-16 MyGo 原生 UI 图形化工作台](./2026-12-16-mygo-native-gui/00-overview.md) | `[partial]` | 独立 `gui/` 子模块（最新 MyGo 原生 `ui` 包，零 WebView/Node）+ 根模块 `pkg/app` 薄门面，交付记忆/快照、体检瘦身、项目场域与设置 Hook 四页桌面工作台（4 阶段）；页面结构已由「桌面工作台按 Kioku 布局重构」替换 |
 | [2026-12-16 Kioku 启发升级计划](./2026-12-16-kioku-inspired-upgrades/00-overview.md) | `[done]` | 吸收 `lonelyman0108/kioku` 的召回采纳归因、防复活墓碑、`planned` TTL、零成本体检与开场索引槽、`realm` 隔离、`search --exact`、评测指标及 LLM/脱敏韧性（4 阶段） |

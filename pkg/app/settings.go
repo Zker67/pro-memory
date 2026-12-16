@@ -126,7 +126,9 @@ func (s *Service) TestRecall(ctx context.Context) (time.Duration, error) {
 }
 
 // Doctor runs the secret-safe health checks of `pro-memory doctor`.
-func (s *Service) Doctor() DoctorReport { return doctor.Run(s.home, s.Config()) }
+func (s *Service) Doctor() DoctorReport {
+	return doctor.RunWithHooks(s.home, s.Config(), s.HookStatus())
+}
 
 // Hosts lists the agent hosts pro-memory can hook into.
 func Hosts() []string { return hook.AllHosts() }

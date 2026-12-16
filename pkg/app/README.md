@@ -11,7 +11,7 @@
 | `facts_query.go` | 列表与详情：`QueryFacts`（跨作用域分页：视图 all / recall / trash、项目含 `GlobalKey`、realm、分类、标记、字面子串、白名单排序）、`NavCounts`、`EditFact`（取代式编辑，错误 `ErrTombstoned` / `ErrDuplicate` 带 ID，`ErrFactNotActive`）、`RestoreFact`、`FactLineage`、批量 `VerifyFacts` / `ForgetFacts` / `RestoreFacts`；体检忽略 `FindingFingerprint` / `RegistryFingerprint` / `DismissFinding` / `UndismissFinding` |
 | `fact.go` | `Fact(id)`：按 ID 读一条事实（任意状态） |
 | `facts_merge.go` | `MergeFacts`（选定保留哪条与合并后正文，其余标为已取代）、`SplitFact`（第一段取代原条，其余新增，归属 / 分类 / 标签不变）；实现在 `internal/ops/merge.go` |
-| `queues.go` | 只读的 `PendingCaptures` / `SyncJobs`：待整理捕获、排队与挂起批次，整理页列出它们 |
+| `queues.go` | `PendingCaptures` / `SyncJobs`（只读：待整理捕获、排队与挂起批次及其脱敏首条预览与游标，整理页列出它们）、`DropPausedSyncJob`（丢弃一批挂起批次，实现在 `internal/ops/syncjobs.go`） |
 | `tidy_sync.go` | `Inspect`（零模型体检，`TidyScope.IncludeDismissed` 显示已忽略项）、`PlanTidy` / `ApplyTidy`、`SyncStatus`、`SyncLog`、`RunSync`（以子进程运行 `pro-memory sync`，不弹黑框） |
 | `projects.go` | `RealmImpact`、`UpdateProject`、`ScanProjects`、`PruneProjects`、`BootstrapProject`、`RepoEnable` / `RepoSync` / `RepoDisable` |
 | `settings.go` | `SetConfig` / `SetConfigs`（与 `pro-memory config set` 同样校验，批量时要么全写要么不写）、密钥写入 / 清除（只进 `credentials.json`，`KeyStatus` 只报来源）、连通测试、`Doctor`、宿主 Hook 的 `PreviewHook` / `ApplyHook` |

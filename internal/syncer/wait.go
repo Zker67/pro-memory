@@ -2,7 +2,10 @@ package syncer
 
 import "time"
 
-const defaultWaitPollInterval = 10 * time.Second
+const (
+	defaultWaitPollInterval  = 10 * time.Second
+	defaultYieldPollInterval = 500 * time.Millisecond
+)
 
 // IdleWaitOptions configures the detached idle-debounce wait loop.
 type IdleWaitOptions struct {
@@ -13,12 +16,16 @@ type IdleWaitOptions struct {
 	Now           func() time.Time
 	Sleep         func(time.Duration)
 	LastActivity  func() (time.Time, bool)
-	OnTick        func()
+	// OnTick runs about once per PollInterval to refresh the lock heartbeat.
+	OnTick func()
+	// ShouldYield is checked every YieldPollInterval; true ends the wait with "preempted".
+	ShouldYield       func() bool
+	YieldPollInterval time.Duration
 }
 
 // WaitForIdle blocks until the conversation has stayed quiet for IdleGrace (and CooldownUntil has passed),
 // or until MaxWait elapses so long marathon sessions still get consolidated periodically.
-// Returns the exit reason: "no-grace", "idle", or "max-wait".
+// Returns the exit reason: "no-grace", "idle", "max-wait", or "preempted".
 func WaitForIdle(opts IdleWaitOptions) string {
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -32,13 +39,21 @@ func WaitForIdle(opts IdleWaitOptions) string {
 	if poll <= 0 {
 		poll = defaultWaitPollInterval
 	}
+	yieldPoll := opts.YieldPollInterval
+	if yieldPoll <= 0 {
+		yieldPoll = defaultYieldPollInterval
+	}
 
 	start := nowFn()
 	if opts.IdleGrace <= 0 && (opts.CooldownUntil.IsZero() || !nowFn().Before(opts.CooldownUntil)) {
 		return "no-grace"
 	}
 
+	var sinceTick time.Duration
 	for {
+		if opts.ShouldYield != nil && opts.ShouldYield() {
+			return "preempted"
+		}
 		now := nowFn()
 		if opts.MaxWait > 0 && now.Sub(start) >= opts.MaxWait {
 			return "max-wait"
@@ -83,11 +98,16 @@ func WaitForIdle(opts IdleWaitOptions) string {
 		if step > poll {
 			step = poll
 		}
+		if opts.ShouldYield != nil && step > yieldPoll {
+			step = yieldPoll
+		}
 		if step <= 0 {
 			step = time.Millisecond
 		}
 		sleepFn(step)
-		if opts.OnTick != nil {
+		sinceTick += step
+		if opts.OnTick != nil && sinceTick >= poll {
+			sinceTick = 0
 			opts.OnTick()
 		}
 	}

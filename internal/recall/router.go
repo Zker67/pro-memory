@@ -21,6 +21,9 @@ type RouteResult struct {
 	Source       string                `json:"source"` // none | local | jev
 	CurrentIsHub bool                  `json:"current_is_hub"`
 	RouteNoul    float64               `json:"route_noul,omitempty"`
+	// Confident is true when Targets came from high-confidence local matches or Jev semantic routing,
+	// and false when they are weak local term hits kept only as a fallback.
+	Confident bool `json:"confident,omitempty"`
 }
 
 // RouteProjects determines whether the current prompt refers to one or more other registered projects.
@@ -79,6 +82,7 @@ func (e *Engine) RouteProjects(ctx context.Context, currentProjectKey, query, mo
 				Targets:      highTargets,
 				Source:       "local",
 				CurrentIsHub: isHub,
+				Confident:    true,
 			}
 		}
 		// In local mode (or when decision API key is absent), fall back to all local matches.
@@ -120,6 +124,7 @@ func (e *Engine) RouteProjects(ctx context.Context, currentProjectKey, query, mo
 		Source:       "jev",
 		CurrentIsHub: isHub,
 		RouteNoul:    noul,
+		Confident:    true,
 	}
 }
 

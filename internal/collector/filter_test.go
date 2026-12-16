@@ -115,3 +115,83 @@ func TestWakeToolShellsHostWrappersAndShortCJKDirectives(t *testing.T) {
 		t.Fatalf("expected substantive directive to survive, got ok=%v %q", ok, got)
 	}
 }
+
+func TestWakeUnindentedAndEmbeddedToolCalls(t *testing.T) {
+	// Whole-row tool calls without leading spaces (current Wake rows often start with an empty line).
+	pure := []string{
+		"Bash ego-browser nodejs <<'EOF'\nconst task = await browser.newTask()\nawait task.goto(url)\nEOF",
+		"\nBash sed -n 60,286p updates_test.go",
+		"\nBash cd /c/work/app && npx vitest run src/settings 2>&1 | grep -E \"FAIL|PASS\"",
+		"\nBash D=~/.cache/app; ls -la $D",
+		"\nBash for f in a.go b.go; do gofmt -l $f; done",
+		`wait {"cell_id":"g3:1335","yield_time_ms":1000}`,
+		"\n" + `exec // @exec: {"yield_time_ms":1} await eval(load("cua"))(["a"],"b")`,
+		"\nexec store(\"resize\",`(w,h)=>w*h`)",
+		"\nRead C:\\work\\app\\internal\\store\\projects.go",
+		"\nGlob tools/scripts/steam/*.py",
+		"\nrun_command Run go vet and full test suite",
+		"\nToolSearch select:TaskStop",
+		"\nTodoWrite {\"todos\":[\n{\"content\":\"a\",\"status\":\"pending\"}\n]}",
+		"\nmcp_codeg-mcp_get_session_info Read session 3009 info",
+	}
+	for _, s := range pure {
+		if got, ok := PrepareForConsolidation("assistant", s); ok {
+			t.Fatalf("expected pure tool row %q to be dropped, got %q", s, got)
+		}
+	}
+
+	// Prose followed by tool-call rows: keep the prose, strip every tool line.
+	embedded := []struct{ in, want string }{
+		{"先查到一个明确差别：渠道没有透传 max_tokens。\n" + `exec // @exec: {"yield_time_ms": 15000} await tools.exec_command({cmd:"rg -n max_tokens"})`,
+			"先查到一个明确差别：渠道没有透传 max_tokens。"},
+		{"Build and vet pass. Next I'll add tests.\nBash sed -n 1,60p uitest/*.go | grep -n \"Beta\"",
+			"Build and vet pass. Next I'll add tests."},
+		{"删除入口已经接上了，取消不会改动账号。\n\nwait {\"cell_id\":\"g3:1335\",\"yield_time_ms\":1000}\nRead C:\\work\\app\\README.md",
+			"删除入口已经接上了，取消不会改动账号。"},
+		{"改写测试以匹配新行为：\nBash python - <<'PY'\np='a.txt'\nprint(open(p).read())\nPY\n测试已经全部通过。",
+			"改写测试以匹配新行为：\n测试已经全部通过。"},
+	}
+	for _, c := range embedded {
+		got, ok := PrepareForConsolidation("assistant", c.in)
+		if !ok || got != c.want {
+			t.Fatalf("expected embedded tool calls stripped from %q\nwant %q\ngot ok=%v %q", c.in, c.want, ok, got)
+		}
+	}
+
+	// Natural prose that starts with a tool word must survive untouched.
+	prose := []string{
+		"Bash 脚本在 Windows PowerShell 5.1 下须用 Git Bash 调用。",
+		"Bash script failed because the PATH lacks git.",
+		"Bash is not installed on the build agent.",
+		"Bash test failed because the fixture is stale.",
+		"Read the AGENTS.md before editing files.",
+		"Read 中文版 `[id].astro` 做对称修改：",
+		"Write the migration test first:",
+		"shell 转义问题，换个方式：",
+		"Task A 完成。现在开始 Task B：密钥持久化。",
+		"Skill 已分发，各处副本和源头一致。",
+		"wait for the deploy to finish before retrying.",
+		"run_command 调用失败是因为工作目录不对。",
+	}
+	for _, s := range prose {
+		if got, ok := PrepareForConsolidation("assistant", s); !ok || got != s {
+			t.Fatalf("expected prose %q to survive, got ok=%v %q", s, ok, got)
+		}
+		multi := "结论如下：\n" + s
+		if got, ok := PrepareForConsolidation("assistant", multi); !ok || got != multi {
+			t.Fatalf("expected prose line %q after prose to survive, got ok=%v %q", s, ok, got)
+		}
+	}
+
+	// Commands shown to the user inside fenced blocks are not Wake tool rows.
+	fenced := "在终端运行：\n```bash\nBash sed -n 1,5p README.md\n```"
+	if got, ok := PrepareForConsolidation("assistant", fenced); !ok || got != fenced {
+		t.Fatalf("expected fenced example to survive, got ok=%v %q", ok, got)
+	}
+
+	// User text is never stripped, even when it quotes a tool row.
+	userText := "为什么日志里有这一行：\nBash sed -n 1,60p uitest/*.go"
+	if got, ok := PrepareForConsolidation("user", userText); !ok || got != userText {
+		t.Fatalf("expected user text untouched, got ok=%v %q", ok, got)
+	}
+}

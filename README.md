@@ -37,7 +37,7 @@
 | **双采集源（开源友好）** | 自动检测本机 `Wake` (`wake.db`) 只读增量采集；无 Wake 环境自动使用 `Stop/SessionEnd` Hook 队列兜底。 |
 | **跨机随行模式 (`repo`)** | 项目根目录存在 `.pro-memory/` 时自动识别；另一台机器 `git pull` 后按 SHA-256 增量合并进本机 FTS5，无变化 `<1ms` 跳过。 |
 | **安全边界** | 写入前自动剥离注入块防递归放大，自动脱敏常见 API Key / Bearer / 私钥；凭据仅通过环境变量引用。 |
-| **记忆治理（零额外调用）** | 后台整理顺带统计“注入过 vs 真正用上”；`forget` 的内容 180 天内不会被后台整理写回；`planned` 默认 30 天到期，`verify` 续期；`tidy --hygiene` 本地秒出近重复 / 过期计划 / 只注入不采纳的清单，`tidy --apply` 再交给模型合并。超出 40 行笔记的事实在开场以 ≤6 行索引提示。 |
+| **记忆治理（零额外调用）** | 后台整理顺带统计“注入过 vs 真正用上”；`forget` 的内容 180 天内不会被后台整理写回；`planned` 默认 7 天到期，`verify` 续期；`tidy --hygiene` 本地秒出近重复 / 过期计划 / 只注入不采纳的清单，`tidy --apply` 再交给模型合并。超出 40 行笔记的事实在开场以 ≤6 行索引提示。 |
 | **场域隔离与精确检索** | 项目可标 `realm`（如个人 / 公司），跨项目读写只在同一 realm 内进行；`search --exact` 按字面查 IP、端口、配置键、报错码。 |
 | **遗留 `.ai_memory/` 迁移** | `pro-memory import-legacy` 只读扫描并提炼旧项目 `.ai_memory/`（带 SHA-256 防重复导入，绝不自动删除原目录）。 |
 
@@ -190,6 +190,7 @@ go -C gui tool mygo build    # 产物：gui/build/windows-amd64/Pro Memory.exe �
 | `pro-memory config list \| set <k> <v> \| unset <llm.api_key\|recall.api_key>` | 查看（脱敏）或修改配置与本机隔离凭据 |
 | `pro-memory sync [--dry-run] [--bootstrap] [--wait-idle] [--idle-grace N] [--max-wait N]` | 增量读取 Wake / Hook 队列并用自配模型整理 |
 | `pro-memory sync --retry-failed` | 恢复延迟及挂起的项目批次并执行前台整理。先用 `pro-memory doctor` 查看挂起数量，用 `sync.log` 核对失败原因。 |
+| `pro-memory sync --list-paused` / `--drop-paused <id>` | 只读列出挂起批次（脱敏预览与来源游标）/ 丢弃指定的一批挂起批次，丢弃记入 `sync.log` |
 | `pro-memory add "<text>" [--global] [--category preference\|decision\|pitfall\|workflow\|planned\|fact]` | 手动记录一条记忆并立即刷新硬上限 Markdown |
 | `pro-memory search "<query>" [--mode local\|decision] [--cross-project true\|false] [--limit 5] [--cross-realm]` | 检索记忆（支持指定模式与跨项目路由开关） |
 | `pro-memory search --exact "<literal>" [--offset N] [--all-projects]` | 字面子串检索（IP、端口、配置键、报错码），带命中摘录与分页 |

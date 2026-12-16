@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func TestSyncConfigDefaultsAndSetKey(t *testing.T) {
 	cfg := Default()
@@ -53,5 +56,34 @@ func TestSyncConfigDefaultsAndSetKey(t *testing.T) {
 	}
 	if cfg.Recall.MinNoul != DefaultMinNoul || DefaultMinNoul != 0.55 {
 		t.Fatalf("expected default recall.min_noul=0.55, got cfg=%.2f const=%.2f", cfg.Recall.MinNoul, DefaultMinNoul)
+	}
+}
+
+func TestHubLightHeaderAndPlannedTTLDefaults(t *testing.T) {
+	cfg := Default()
+	if !cfg.Injection.HubLightHeader {
+		t.Fatalf("expected injection.hub_light_header to default to true")
+	}
+	if DefaultPlannedTTLDays != 7 || cfg.Sync.PlannedTTLDays != 7 {
+		t.Fatalf("expected planned TTL default 7 days, got const=%d cfg=%d", DefaultPlannedTTLDays, cfg.Sync.PlannedTTLDays)
+	}
+	if err := cfg.SetKey("injection.hub_light_header", "false"); err != nil || cfg.Injection.HubLightHeader {
+		t.Fatalf("expected hub_light_header=false to apply, err=%v", err)
+	}
+	if err := cfg.SetKey("injection.hub_light_header", "maybe"); err == nil {
+		t.Fatalf("expected invalid hub_light_header value to be rejected")
+	}
+	if err := cfg.SetKey("sync.planned_ttl_days", "30"); err != nil || cfg.Sync.PlannedTTLDays != 30 {
+		t.Fatalf("expected explicit planned_ttl_days=30 to override the default, err=%v", err)
+	}
+
+	// Config files written before the key existed keep the new default (on) after Load.
+	home := t.TempDir()
+	if err := os.WriteFile(ConfigPath(home), []byte(`{"version":1,"injection":{"enabled":true,"prompt_recall":true}}`), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	loaded, err := Load(home)
+	if err != nil || !loaded.Injection.HubLightHeader {
+		t.Fatalf("expected legacy config without hub_light_header to load as true, err=%v", err)
 	}
 }
