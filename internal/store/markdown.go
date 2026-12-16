@@ -287,3 +287,150 @@ func normalizeLines(text string) []string {
 	}
 	return out
 }
+
+const (
+	bootIndexLineMaxRunes = 90
+	bootIndexFactScanCap  = 500
+)
+
+var bootIndexCategoryRank = map[string]int{
+	"decision": 0, "pitfall": 1, "workflow": 2, "preference": 3, "fact": 4, "planned": 5,
+}
+
+// BuildBootIndexSection renders a tightly bounded "more facts" catalog for SessionStart: active project facts
+// that are not already reflected in notes.md (skipping expired plans and recalled-but-never-used noise), or,
+// for a hub with no overflow, a quick list of its active subprojects. Output is deterministic for the same
+// data so the static header stays cache-friendly. Returns "" when disabled or when there is nothing to list.
+// Adapted from the separate catalog budget in lonelyman0108/kioku apps/server/src/recall/boot.ts @ 4634f1a (Apache-2.0).
+func (s *Store) BuildBootIndexSection(proj project.Identity, notesMD string, maxLines, maxBytes int, now int64) string {
+	if maxLines <= 0 || proj.Key == "" || proj.Key == ScopeGlobal {
+		return ""
+	}
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultProjectIndexBytes
+	}
+	facts, err := s.ListFacts(ScopeProject, proj.Key, StatusActive, bootIndexFactScanCap)
+	if err != nil {
+		return ""
+	}
+	notesLower := strings.ToLower(notesMD)
+	var notesLines []map[string]bool
+	for _, ln := range strings.Split(notesMD, "\n") {
+		if toks := DedupTokens(ln); len(toks) >= 2 {
+			notesLines = append(notesLines, toks)
+		}
+	}
+	var overflow []Fact
+	for _, f := range facts {
+		if f.IsExpiredPlanned(now) || (f.RecalledCount >= 5 && f.UsedCount == 0) {
+			continue
+		}
+		if coveredByNotes(f.Content, notesLower, notesLines) {
+			continue
+		}
+		overflow = append(overflow, f)
+	}
+
+	var header string
+	var bullets []string
+	if len(overflow) > 0 {
+		sort.Slice(overflow, func(i, j int) bool {
+			a, b := overflow[i], overflow[j]
+			if a.UsedCount != b.UsedCount {
+				return a.UsedCount > b.UsedCount
+			}
+			ra, okA := bootIndexCategoryRank[a.Category]
+			rb, okB := bootIndexCategoryRank[b.Category]
+			if !okA {
+				ra = len(bootIndexCategoryRank)
+			}
+			if !okB {
+				rb = len(bootIndexCategoryRank)
+			}
+			if ra != rb {
+				return ra < rb
+			}
+			return a.ID < b.ID
+		})
+		header = fmt.Sprintf("[More Project Facts: %d not in notes — expand with `pro-memory search <keywords>`]", len(overflow))
+		for _, f := range overflow {
+			bullets = append(bullets, "- ("+f.Category+") "+clipRunes(f.Content, bootIndexLineMaxRunes))
+		}
+	} else if rec, err := s.GetProjectByKey(proj.Key); err == nil && rec.Role == project.RoleHub {
+		children, err := s.ListChildProjects(proj.Key, false)
+		if err != nil || len(children) == 0 {
+			return ""
+		}
+		sort.Slice(children, func(i, j int) bool {
+			if children[i].Name != children[j].Name {
+				return children[i].Name < children[j].Name
+			}
+			return children[i].Key < children[j].Key
+		})
+		header = fmt.Sprintf("[Hub Subprojects: %d — memory lives per subproject; search with `pro-memory search --project <dir> <keywords>`]", len(children))
+		for _, c := range children {
+			line := "- " + c.Name
+			if strings.TrimSpace(c.Summary) != "" {
+				line += ": " + c.Summary
+			}
+			bullets = append(bullets, clipRunes(line, bootIndexLineMaxRunes))
+		}
+	}
+	if header == "" || len(bullets) == 0 {
+		return ""
+	}
+	out := header
+	used := len(header)
+	count := 0
+	for _, b := range bullets {
+		if count >= maxLines || used+1+len(b) > maxBytes {
+			break
+		}
+		out += "\n" + b
+		used += 1 + len(b)
+		count++
+	}
+	if count == 0 {
+		return ""
+	}
+	return out
+}
+
+func coveredByNotes(content, notesLower string, notesLines []map[string]bool) bool {
+	trimmed := strings.ToLower(strings.Join(strings.Fields(content), " "))
+	if trimmed == "" {
+		return true
+	}
+	prefix := trimmed
+	if r := []rune(prefix); len(r) > 40 {
+		prefix = string(r[:40])
+	}
+	if notesLower != "" && strings.Contains(notesLower, prefix) {
+		return true
+	}
+	toks := DedupTokens(content)
+	if len(toks) == 0 {
+		return false
+	}
+	for _, lineToks := range notesLines {
+		hit := 0
+		for t := range toks {
+			if lineToks[t] {
+				hit++
+			}
+		}
+		if float64(hit)/float64(len(toks)) >= 0.6 {
+			return true
+		}
+	}
+	return false
+}
+
+func clipRunes(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return strings.TrimRight(string(r[:max]), " \t，。；,;:") + "…"
+}

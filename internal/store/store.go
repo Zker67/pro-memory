@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -28,8 +30,24 @@ const (
 	StatusSuperseded = "superseded"
 	StatusDeleted    = "deleted"
 
-	currentSchemaVersion = 5
+	currentSchemaVersion = 6
+
+	CategoryPlanned = "planned"
+	SourceManual    = "manual"
 )
+
+// factColumns is the single column list shared by every fact SELECT so new columns are scanned consistently.
+const factColumns = `id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at, recalled_count, used_count, last_recalled_at, verified_at, expires_at, deleted_at`
+
+const fFactColumns = `f.id, f.scope, f.project_key, f.category, f.content, f.tags, f.status, f.superseded_by, f.source, f.confidence, f.created_at, f.updated_at, f.recalled_count, f.used_count, f.last_recalled_at, f.verified_at, f.expires_at, f.deleted_at`
+
+func factScanDest(f *Fact) []any {
+	return []any{
+		&f.ID, &f.Scope, &f.ProjectKey, &f.Category, &f.Content, &f.Tags,
+		&f.Status, &f.SupersededBy, &f.Source, &f.Confidence, &f.CreatedAt, &f.UpdatedAt,
+		&f.RecalledCount, &f.UsedCount, &f.LastRecalledAt, &f.VerifiedAt, &f.ExpiresAt, &f.DeletedAt,
+	}
+}
 
 type Fact struct {
 	ID           string  `json:"id"`
@@ -44,8 +62,21 @@ type Fact struct {
 	Confidence   float64 `json:"confidence"`
 	CreatedAt    int64   `json:"created_at"`
 	UpdatedAt    int64   `json:"updated_at"`
-	Score        float64 `json:"score,omitempty"`
-	LexicalScore float64 `json:"-"`
+	// verified_at / expires_at / deleted_at travel with .pro-memory/facts.jsonl (omitempty keeps old rows byte-identical).
+	VerifiedAt int64 `json:"verified_at,omitempty"`
+	ExpiresAt  int64 `json:"expires_at,omitempty"`
+	DeletedAt  int64 `json:"deleted_at,omitempty"`
+	// Recall attribution counters are machine-local; ExportProjectToRepo zeroes them before marshaling.
+	RecalledCount  int64   `json:"recalled_count,omitempty"`
+	UsedCount      int64   `json:"used_count,omitempty"`
+	LastRecalledAt int64   `json:"last_recalled_at,omitempty"`
+	Score          float64 `json:"score,omitempty"`
+	LexicalScore   float64 `json:"-"`
+}
+
+// IsExpiredPlanned reports whether a planned fact has passed its TTL at unix time now.
+func (f Fact) IsExpiredPlanned(now int64) bool {
+	return f.Category == CategoryPlanned && f.ExpiresAt > 0 && f.ExpiresAt <= now
 }
 
 type QueuedEvent struct {
@@ -69,6 +100,9 @@ type Stats struct {
 	PendingQueue    int64             `json:"pending_queue"`
 	PendingSyncJobs int64             `json:"pending_sync_jobs"`
 	PausedSyncJobs  int64             `json:"paused_sync_jobs"`
+	ExpiredPlanned  int64             `json:"expired_planned"`
+	RecallInjected  int64             `json:"recall_injected"`
+	RecallUsed      int64             `json:"recall_used"`
 	Watermarks      map[string]string `json:"watermarks"`
 }
 
@@ -128,6 +162,7 @@ func (s *Store) initSchema() error {
 			summary     TEXT NOT NULL DEFAULT '',
 			parent_key  TEXT NOT NULL DEFAULT '',
 			status      TEXT NOT NULL DEFAULT 'active',
+			realm       TEXT NOT NULL DEFAULT '',
 			updated_at  INTEGER NOT NULL
 		);`,
 		`CREATE TABLE IF NOT EXISTS facts (
@@ -142,7 +177,14 @@ func (s *Store) initSchema() error {
 			source        TEXT NOT NULL DEFAULT '',
 			confidence    REAL NOT NULL DEFAULT 0.8,
 			created_at    INTEGER NOT NULL,
-			updated_at    INTEGER NOT NULL
+			updated_at    INTEGER NOT NULL,
+			recalled_count   INTEGER NOT NULL DEFAULT 0,
+			used_count       INTEGER NOT NULL DEFAULT 0,
+			last_recalled_at INTEGER NOT NULL DEFAULT 0,
+			verified_at      INTEGER NOT NULL DEFAULT 0,
+			expires_at       INTEGER NOT NULL DEFAULT 0,
+			content_hash     TEXT NOT NULL DEFAULT '',
+			deleted_at       INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_facts_scope_project_status ON facts(scope, project_key, status, updated_at DESC);`,
 		`CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
@@ -159,7 +201,9 @@ func (s *Store) initSchema() error {
 		`CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
 			INSERT INTO facts_fts(facts_fts, rowid, content, tags, category) VALUES ('delete', old.rowid, old.content, old.tags, old.category);
 		END;`,
-		`CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
+		// v6: only re-index FTS when text columns change, so attribution counters / verified_at updates stay cheap.
+		`DROP TRIGGER IF EXISTS facts_au;`,
+		`CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE OF content, tags, category ON facts BEGIN
 			INSERT INTO facts_fts(facts_fts, rowid, content, tags, category) VALUES ('delete', old.rowid, old.content, old.tags, old.category);
 			INSERT INTO facts_fts(rowid, content, tags, category) VALUES (new.rowid, new.content, new.tags, new.category);
 		END;`,
@@ -226,10 +270,82 @@ func (s *Store) initSchema() error {
 	_, _ = s.db.Exec(`ALTER TABLE projects ADD COLUMN summary TEXT NOT NULL DEFAULT '';`)
 	_, _ = s.db.Exec(`ALTER TABLE projects ADD COLUMN parent_key TEXT NOT NULL DEFAULT '';`)
 	_, _ = s.db.Exec(`ALTER TABLE projects ADD COLUMN status TEXT NOT NULL DEFAULT 'active';`)
+	// v6: recall attribution, planned TTL, verification and deletion tombstones, project realms.
+	for _, col := range []string{
+		`recalled_count INTEGER NOT NULL DEFAULT 0`,
+		`used_count INTEGER NOT NULL DEFAULT 0`,
+		`last_recalled_at INTEGER NOT NULL DEFAULT 0`,
+		`verified_at INTEGER NOT NULL DEFAULT 0`,
+		`expires_at INTEGER NOT NULL DEFAULT 0`,
+		`content_hash TEXT NOT NULL DEFAULT ''`,
+		`deleted_at INTEGER NOT NULL DEFAULT 0`,
+	} {
+		_, _ = s.db.Exec(`ALTER TABLE facts ADD COLUMN ` + col + `;`)
+	}
+	_, _ = s.db.Exec(`ALTER TABLE projects ADD COLUMN realm TEXT NOT NULL DEFAULT '';`)
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_facts_tombstone ON facts(scope, project_key, status, content_hash);`); err != nil {
+		return fmt.Errorf("init schema: %w", err)
+	}
+	if err := s.backfillV6(); err != nil {
+		return err
+	}
 	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set user_version: %w", err)
 	}
 	return nil
+}
+
+// backfillV6 fills content_hash for pre-v6 rows and stamps deleted_at on existing tombstones.
+// Runs only on the migration path; the narrowed facts_au trigger keeps it from touching FTS.
+func (s *Store) backfillV6() error {
+	rows, err := s.db.Query(`SELECT id, content FROM facts WHERE content_hash = ''`)
+	if err != nil {
+		return fmt.Errorf("backfill content_hash: %w", err)
+	}
+	type pending struct{ id, hash string }
+	var todo []pending
+	for rows.Next() {
+		var id, content string
+		if err := rows.Scan(&id, &content); err != nil {
+			rows.Close()
+			return fmt.Errorf("backfill content_hash: %w", err)
+		}
+		todo = append(todo, pending{id: id, hash: NormalizeContentHash(content)})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("backfill content_hash: %w", err)
+	}
+	if len(todo) > 0 {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		for _, p := range todo {
+			if _, err := tx.Exec(`UPDATE facts SET content_hash = ? WHERE id = ?`, p.hash, p.id); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("backfill content_hash: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE facts SET deleted_at = updated_at WHERE status = 'deleted' AND deleted_at = 0`); err != nil {
+		return fmt.Errorf("backfill deleted_at: %w", err)
+	}
+	return nil
+}
+
+// NormalizeContentHash fingerprints fact text after trimming, folding whitespace and lowercasing,
+// so cosmetic re-phrasings of spacing/case still hit the same deletion tombstone.
+func NormalizeContentHash(content string) string {
+	norm := strings.ToLower(strings.Join(strings.Fields(content), " "))
+	if norm == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(norm))
+	return hex.EncodeToString(sum[:16])
 }
 
 // UpsertProject registers or refreshes a project using lightweight generic cold-start metadata
@@ -284,7 +400,10 @@ func (s *Store) AddFact(f Fact) (Fact, error) {
 	`, f.Scope, f.ProjectKey, f.Content).Scan(&existingID)
 	if err == nil && existingID != "" {
 		now := time.Now().Unix()
-		_, _ = s.db.Exec(`UPDATE facts SET updated_at = ?, tags = CASE WHEN ? != '' THEN ? ELSE tags END WHERE id = ?`, now, f.Tags, f.Tags, existingID)
+		// Re-mentioning an existing plan refreshes its TTL instead of letting the original deadline expire it.
+		_, _ = s.db.Exec(`UPDATE facts SET updated_at = ?, tags = CASE WHEN ? != '' THEN ? ELSE tags END,
+			expires_at = CASE WHEN ? > expires_at AND expires_at > 0 THEN ? ELSE expires_at END WHERE id = ?`,
+			now, f.Tags, f.Tags, f.ExpiresAt, f.ExpiresAt, existingID)
 		return s.GetFact(existingID)
 	}
 
@@ -297,26 +416,197 @@ func (s *Store) AddFact(f Fact) (Fact, error) {
 		f.CreatedAt = now
 	}
 	f.UpdatedAt = now
+	hash := NormalizeContentHash(f.Content)
 
 	_, err = s.db.Exec(`
-		INSERT INTO facts(id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
-	`, f.ID, f.Scope, f.ProjectKey, f.Category, f.Content, f.Tags, f.Status, f.Source, f.Confidence, f.CreatedAt, f.UpdatedAt)
+		INSERT INTO facts(id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at, verified_at, expires_at, content_hash)
+		VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)
+	`, f.ID, f.Scope, f.ProjectKey, f.Category, f.Content, f.Tags, f.Status, f.Source, f.Confidence, f.CreatedAt, f.UpdatedAt, f.VerifiedAt, f.ExpiresAt, hash)
 	if err != nil {
 		return Fact{}, fmt.Errorf("insert fact: %w", err)
 	}
+	// An explicit manual re-add overrides any earlier deletion tombstone of the same text.
+	if f.Source == SourceManual {
+		_ = s.ClearTombstones(f.Scope, f.ProjectKey, f.Content)
+	}
 	return f, nil
+}
+
+// PlannedExpiry returns the default expires_at for a new fact, or 0 when no TTL applies.
+func PlannedExpiry(category string, ttlDays int, now int64) int64 {
+	if category != CategoryPlanned || ttlDays <= 0 {
+		return 0
+	}
+	return now + int64(ttlDays)*86400
+}
+
+// FindMatchingTombstone reports whether text normalized-equal to content was deleted in the same
+// (scope, project_key) within the last tombstoneDays, so background consolidation cannot resurrect it.
+func (s *Store) FindMatchingTombstone(scope, projectKey, content string, tombstoneDays int) (string, bool) {
+	if tombstoneDays <= 0 {
+		return "", false
+	}
+	if scope == ScopeGlobal {
+		projectKey = ""
+	}
+	hash := NormalizeContentHash(redact.Sanitize(content))
+	if hash == "" {
+		return "", false
+	}
+	cutoff := time.Now().Unix() - int64(tombstoneDays)*86400
+	var id string
+	err := s.db.QueryRow(`
+		SELECT id FROM facts
+		WHERE scope = ? AND project_key = ? AND status = 'deleted' AND content_hash = ? AND deleted_at >= ?
+		ORDER BY deleted_at DESC LIMIT 1
+	`, scope, projectKey, hash, cutoff).Scan(&id)
+	if err != nil {
+		return "", false
+	}
+	return id, true
+}
+
+// ClearTombstones drops the fingerprint from deleted rows matching content so a later automatic
+// consolidation of that text is no longer blocked. The deleted rows themselves are kept for history.
+func (s *Store) ClearTombstones(scope, projectKey, content string) error {
+	if scope == ScopeGlobal {
+		projectKey = ""
+	}
+	hash := NormalizeContentHash(content)
+	if hash == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE facts SET content_hash = '' WHERE scope = ? AND project_key = ? AND status = 'deleted' AND content_hash = ?`, scope, projectKey, hash)
+	return err
+}
+
+// ListRecentTombstones returns recently deleted facts for the given scope/project (newest first),
+// used to tell the consolidator which conclusions the user has explicitly rejected.
+func (s *Store) ListRecentTombstones(projectKey string, tombstoneDays, limit int) ([]Fact, error) {
+	if tombstoneDays <= 0 || limit <= 0 {
+		return nil, nil
+	}
+	cutoff := time.Now().Unix() - int64(tombstoneDays)*86400
+	rows, err := s.db.Query(`
+		SELECT `+factColumns+`
+		FROM facts
+		WHERE status = 'deleted' AND content_hash != '' AND deleted_at >= ?
+		  AND (scope = 'global' OR (scope = 'project' AND project_key = ?))
+		ORDER BY deleted_at DESC, id ASC
+		LIMIT ?
+	`, cutoff, projectKey, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanFacts(rows)
+}
+
+// RecordRecallAttribution bumps recall counters for facts injected into a consolidated session batch.
+// usedIDs are intersected with injectedIDs so hallucinated IDs from the model are ignored.
+// updated_at is deliberately left untouched so stats never churn .pro-memory/facts.jsonl or recency ranking.
+// Ported from lonelyman0108/kioku apps/server/src/extraction/recallAttribution.ts @ 4634f1a (Apache-2.0).
+func (s *Store) RecordRecallAttribution(injectedIDs, usedIDs []string) (injected, used int, err error) {
+	const maxAttributed = 24
+	inj := mergeUniqueIDs(injectedIDs)
+	if len(inj) > maxAttributed {
+		inj = inj[:maxAttributed]
+	}
+	if len(inj) == 0 {
+		return 0, 0, nil
+	}
+	injSet := make(map[string]bool, len(inj))
+	for _, id := range inj {
+		injSet[id] = true
+	}
+	var usedList []string
+	for _, id := range mergeUniqueIDs(usedIDs) {
+		if injSet[id] {
+			usedList = append(usedList, id)
+		}
+	}
+	now := time.Now().Unix()
+	args := []any{}
+	usedClause := "0"
+	if len(usedList) > 0 {
+		usedClause = "CASE WHEN id IN (" + placeholders(len(usedList)) + ") THEN 1 ELSE 0 END"
+		for _, id := range usedList {
+			args = append(args, id)
+		}
+	}
+	args = append(args, now)
+	for _, id := range inj {
+		args = append(args, id)
+	}
+	res, err := s.db.Exec(`
+		UPDATE facts
+		SET recalled_count = recalled_count + 1,
+		    used_count = used_count + `+usedClause+`,
+		    last_recalled_at = ?
+		WHERE id IN (`+placeholders(len(inj))+`)
+	`, args...)
+	if err != nil {
+		return 0, 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), len(usedList), nil
+}
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// VerifyFact stamps verified_at on active facts matching idOrPrefix; planned facts are also
+// extended to now+extendDays. updated_at is bumped so the verification syncs across machines.
+func (s *Store) VerifyFact(idOrPrefix string, extendDays int) ([]Fact, error) {
+	idOrPrefix = strings.TrimSpace(idOrPrefix)
+	if idOrPrefix == "" {
+		return nil, errors.New("fact id cannot be empty")
+	}
+	now := time.Now().Unix()
+	newExpiry := int64(0)
+	if extendDays > 0 {
+		newExpiry = now + int64(extendDays)*86400
+	}
+	_, err := s.db.Exec(`
+		UPDATE facts
+		SET verified_at = ?, updated_at = ?,
+		    expires_at = CASE WHEN category = 'planned' AND ? > 0 THEN ? ELSE expires_at END
+		WHERE status = 'active' AND (id = ? OR id LIKE ?)
+	`, now, now, newExpiry, newExpiry, idOrPrefix, idOrPrefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT `+factColumns+` FROM facts WHERE status = 'active' AND verified_at = ? AND (id = ? OR id LIKE ?) ORDER BY id`, now, idOrPrefix, idOrPrefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanFacts(rows)
+}
+
+// CountExpiredPlanned counts active planned facts past their TTL (projectKey "" = all projects).
+func (s *Store) CountExpiredPlanned(projectKey string) (int64, error) {
+	now := time.Now().Unix()
+	var n int64
+	var err error
+	if projectKey == "" {
+		err = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE status = 'active' AND category = 'planned' AND expires_at > 0 AND expires_at <= ?`, now).Scan(&n)
+	} else {
+		err = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE status = 'active' AND category = 'planned' AND expires_at > 0 AND expires_at <= ? AND (scope = 'global' OR project_key = ?)`, now, projectKey).Scan(&n)
+	}
+	return n, err
 }
 
 func (s *Store) GetFact(id string) (Fact, error) {
 	var f Fact
 	err := s.db.QueryRow(`
-		SELECT id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at
+		SELECT `+factColumns+`
 		FROM facts WHERE id = ?
-	`, id).Scan(
-		&f.ID, &f.Scope, &f.ProjectKey, &f.Category, &f.Content, &f.Tags,
-		&f.Status, &f.SupersededBy, &f.Source, &f.Confidence, &f.CreatedAt, &f.UpdatedAt,
-	)
+	`, id).Scan(factScanDest(&f)...)
 	return f, err
 }
 
@@ -341,10 +631,11 @@ func (s *Store) ForgetFact(idOrPrefix string) (int64, error) {
 		return 0, errors.New("fact id cannot be empty")
 	}
 	now := time.Now().Unix()
+	// content_hash is already populated on insert/migration; deleted_at starts the tombstone window.
 	res, err := s.db.Exec(`
-		UPDATE facts SET status = 'deleted', updated_at = ?
+		UPDATE facts SET status = 'deleted', updated_at = ?, deleted_at = ?
 		WHERE status = 'active' AND (id = ? OR id LIKE ?)
-	`, now, idOrPrefix, idOrPrefix+"%")
+	`, now, now, idOrPrefix, idOrPrefix+"%")
 	if err != nil {
 		return 0, err
 	}
@@ -372,7 +663,7 @@ func (s *Store) ListFacts(scope, projectKey, status string, limit int) ([]Fact, 
 		where = append(where, "status = ?")
 		args = append(args, status)
 	}
-	query := `SELECT id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at FROM facts`
+	query := `SELECT ` + factColumns + ` FROM facts`
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -410,7 +701,7 @@ func (s *Store) Search(ctx context.Context, projectKey, query string, limit int)
 	if len(ftsTerms) > 0 {
 		ftsQuery := strings.Join(ftsTerms, " OR ")
 		rows, err := s.db.QueryContext(ctx, `
-			SELECT f.id, f.scope, f.project_key, f.category, f.content, f.tags, f.status, f.superseded_by, f.source, f.confidence, f.created_at, f.updated_at, bm25(facts_fts)
+			SELECT `+fFactColumns+`, bm25(facts_fts)
 			FROM facts_fts
 			JOIN facts f ON f.rowid = facts_fts.rowid
 			WHERE facts_fts MATCH ?
@@ -423,10 +714,7 @@ func (s *Store) Search(ctx context.Context, projectKey, query string, limit int)
 			for rows.Next() {
 				var f Fact
 				var rank float64
-				if scanErr := rows.Scan(
-					&f.ID, &f.Scope, &f.ProjectKey, &f.Category, &f.Content, &f.Tags,
-					&f.Status, &f.SupersededBy, &f.Source, &f.Confidence, &f.CreatedAt, &f.UpdatedAt, &rank,
-				); scanErr == nil {
+				if scanErr := rows.Scan(append(factScanDest(&f), &rank)...); scanErr == nil {
 					// bm25 is negative when better; invert into positive score.
 					f.Score = -rank
 					candidates[f.ID] = f
@@ -451,7 +739,7 @@ func (s *Store) Search(ctx context.Context, projectKey, query string, limit int)
 		}
 		if len(likeClauses) > 0 {
 			sqlStr := `
-				SELECT id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at
+				SELECT ` + factColumns + `
 				FROM facts
 				WHERE status = 'active'
 				  AND (scope = 'global' OR (scope = 'project' AND project_key = ?))
@@ -584,6 +872,10 @@ func rankCandidateFacts(candidates map[string]Fact, tokens []string, primaryProj
 			ageDays = 0
 		}
 		score += 1.0 / (1.0 + ageDays/30.0)
+		// Expired plans stay searchable but rank below fresh facts until verified or retired.
+		if f.IsExpiredPlanned(int64(now)) {
+			score -= 1.0
+		}
 
 		f.LexicalScore = lexical
 		f.Score = score
@@ -680,13 +972,18 @@ func (s *Store) UpsertFactFromSync(f Fact) (bool, error) {
 		f.UpdatedAt = f.CreatedAt
 	}
 
+	if f.Status == StatusDeleted && f.DeletedAt == 0 {
+		f.DeletedAt = f.UpdatedAt
+	}
+	hash := NormalizeContentHash(f.Content)
+
 	var existingUpdated int64
 	err := s.db.QueryRow(`SELECT updated_at FROM facts WHERE id = ?`, f.ID).Scan(&existingUpdated)
 	if errors.Is(err, sql.ErrNoRows) {
 		_, insErr := s.db.Exec(`
-			INSERT INTO facts(id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, f.ID, f.Scope, f.ProjectKey, f.Category, f.Content, f.Tags, f.Status, f.SupersededBy, f.Source, f.Confidence, f.CreatedAt, f.UpdatedAt)
+			INSERT INTO facts(id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at, verified_at, expires_at, deleted_at, content_hash)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, f.ID, f.Scope, f.ProjectKey, f.Category, f.Content, f.Tags, f.Status, f.SupersededBy, f.Source, f.Confidence, f.CreatedAt, f.UpdatedAt, f.VerifiedAt, f.ExpiresAt, f.DeletedAt, hash)
 		return insErr == nil, insErr
 	}
 	if err != nil {
@@ -695,11 +992,13 @@ func (s *Store) UpsertFactFromSync(f Fact) (bool, error) {
 	if f.UpdatedAt <= existingUpdated {
 		return false, nil
 	}
+	// Local recall counters are intentionally not overwritten by repo sync.
 	_, updErr := s.db.Exec(`
 		UPDATE facts
-		SET scope = ?, project_key = ?, category = ?, content = ?, tags = ?, status = ?, superseded_by = ?, source = ?, confidence = ?, updated_at = ?
+		SET scope = ?, project_key = ?, category = ?, content = ?, tags = ?, status = ?, superseded_by = ?, source = ?, confidence = ?, updated_at = ?,
+		    verified_at = ?, expires_at = ?, deleted_at = ?, content_hash = ?
 		WHERE id = ?
-	`, f.Scope, f.ProjectKey, f.Category, f.Content, f.Tags, f.Status, f.SupersededBy, f.Source, f.Confidence, f.UpdatedAt, f.ID)
+	`, f.Scope, f.ProjectKey, f.Category, f.Content, f.Tags, f.Status, f.SupersededBy, f.Source, f.Confidence, f.UpdatedAt, f.VerifiedAt, f.ExpiresAt, f.DeletedAt, hash, f.ID)
 	return updErr == nil, updErr
 }
 
@@ -707,7 +1006,7 @@ func (s *Store) UpsertFactFromSync(f Fact) (bool, error) {
 // so git diffs on .pro-memory/facts.jsonl stay minimal and merge-friendly.
 func (s *Store) ListAllProjectFactsForExport(projectKey string) ([]Fact, error) {
 	rows, err := s.db.Query(`
-		SELECT id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at
+		SELECT `+factColumns+`
 		FROM facts
 		WHERE scope = 'project' AND project_key = ?
 		ORDER BY id ASC
@@ -1353,6 +1652,12 @@ func (s *Store) Stats(projectKey string) (Stats, error) {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM capture_queue WHERE processed = 0`).Scan(&st.PendingQueue)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sync_jobs WHERE retry_at >= 0`).Scan(&st.PendingSyncJobs)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sync_jobs WHERE retry_at < 0`).Scan(&st.PausedSyncJobs)
+	st.ExpiredPlanned, _ = s.CountExpiredPlanned(projectKey)
+	if projectKey != "" {
+		_ = s.db.QueryRow(`SELECT COALESCE(SUM(recalled_count), 0), COALESCE(SUM(used_count), 0) FROM facts WHERE status = 'active' AND (scope = 'global' OR project_key = ?)`, projectKey).Scan(&st.RecallInjected, &st.RecallUsed)
+	} else {
+		_ = s.db.QueryRow(`SELECT COALESCE(SUM(recalled_count), 0), COALESCE(SUM(used_count), 0) FROM facts WHERE status = 'active'`).Scan(&st.RecallInjected, &st.RecallUsed)
+	}
 
 	rows, err := s.db.Query(`SELECT source, cursor FROM watermarks`)
 	if err == nil {
@@ -1371,10 +1676,7 @@ func scanFacts(rows *sql.Rows) ([]Fact, error) {
 	var out []Fact
 	for rows.Next() {
 		var f Fact
-		if err := rows.Scan(
-			&f.ID, &f.Scope, &f.ProjectKey, &f.Category, &f.Content, &f.Tags,
-			&f.Status, &f.SupersededBy, &f.Source, &f.Confidence, &f.CreatedAt, &f.UpdatedAt,
-		); err != nil {
+		if err := rows.Scan(factScanDest(&f)...); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -1527,4 +1829,22 @@ func isPureNumberOrBullet(s string) bool {
 		return true
 	}
 	return false
+}
+
+// ListProjectKeysWithActiveFacts returns every project_key holding at least one active fact (sorted).
+func (s *Store) ListProjectKeysWithActiveFacts() ([]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT project_key FROM facts WHERE scope = 'project' AND status = 'active' AND project_key != '' ORDER BY project_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
 }

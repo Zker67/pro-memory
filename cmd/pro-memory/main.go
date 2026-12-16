@@ -62,6 +62,8 @@ func run(args []string) error {
 		return cmdAdd(homeDir, cfg, rest)
 	case "forget":
 		return cmdForget(homeDir, cfg, rest)
+	case "verify":
+		return cmdVerify(homeDir, cfg, rest)
 	case "search":
 		return cmdSearch(homeDir, cfg, rest)
 	case "list":
@@ -84,6 +86,8 @@ func run(args []string) error {
 		return cmdStatus(homeDir, rest)
 	case "doctor":
 		return cmdDoctor(homeDir, cfg, rest)
+	case "tidy":
+		return cmdTidy(homeDir, cfg, rest)
 	default:
 		printUsage()
 		return fmt.Errorf("unknown command %q", cmd)
@@ -103,6 +107,7 @@ Core commands:
   import-legacy   Distill legacy .ai_memory/ folders into pro-memory (read-only)
   add             Manually record a durable global or project memory fact
   forget          Mark an active memory fact as deleted and refresh notes
+  verify          Mark a fact as re-verified (planned facts get their TTL extended)
   search          Hybrid search (global + current project, optional cross-project routing)
   list            List stored memory facts
   show            Display bounded global/profile.md and project notes.md
@@ -112,6 +117,7 @@ Core commands:
   hook            Internal hook runner invoked by agent hosts
   status          Show memory counts, watermarks, and current project scope
   doctor          Run secret-safe health diagnostics
+  tidy            Memory hygiene: --hygiene (zero-LLM report) | default dry-run proposals | --apply
   version         Show CLI version`)
 }
 
@@ -320,8 +326,9 @@ func cmdAdd(homeDir string, cfg config.Config, args []string) error {
 		Category:   *category,
 		Content:    content,
 		Tags:       *tags,
-		Source:     "manual",
+		Source:     store.SourceManual,
 		Confidence: 1.0,
+		ExpiresAt:  store.PlannedExpiry(*category, cfg.Sync.PlannedTTLDays, time.Now().Unix()),
 	})
 	if err != nil {
 		return err
@@ -369,6 +376,50 @@ func cmdForget(homeDir string, cfg config.Config, args []string) error {
 	return nil
 }
 
+func cmdVerify(homeDir string, cfg config.Config, args []string) error {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	extendDays := fs.Int("extend-days", cfg.Sync.PlannedTTLDays, "Days to extend planned facts from now (0 keeps current expiry)")
+	projDir := fs.String("project", "", "Project directory to refresh notes.md (defaults to CWD)")
+	if err := fs.Parse(reorderFlagsBeforePositional(args, nil)); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: pro-memory verify [--extend-days N] <fact-id-or-prefix>")
+	}
+	if *extendDays < 0 {
+		return fmt.Errorf("invalid --extend-days %d (expected >= 0)", *extendDays)
+	}
+	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	verified, err := st.VerifyFact(fs.Arg(0), *extendDays)
+	if err != nil {
+		return err
+	}
+	if len(verified) == 0 {
+		return fmt.Errorf("no active memory matching %q", fs.Arg(0))
+	}
+	cwd := *projDir
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	proj := project.Resolve(cwd)
+	if store.IsRepoSynced(proj) {
+		_, _ = st.ExportProjectToRepo(proj, cfg.Limits.ProjectNotesMaxLines)
+	}
+	for _, f := range verified {
+		if f.ExpiresAt > 0 {
+			fmt.Printf("Verified [%s] (%s/%s, expires %s): %s\n", f.ID, f.Scope, f.Category, time.Unix(f.ExpiresAt, 0).Format("2006-01-02"), f.Content)
+		} else {
+			fmt.Printf("Verified [%s] (%s/%s): %s\n", f.ID, f.Scope, f.Category, f.Content)
+		}
+	}
+	return nil
+}
+
 func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	projDir := fs.String("project", "", "Project directory (defaults to CWD)")
@@ -377,12 +428,17 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 	crossProj := fs.String("cross-project", "", "Override cross-project routing: true|false")
 	explain := fs.Bool("explain", false, "Print decision strategy, candidate scores, routing details, and latency")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(reorderFlagsBeforePositional(args, map[string]bool{"explain": true, "json": true})); err != nil {
+	exact := fs.Bool("exact", false, "Literal substring match on id/tags/content (IPs, ports, config keys, error codes); bypasses tokenization and min_score")
+	offset := fs.Int("offset", 0, "Pagination offset for --exact")
+	allProjects := fs.Bool("all-projects", false, "With --exact: search every registered project in the current realm")
+	crossRealm := fs.Bool("cross-realm", false, "Temporarily ignore realm boundaries for this search")
+	boolFlags := map[string]bool{"explain": true, "json": true, "exact": true, "all-projects": true, "cross-realm": true}
+	if err := fs.Parse(reorderFlagsBeforePositional(args, boolFlags)); err != nil {
 		return err
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
-		return errors.New("usage: pro-memory search [--project <dir>] [--limit N] [--mode local|decision] [--cross-project true|false] [--explain] <query>")
+		return errors.New("usage: pro-memory search [--project <dir>] [--limit N] [--mode local|decision] [--cross-project true|false] [--exact [--offset N] [--all-projects]] [--cross-realm] [--explain] <query>")
 	}
 	cwd := *projDir
 	if cwd == "" {
@@ -395,6 +451,17 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 		return err
 	}
 	defer st.Close()
+
+	if *crossRealm {
+		cfg.Recall.EnforceRealm = false
+	}
+	if *exact {
+		limitN := *limit
+		if !flagWasSet(fs, "limit") {
+			limitN = store.DefaultExactSearchLimit
+		}
+		return runExactSearch(st, cfg, proj, query, limitN, *offset, *allProjects, *asJSON)
+	}
 
 	// For interactive `pro-memory search`, allow a slightly more generous timeout and show all matched cards (min_score=0 in local search).
 	searchCfg := cfg
@@ -462,6 +529,69 @@ func cmdSearch(homeDir string, cfg config.Config, args []string) error {
 	}
 	if *explain {
 		printSearchExplain(res, searchCfg.Recall.MinNoul)
+	}
+	return nil
+}
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+func runExactSearch(st *store.Store, cfg config.Config, proj project.Identity, query string, limit, offset int, allProjects, asJSON bool) error {
+	opts := store.ExactSearchOptions{Query: query, IncludeGlobal: true, Limit: limit, Offset: offset}
+	if allProjects {
+		if !cfg.Recall.EnforceRealm {
+			opts.AllProjects = true
+		} else {
+			curRealm := ""
+			if rec, err := st.GetProjectByKey(proj.Key); err == nil {
+				curRealm = rec.Realm
+			}
+			records, err := st.ListProjectRecords("", "all")
+			if err != nil {
+				return err
+			}
+			opts.ProjectKeys = append(opts.ProjectKeys, proj.Key)
+			for _, rec := range records {
+				if store.AllowsCrossProjectRealm(curRealm, rec.Realm) {
+					opts.ProjectKeys = append(opts.ProjectKeys, rec.Key)
+				}
+			}
+		}
+	} else {
+		opts.ProjectKeys = []string{proj.Key}
+	}
+	res, err := st.ExactSearch(context.Background(), opts)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		printJSON(res)
+		return nil
+	}
+	if len(res.Hits) == 0 {
+		if res.Total > 0 {
+			fmt.Printf("No exact matches at offset %d (total=%d).\n", res.Offset, res.Total)
+		} else if store.ShouldHintHybridFallback(query) {
+			fmt.Println("No exact matches. This looks like a natural-language query; try `pro-memory search` without --exact.")
+		} else {
+			fmt.Println("No exact matches.")
+		}
+		return nil
+	}
+	fmt.Printf("# Exact matches %d-%d of %d\n", res.Offset+1, res.Offset+len(res.Hits), res.Total)
+	for _, h := range res.Hits {
+		scopeLabel := h.Fact.Scope
+		if h.Fact.Scope == store.ScopeProject && h.Fact.ProjectKey != proj.Key {
+			scopeLabel = "ref:" + h.Fact.ProjectKey
+		}
+		fmt.Printf("[%s] (%s/%s) %s\n", h.Fact.ID, scopeLabel, h.Fact.Category, h.Snippet)
 	}
 	return nil
 }
@@ -550,8 +680,16 @@ func cmdList(homeDir string, args []string) error {
 		fmt.Println("No memories stored yet.")
 		return nil
 	}
+	now := time.Now().Unix()
 	for _, f := range facts {
-		fmt.Printf("[%s] (%s/%s %s) %s\n", f.ID, f.Scope, f.Category, f.Status, f.Content)
+		extra := ""
+		if f.IsExpiredPlanned(now) {
+			extra += " [EXPIRED]"
+		}
+		if f.RecalledCount > 0 {
+			extra += fmt.Sprintf(" [used %d/%d]", f.UsedCount, f.RecalledCount)
+		}
+		fmt.Printf("[%s] (%s/%s %s)%s %s\n", f.ID, f.Scope, f.Category, f.Status, extra, f.Content)
 	}
 	return nil
 }

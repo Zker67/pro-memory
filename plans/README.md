@@ -46,6 +46,7 @@ plans/
 
 | 计划 | 状态 | 说明 |
 | --- | --- | --- |
+| [2026-12-16 Kioku 启发升级计划](./2026-12-16-kioku-inspired-upgrades/00-overview.md) | `[done]` | 吸收 `lonelyman0108/kioku` 的召回采纳归因、防复活墓碑、`planned` TTL、零成本体检与开场索引槽、`realm` 隔离、`search --exact`、评测指标及 LLM/脱敏韧性（4 阶段） |
 | [定时任务提示词过滤](./2026-12-12-scheduled-prompts/00-overview.md) | [done] | 按运行来源和提示词过滤自动化输入 |
 | [内容审核批次拆分](./2026-12-12-policy-split/00-overview.md) | [done] | 隔离被拒绝的单条整理输入并保留来源 |
 | [项目失败隔离与积压续跑](./2026-12-12-sync-recovery/00-overview.md) | [done] | 持久化项目任务、失败退避与后台续跑 |

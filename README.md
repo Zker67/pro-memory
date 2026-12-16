@@ -37,6 +37,8 @@
 | **双采集源（开源友好）** | 自动检测本机 `Wake` (`wake.db`) 只读增量采集；无 Wake 环境自动使用 `Stop/SessionEnd` Hook 队列兜底。 |
 | **跨机随行模式 (`repo`)** | 项目根目录存在 `.pro-memory/` 时自动识别；另一台机器 `git pull` 后按 SHA-256 增量合并进本机 FTS5，无变化 `<1ms` 跳过。 |
 | **安全边界** | 写入前自动剥离注入块防递归放大，自动脱敏常见 API Key / Bearer / 私钥；凭据仅通过环境变量引用。 |
+| **记忆治理（零额外调用）** | 后台整理顺带统计“注入过 vs 真正用上”；`forget` 的内容 180 天内不会被后台整理写回；`planned` 默认 30 天到期，`verify` 续期；`tidy --hygiene` 本地秒出近重复 / 过期计划 / 只注入不采纳的清单，`tidy --apply` 再交给模型合并。超出 40 行笔记的事实在开场以 ≤6 行索引提示。 |
+| **场域隔离与精确检索** | 项目可标 `realm`（如个人 / 公司），跨项目读写只在同一 realm 内进行；`search --exact` 按字面查 IP、端口、配置键、报错码。 |
 | **遗留 `.ai_memory/` 迁移** | `pro-memory import-legacy` 只读扫描并提炼旧项目 `.ai_memory/`（带 SHA-256 防重复导入，绝不自动删除原目录）。 |
 
 ---
@@ -161,10 +163,13 @@ pro-memory import-legacy /path/to/workspace --recursive --dry-run
 | `pro-memory sync [--dry-run] [--bootstrap] [--wait-idle] [--idle-grace N] [--max-wait N]` | 增量读取 Wake / Hook 队列并用自配模型整理 |
 | `pro-memory sync --retry-failed` | 恢复延迟及挂起的项目批次并执行前台整理。先用 `pro-memory doctor` 查看挂起数量，用 `sync.log` 核对失败原因。 |
 | `pro-memory add "<text>" [--global] [--category preference\|decision\|pitfall\|workflow\|planned\|fact]` | 手动记录一条记忆并立即刷新硬上限 Markdown |
-| `pro-memory search "<query>" [--mode local\|decision] [--cross-project true\|false] [--limit 5]` | 检索记忆（支持指定模式与跨项目路由开关） |
-| `pro-memory projects list \| set \| scan \| bootstrap` | 管理项目注册表（`project`/`hub`/`reference`）、通用冷启动画像与总目录扫描 |
+| `pro-memory search "<query>" [--mode local\|decision] [--cross-project true\|false] [--limit 5] [--cross-realm]` | 检索记忆（支持指定模式与跨项目路由开关） |
+| `pro-memory search --exact "<literal>" [--offset N] [--all-projects]` | 字面子串检索（IP、端口、配置键、报错码），带命中摘录与分页 |
+| `pro-memory projects list \| set \| scan \| bootstrap` | 管理项目注册表（`project`/`hub`/`reference`）、通用冷启动画像与总目录扫描；`set/scan --realm <slug>` 设置隔离场域 |
 | `pro-memory list [--global] [--status active]` | 列出当前记忆条目与 ID |
-| `pro-memory forget <id-prefix>` | 将过时/错误记忆标记删除并刷新笔记 |
+| `pro-memory forget <id-prefix>` | 将过时/错误记忆标记删除并刷新笔记（180 天内后台不会再写回） |
+| `pro-memory verify <id-prefix> [--extend-days N]` | 标记已核实；`planned` 类顺延到期时间 |
+| `pro-memory tidy --hygiene [--all-projects]` / `pro-memory tidy [--apply]` | 零模型体检；默认只预览模型合并提案，`--apply` 才写入（旧条目标为 superseded） |
 | `pro-memory show` | 查看当前的全局 `profile.md` 和项目 `notes.md` |
 | `pro-memory repo enable \| sync \| status \| disable` | 管理项目级跨机随行 `.pro-memory/` |
 | `pro-memory import-legacy [path] [--recursive]` | 提炼迁移旧 `.ai_memory/` 目录 |
@@ -175,4 +180,4 @@ pro-memory import-legacy /path/to/workspace --recursive --dry-run
 
 ## 许可
 
-[MIT](./LICENSE)
+[MIT](./LICENSE)。部分算法移植自 [lonelyman0108/kioku](https://github.com/lonelyman0108/kioku)（Apache-2.0），归属见 [NOTICE](./NOTICE)。

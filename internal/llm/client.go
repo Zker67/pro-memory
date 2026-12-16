@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Zker67/pro-memory/internal/config"
+	"github.com/Zker67/pro-memory/internal/syncer"
 )
 
 // Client sends chat-completion style prompts to the user's configured consolidation model.
@@ -19,7 +20,10 @@ type Client struct {
 	cfg        config.LLMConfig
 	apiKey     string
 	keySource  string
+	homeDir    string
 	httpClient *http.Client
+	// dropped records request parameters a gateway rejected as unsupported; lives for this process only.
+	dropped map[string]bool
 }
 
 func NewClient(homeDir string, cfg config.Config) *Client {
@@ -32,7 +36,9 @@ func NewClient(homeDir string, cfg config.Config) *Client {
 		cfg:        cfg.LLM,
 		apiKey:     key,
 		keySource:  src,
+		homeDir:    homeDir,
 		httpClient: &http.Client{Timeout: timeout},
+		dropped:    make(map[string]bool),
 	}
 }
 
@@ -77,25 +83,27 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt, userPrompt st
 		base = "https://api.openai.com/v1"
 	}
 	endpoint := base + "/chat/completions"
-	payload := map[string]any{
-		"model": c.cfg.Model,
-		"messages": []map[string]string{
-			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": userPrompt},
-		},
-	}
-	if c.cfg.Thinking != "enabled" {
-		payload["temperature"] = 0.1
-	}
-	if c.cfg.Thinking == "enabled" || c.cfg.Thinking == "disabled" {
-		payload["thinking"] = map[string]string{"type": c.cfg.Thinking}
-	}
-	if c.cfg.JSONMode {
-		payload["response_format"] = map[string]string{"type": "json_object"}
-	}
-	body, err := c.postJSON(ctx, endpoint, map[string]string{
+	body, err := c.postWithDowngrade(ctx, endpoint, map[string]string{
 		"Authorization": "Bearer " + c.apiKey,
-	}, payload)
+	}, func() map[string]any {
+		payload := map[string]any{
+			"model": c.cfg.Model,
+			"messages": []map[string]string{
+				{"role": "system", "content": systemPrompt},
+				{"role": "user", "content": userPrompt},
+			},
+		}
+		if c.cfg.Thinking != "enabled" {
+			payload["temperature"] = 0.1
+		}
+		if c.cfg.Thinking == "enabled" || c.cfg.Thinking == "disabled" {
+			payload["thinking"] = map[string]string{"type": c.cfg.Thinking}
+		}
+		if c.cfg.JSONMode {
+			payload["response_format"] = map[string]string{"type": "json_object"}
+		}
+		return payload
+	})
 	if err != nil {
 		return "", err
 	}
@@ -104,6 +112,7 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt, userPrompt st
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
@@ -112,7 +121,41 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt, userPrompt st
 	if len(resp.Choices) == 0 {
 		return "", errors.New("openai response contained no choices")
 	}
-	return resp.Choices[0].Message.Content, nil
+	content := resp.Choices[0].Message.Content
+	if resp.Choices[0].FinishReason == "length" {
+		if _, ok := ExtractLLMJSONObject(content); !ok {
+			return "", &TruncatedError{Provider: "openai"}
+		}
+	}
+	return content, nil
+}
+
+// postWithDowngrade sends the payload and, on an HTTP 400 naming a sent parameter as unsupported,
+// drops that parameter and retries exactly once. Drops persist for this client's lifetime.
+func (c *Client) postWithDowngrade(ctx context.Context, endpoint string, headers map[string]string, build func() map[string]any) ([]byte, error) {
+	payloadFor := func() map[string]any {
+		p := build()
+		for key := range c.dropped {
+			delete(p, key)
+		}
+		return p
+	}
+	payload := payloadFor()
+	body, err := c.postJSON(ctx, endpoint, headers, payload)
+	if err == nil {
+		return body, nil
+	}
+	param := paramDowngrade(err, payload)
+	if param == "" {
+		return nil, err
+	}
+	c.dropped[param] = true
+	syncer.AppendSyncLog(c.homeDir, syncer.SyncLogEntry{
+		Level:  "warn",
+		Kind:   "llm_param_downgrade",
+		Detail: fmt.Sprintf("provider=%s model=%s rejected %q (HTTP 400); retrying once without it", c.cfg.Provider, c.cfg.Model, param),
+	})
+	return c.postJSON(ctx, endpoint, headers, payloadFor())
 }
 
 func (c *Client) completeAnthropic(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
@@ -121,24 +164,26 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt, userPrompt
 		base = "https://api.anthropic.com"
 	}
 	endpoint := base + "/v1/messages"
-	payload := map[string]any{
-		"model":      c.cfg.Model,
-		"max_tokens": 2048,
-		"system":     systemPrompt,
-		"messages": []map[string]string{
-			{"role": "user", "content": userPrompt},
-		},
-	}
-	if c.cfg.Thinking != "enabled" {
-		payload["temperature"] = 0.1
-	}
-	if c.cfg.Thinking == "enabled" || c.cfg.Thinking == "disabled" {
-		payload["thinking"] = map[string]string{"type": c.cfg.Thinking}
-	}
-	body, err := c.postJSON(ctx, endpoint, map[string]string{
+	body, err := c.postWithDowngrade(ctx, endpoint, map[string]string{
 		"x-api-key":         c.apiKey,
 		"anthropic-version": "2023-06-01",
-	}, payload)
+	}, func() map[string]any {
+		payload := map[string]any{
+			"model":      c.cfg.Model,
+			"max_tokens": 2048,
+			"system":     systemPrompt,
+			"messages": []map[string]string{
+				{"role": "user", "content": userPrompt},
+			},
+		}
+		if c.cfg.Thinking != "enabled" {
+			payload["temperature"] = 0.1
+		}
+		if c.cfg.Thinking == "enabled" || c.cfg.Thinking == "disabled" {
+			payload["thinking"] = map[string]string{"type": c.cfg.Thinking}
+		}
+		return payload
+	})
 	if err != nil {
 		return "", err
 	}
@@ -147,6 +192,7 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt, userPrompt
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
+		StopReason string `json:"stop_reason"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return "", fmt.Errorf("decode anthropic response: %w", err)
@@ -158,7 +204,15 @@ func (c *Client) completeAnthropic(ctx context.Context, systemPrompt, userPrompt
 		}
 	}
 	if out.Len() == 0 {
+		if resp.StopReason == "max_tokens" {
+			return "", &TruncatedError{Provider: "anthropic"}
+		}
 		return "", errors.New("anthropic response contained no text")
+	}
+	if resp.StopReason == "max_tokens" {
+		if _, ok := ExtractLLMJSONObject(out.String()); !ok {
+			return "", &TruncatedError{Provider: "anthropic"}
+		}
 	}
 	return out.String(), nil
 }
@@ -281,7 +335,7 @@ func rejectedByPolicy(status int, body []byte) bool {
 // IsInputError only isolates failures attributable to the submitted content.
 // Client restrictions and authentication errors can share the same HTTP status.
 func IsInputError(err error) bool {
-	if IsParseError(err) || IsContentRejection(err) {
+	if IsParseError(err) || IsContentRejection(err) || IsTruncated(err) {
 		return true
 	}
 	var resp *responseError
@@ -297,6 +351,9 @@ func IsInputError(err error) bool {
 			if strings.Contains(msg, code) {
 				return true
 			}
+		}
+		if contextLengthRE.MatchString(resp.message) && !quotaErrorRE.MatchString(resp.message) {
+			return true
 		}
 	}
 	return false

@@ -13,6 +13,7 @@ import (
 	"github.com/Zker67/pro-memory/internal/llm"
 	"github.com/Zker67/pro-memory/internal/store"
 	"github.com/Zker67/pro-memory/internal/syncer"
+	"github.com/Zker67/pro-memory/internal/tidy"
 )
 
 type Check struct {
@@ -57,12 +58,25 @@ func Run(homeDir string, cfg config.Config) Report {
 		hasStore = true
 		stats, _ = st.Stats("")
 		lastErrMsg, lastErrAt, _ = st.GetWatermarkWithTime(syncer.LastSyncErrorKey)
+		hygiene, hygieneErr := tidy.Inspect(st, tidy.Options{IncludeGlobal: true})
 		_ = st.Close()
 		rep.Checks = append(rep.Checks, Check{
 			Name:   "sqlite_store",
 			Status: "ok",
 			Detail: fmt.Sprintf("WAL+FTS5 ok (global=%d, project=%d, projects=%d, queued=%d, pending_jobs=%d, paused_jobs=%d)", stats.GlobalActive, stats.ProjectActive, stats.ProjectCount, stats.PendingQueue, stats.PendingSyncJobs, stats.PausedSyncJobs),
 		})
+		if hygieneErr == nil {
+			check := Check{
+				Name:   "memory_hygiene",
+				Status: "ok",
+				Detail: fmt.Sprintf("near_duplicate_clusters=%d expired_planned=%d low_adoption=%d too_long=%d", len(hygiene.NearDuplicates), len(hygiene.ExpiredPlanned), len(hygiene.LowAdoption), len(hygiene.FormatIssues)),
+			}
+			if hygiene.IssueCount() > 0 {
+				check.Status = "warn"
+				check.Detail += " (run `pro-memory tidy --hygiene --all-projects` for details)"
+			}
+			rep.Checks = append(rep.Checks, check)
+		}
 	}
 
 	// 3. Collector source check

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/Zker67/pro-memory/internal/collector"
 	"github.com/Zker67/pro-memory/internal/config"
@@ -54,11 +56,14 @@ type ConsolidationOutput struct {
 	ProjectSummary       string              `json:"project_summary,omitempty"`
 	ProjectAliases       string              `json:"project_aliases,omitempty"`
 	RoutedProjectNotesMD map[string]string   `json:"routed_project_notes_md,omitempty"`
+	// UsedFactIDs lists which [Recently Recalled Facts] were materially used by the transcript
+	// (zero-extra-call attribution; ignored when not provided).
+	UsedFactIDs []string `json:"used_fact_ids,omitempty"`
 }
 
 type FactProposal struct {
-	Scope            string `json:"scope"`                        // global | project
-	Category         string `json:"category"`                     // preference | decision | pitfall | workflow | planned | fact
+	Scope            string `json:"scope"`    // global | project
+	Category         string `json:"category"` // preference | decision | pitfall | workflow | planned | fact
 	Content          string `json:"content"`
 	Tags             string `json:"tags"`
 	TargetProjectKey string `json:"target_project_key,omitempty"` // optional allow-listed target when routing from hub
@@ -80,6 +85,22 @@ type ApplySummary struct {
 	GlobalMDUpdated  bool           `json:"global_md_updated"`
 	ProjectMDUpdated bool           `json:"project_md_updated"`
 	RoutedTargets    map[string]int `json:"routed_targets,omitempty"`
+	// BlockedTombstones counts proposals dropped because the user deleted the same text recently.
+	BlockedTombstones int `json:"blocked_tombstones,omitempty"`
+	RecallAttributed  int `json:"recall_attributed,omitempty"`
+	RecallUsed        int `json:"recall_used,omitempty"`
+}
+
+const (
+	maxRecalledFactsInPrompt    = 16
+	maxTombstonesInPrompt       = 20
+	sourceIncrementalTranscript = "incremental_transcript"
+)
+
+// consolidateExtras carries optional per-batch context that only incremental transcripts provide.
+type consolidateExtras struct {
+	modifiedFiles []string
+	recalledFacts []store.Fact
 }
 
 type Consolidator struct {
@@ -110,6 +131,8 @@ func (c *Consolidator) ConsolidateMessages(ctx context.Context, proj project.Ide
 	var transcript strings.Builder
 	var modifiedFiles []string
 	seenFiles := make(map[string]bool)
+	var sessionIDs []string
+	seenSessions := make(map[string]bool)
 	for _, m := range msgs {
 		transcript.WriteString(fmt.Sprintf("[%s/%s] %s\n", m.AgentID, m.Role, m.Text))
 		for _, fp := range m.ModifiedFiles {
@@ -119,8 +142,50 @@ func (c *Consolidator) ConsolidateMessages(ctx context.Context, proj project.Ide
 				modifiedFiles = append(modifiedFiles, fp)
 			}
 		}
+		// Wake session keys are "<agent>:<session>"; hook inject_state is keyed by the bare host session id.
+		if sid := strings.TrimSpace(strings.TrimPrefix(m.SessionKey, m.AgentID+":")); sid != "" && !seenSessions[sid] {
+			seenSessions[sid] = true
+			sessionIDs = append(sessionIDs, sid)
+		}
 	}
-	return c.consolidateRawTextWithFiles(ctx, proj, "incremental_transcript", transcript.String(), modifiedFiles, dryRun)
+	extras := consolidateExtras{
+		modifiedFiles: modifiedFiles,
+		recalledFacts: c.loadRecalledFacts(sessionIDs),
+	}
+	return c.consolidateRawTextWithExtras(ctx, proj, sourceIncrementalTranscript, transcript.String(), extras, dryRun)
+}
+
+// loadRecalledFacts gathers still-active facts injected into these sessions (deterministic order, capped)
+// so the consolidator can attribute which ones were actually used without an extra model call.
+func (c *Consolidator) loadRecalledFacts(sessionIDs []string) []store.Fact {
+	var ids []string
+	seen := make(map[string]bool)
+	for _, sid := range sessionIDs {
+		injected := c.store.GetInjectedFactIDs(sid)
+		keys := make([]string, 0, len(injected))
+		for id := range injected {
+			keys = append(keys, id)
+		}
+		sort.Strings(keys)
+		for _, id := range keys {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	var out []store.Fact
+	for _, id := range ids {
+		if len(out) >= maxRecalledFactsInPrompt {
+			break
+		}
+		f, err := c.store.GetFact(id)
+		if err != nil || f.Status != store.StatusActive {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // ConsolidateLegacy distills legacy .ai_memory/ Markdown files into the project's new memory space.
@@ -143,10 +208,11 @@ func (c *Consolidator) BootstrapProjectFromDocs(ctx context.Context, proj projec
 }
 
 func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Identity, sourceTag, rawInput string, dryRun bool) (ConsolidationOutput, ApplySummary, error) {
-	return c.consolidateRawTextWithFiles(ctx, proj, sourceTag, rawInput, nil, dryRun)
+	return c.consolidateRawTextWithExtras(ctx, proj, sourceTag, rawInput, consolidateExtras{}, dryRun)
 }
 
-func (c *Consolidator) consolidateRawTextWithFiles(ctx context.Context, proj project.Identity, sourceTag, rawInput string, modifiedFiles []string, dryRun bool) (ConsolidationOutput, ApplySummary, error) {
+func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj project.Identity, sourceTag, rawInput string, extras consolidateExtras, dryRun bool) (ConsolidationOutput, ApplySummary, error) {
+	modifiedFiles := extras.modifiedFiles
 	summary := ApplySummary{ProjectKey: proj.Key}
 	if store.IsRepoSynced(proj) {
 		_, _ = c.store.PullRepoIntoStore(proj)
@@ -210,12 +276,17 @@ func (c *Consolidator) consolidateRawTextWithFiles(ctx context.Context, proj pro
 		c.cfg.Limits.GlobalProfileMaxLines, c.cfg.Limits.ProjectNotesMaxLines,
 		globalMaxBytes, projectMaxBytes, plan.Mode,
 	)
+	var tombstones []store.Fact
+	if sourceTag == sourceIncrementalTranscript {
+		tombstones, _ = c.store.ListRecentTombstones(proj.Key, c.cfg.Sync.TombstoneDays, maxTombstonesInPrompt)
+	}
 	userPrompt := buildUserPromptWithContext(
 		proj, curRec, hasCurRec,
 		existingGlobal, existingProj,
 		globalMD, projectMD,
 		coldStartSnippet, plan,
 		sourceTag, rawInput,
+		buildHygieneContext(extras.recalledFacts, tombstones), len(extras.recalledFacts) > 0,
 	)
 
 	respText, err := c.client.Complete(ctx, systemPrompt, userPrompt)
@@ -254,6 +325,7 @@ func (c *Consolidator) consolidateRawTextWithFiles(ctx context.Context, proj pro
 		summary.ProjectMDUpdated = proj.Key != "" && proj.Key != store.ScopeGlobal &&
 			shouldRewriteMarkdown(projectMD, parsed.ProjectNotesMD, projChanged, sourceTag == "bootstrap_docs")
 		summary.RoutedTargets = countPreviewRoutedTargets(parsed, proj.Key, writableTargets)
+		summary.RecallAttributed, summary.RecallUsed = previewAttribution(extras.recalledFacts, parsed.UsedFactIDs)
 		return parsed, summary, nil
 	}
 
@@ -268,6 +340,19 @@ func (c *Consolidator) consolidateRawTextWithFiles(ctx context.Context, proj pro
 	touchedTargets := make(map[string]store.ProjectRecord)
 	globalFactChanged := false
 	currentProjFactChanged := false
+
+	now := time.Now().Unix()
+	// Background transcripts must not resurrect text the user explicitly forgot within the tombstone window.
+	tombstoned := func(scope, pKey, content string) bool {
+		if sourceTag != sourceIncrementalTranscript {
+			return false
+		}
+		if _, hit := c.store.FindMatchingTombstone(scope, pKey, content, c.cfg.Sync.TombstoneDays); hit {
+			summary.BlockedTombstones++
+			return true
+		}
+		return false
+	}
 
 	resolveTargetKey := func(scope, requestedKey string) string {
 		if scope == store.ScopeGlobal {
@@ -293,14 +378,20 @@ func (c *Consolidator) consolidateRawTextWithFiles(ctx context.Context, proj pro
 		if strings.TrimSpace(sup.Replacement) != "" {
 			scope := normalizeScope(sup.Scope, proj.Key)
 			pKey := resolveTargetKey(scope, sup.TargetProjectKey)
-			added, addErr := c.store.AddFact(store.Fact{
-				Scope:      scope,
-				ProjectKey: pKey,
-				Category:   normalizeCategory(sup.Category),
-				Content:    sup.Replacement,
-				Tags:       sup.Tags,
-				Source:     sourceTag,
-			})
+			category := normalizeCategory(sup.Category)
+			var added store.Fact
+			addErr := errTombstoned
+			if !tombstoned(scope, pKey, sup.Replacement) {
+				added, addErr = c.store.AddFact(store.Fact{
+					Scope:      scope,
+					ProjectKey: pKey,
+					Category:   category,
+					Content:    sup.Replacement,
+					Tags:       sup.Tags,
+					Source:     sourceTag,
+					ExpiresAt:  store.PlannedExpiry(category, c.cfg.Sync.PlannedTTLDays, now),
+				})
+			}
 			if addErr == nil {
 				newID = added.ID
 				summary.AddedFacts++
@@ -337,13 +428,18 @@ func (c *Consolidator) consolidateRawTextWithFiles(ctx context.Context, proj pro
 		}
 		scope := normalizeScope(prop.Scope, proj.Key)
 		pKey := resolveTargetKey(scope, prop.TargetProjectKey)
+		if tombstoned(scope, pKey, prop.Content) {
+			continue
+		}
+		category := normalizeCategory(prop.Category)
 		if _, err := c.store.AddFact(store.Fact{
 			Scope:      scope,
 			ProjectKey: pKey,
-			Category:   normalizeCategory(prop.Category),
+			Category:   category,
 			Content:    prop.Content,
 			Tags:       prop.Tags,
 			Source:     sourceTag,
+			ExpiresAt:  store.PlannedExpiry(category, c.cfg.Sync.PlannedTTLDays, now),
 		}); err == nil {
 			summary.AddedFacts++
 			if scope == store.ScopeGlobal {
@@ -356,6 +452,15 @@ func (c *Consolidator) consolidateRawTextWithFiles(ctx context.Context, proj pro
 
 	if len(routedCounts) > 0 {
 		summary.RoutedTargets = routedCounts
+	}
+	if len(extras.recalledFacts) > 0 {
+		injectedIDs := make([]string, 0, len(extras.recalledFacts))
+		for _, f := range extras.recalledFacts {
+			injectedIDs = append(injectedIDs, f.ID)
+		}
+		if n, used, err := c.store.RecordRecallAttribution(injectedIDs, parsed.UsedFactIDs); err == nil {
+			summary.RecallAttributed, summary.RecallUsed = n, used
+		}
 	}
 
 	if shouldRewriteMarkdown(globalMD, parsed.GlobalProfileMD, globalFactChanged, false) {
@@ -431,6 +536,10 @@ func (c *Consolidator) collectWritableRoutingTargets(ctx context.Context, proj p
 		if rec.Key == "" || rec.Key == proj.Key || rec.Key == store.ScopeGlobal {
 			return false
 		}
+		// Realm hard boundary: never route writes into another realm (e.g. personal -> company).
+		if c.cfg.Recall.EnforceRealm && !store.AllowsCrossProjectRealm(curRec.Realm, rec.Realm) {
+			return false
+		}
 		// Hard guardrail: NEVER route writes into read-only reference repos, hubs, or archived projects.
 		if rec.Role != project.RoleProject || rec.Status != project.StatusActive {
 			return false
@@ -502,6 +611,9 @@ func (c *Consolidator) collectWritableRoutingTargets(ctx context.Context, proj p
 			if rec.Key == "" || rec.Key == proj.Key || rec.Role != project.RoleProject || rec.Status != project.StatusActive {
 				continue
 			}
+			if c.cfg.Recall.EnforceRealm && !store.AllowsCrossProjectRealm(curRec.Realm, rec.Realm) {
+				continue
+			}
 			if _, already := plan.AllowedByKey[rec.Key]; already {
 				continue
 			}
@@ -526,6 +638,9 @@ func (c *Consolidator) collectWritableRoutingTargets(ctx context.Context, proj p
 			if allActive, err := c.store.ListProjectRecords(project.RoleProject, project.StatusActive); err == nil {
 				for _, rec := range allActive {
 					if rec.Key == "" || rec.Key == proj.Key || rec.Key == store.ScopeGlobal {
+						continue
+					}
+					if c.cfg.Recall.EnforceRealm && !store.AllowsCrossProjectRealm(curRec.Realm, rec.Realm) {
 						continue
 					}
 					pendingRecs = append(pendingRecs, rec)
@@ -780,6 +895,7 @@ func buildUserPromptWithContext(
 	coldStartSnippet string,
 	plan routingPlan,
 	sourceTag, rawInput string,
+	hygieneContext string, wantUsedIDs bool,
 ) string {
 	var b strings.Builder
 	roleStr := project.RoleProject
@@ -795,8 +911,18 @@ func buildUserPromptWithContext(
 		fmt.Fprintf(&b, "- [%s] (%s) %s\n", f.ID, f.Category, f.Content)
 	}
 	b.WriteString("\n=== Current Project Active Facts ===\n")
+	now := time.Now().Unix()
+	hasExpired := false
 	for _, f := range projFacts {
-		fmt.Fprintf(&b, "- [%s] (%s) %s\n", f.ID, f.Category, f.Content)
+		marker := ""
+		if f.IsExpiredPlanned(now) {
+			marker = "[EXPIRED] "
+			hasExpired = true
+		}
+		fmt.Fprintf(&b, "- [%s] (%s) %s%s\n", f.ID, f.Category, marker, f.Content)
+	}
+	if hasExpired {
+		b.WriteString("Entries marked [EXPIRED] are stale plans past their TTL: supersede them (empty replacement to retire, or keep them out of project_notes_md) unless the new input shows they are still pending.\n")
 	}
 	if len(plan.ModifiedByKey) > 0 || len(plan.CurrentModified) > 0 {
 		b.WriteString("\n=== Files Actually Modified In This Batch (Primary ownership evidence) ===\n")
@@ -853,6 +979,7 @@ func buildUserPromptWithContext(
 	} else {
 		b.WriteString(projectMD + "\n")
 	}
+	b.WriteString(hygieneContext)
 	b.WriteString("\n=== New Input To Distill ===\n")
 	runes := []rune(rawInput)
 	if len(runes) > 16000 {
@@ -868,27 +995,73 @@ func buildUserPromptWithContext(
 		routingHint = " Route each fact independently via allow-listed target_project_key (modified files win; omit for reference-only mentions)."
 		routingField = `,"routed_project_notes_md":{}`
 	}
+	if wantUsedIDs {
+		routingField += `,"used_fact_ids":[]`
+	}
 	fmt.Fprintf(&b, "\n\n=== Consolidation Output Requirement ===\nYou are running offline as pro-memory's JSON consolidator (NOT an interactive coding assistant). Do NOT answer the transcript, do NOT ask questions, and do NOT invoke tools.\nExtract only durable, non-duplicate facts (<=120 chars each; skip one-off granular UI tweaks and secrets; supersede contradicted old_ids; keep markdown empty \"\" if unchanged or within line/byte budgets).%s\nRespond with ONLY one raw JSON object matching this exact schema (empty arrays/strings if nothing is worth storing):\n{\"add_facts\":[{\"scope\":\"global|project\",\"category\":\"preference|decision|pitfall|workflow|planned|fact\",\"content\":\"\",\"tags\":\"\",\"target_project_key\":\"\"}],\"supersede\":[{\"old_id\":\"\",\"replacement\":\"\",\"scope\":\"global|project\",\"category\":\"decision\",\"tags\":\"\",\"target_project_key\":\"\"}],\"global_profile_md\":\"\",\"project_notes_md\":\"\",\"project_summary\":\"\",\"project_aliases\":\"\"%s}\n", routingHint, routingField)
 	return b.String()
 }
 
-func parseConsolidationJSON(raw string) (ConsolidationOutput, error) {
-	cleaned := strings.TrimSpace(raw)
-	if strings.HasPrefix(cleaned, "```") {
-		if idx := strings.Index(cleaned, "\n"); idx >= 0 {
-			cleaned = cleaned[idx+1:]
-		}
-		cleaned = strings.TrimSuffix(strings.TrimSpace(cleaned), "```")
-		cleaned = strings.TrimSpace(cleaned)
+var errTombstoned = errors.New("blocked by deletion tombstone")
+
+// buildHygieneContext appends recall-attribution and anti-resurrection context.
+// Design adapted from lonelyman0108/kioku apps/server/src/extraction/prompt.ts (buildRecalledBlock) @ 4634f1a (Apache-2.0).
+func buildHygieneContext(recalled, tombstones []store.Fact) string {
+	if len(recalled) == 0 && len(tombstones) == 0 {
+		return ""
 	}
-	start := strings.IndexByte(cleaned, '{')
-	end := strings.LastIndexByte(cleaned, '}')
-	if start < 0 || end <= start {
+	var b strings.Builder
+	if len(recalled) > 0 {
+		b.WriteString("\n=== Recently Recalled Facts (injected into these sessions) ===\n")
+		for _, f := range recalled {
+			fmt.Fprintf(&b, "- [%s] %s\n", f.ID, truncateRunes(f.Content, 160))
+		}
+		b.WriteString("Also return \"used_fact_ids\": the ids above that the transcript materially relied on (applied, followed, or cited). Omit ids that were merely injected. Use [] when none.\n")
+	}
+	if len(tombstones) > 0 {
+		b.WriteString("\n=== Recently Deleted Facts (user explicitly removed — NEVER re-add these or paraphrases of them) ===\n")
+		for _, f := range tombstones {
+			fmt.Fprintf(&b, "- %s\n", truncateRunes(f.Content, 160))
+		}
+	}
+	return b.String()
+}
+
+func previewAttribution(recalled []store.Fact, usedIDs []string) (int, int) {
+	if len(recalled) == 0 {
+		return 0, 0
+	}
+	inj := make(map[string]bool, len(recalled))
+	for _, f := range recalled {
+		inj[f.ID] = true
+	}
+	used := 0
+	seen := make(map[string]bool)
+	for _, id := range usedIDs {
+		id = strings.TrimSpace(id)
+		if inj[id] && !seen[id] {
+			seen[id] = true
+			used++
+		}
+	}
+	return len(recalled), used
+}
+
+func truncateRunes(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > max {
+		return string(r[:max]) + "…"
+	}
+	return s
+}
+
+func parseConsolidationJSON(raw string) (ConsolidationOutput, error) {
+	obj, ok := ExtractLLMJSONObject(raw)
+	if !ok {
 		return ConsolidationOutput{}, errors.New("no JSON object found in model output")
 	}
-	cleaned = cleaned[start : end+1]
 	var out ConsolidationOutput
-	if err := json.Unmarshal([]byte(cleaned), &out); err != nil {
+	if err := json.Unmarshal(obj, &out); err != nil {
 		return ConsolidationOutput{}, err
 	}
 	return out, nil

@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/store"
@@ -180,6 +179,7 @@ func (e *Engine) Recall(ctx context.Context, projectKey, query string, limit int
 		}
 	}
 
+	res.Facts = collapseNearDuplicates(res.Facts)
 	if res.Trace != nil {
 		res.Trace.ElapsedMS = time.Since(started).Milliseconds()
 		res.Trace.RouteElapsedMS = routeElapsedMS
@@ -236,6 +236,7 @@ func (e *Engine) recallLocal(ctx context.Context, projectKey string, extraKeys [
 	}
 	staticLines := tokenizeStaticLines(staticContext)
 	var out []store.Fact
+	var keptTokens []map[string]bool
 	for _, f := range raw {
 		// Gate strictly on pure lexical relevance (excluding project locality & recency bonuses)
 		// so generic words do not bypass min_score and pollute the prompt context.
@@ -248,6 +249,19 @@ func (e *Engine) recallLocal(ctx context.Context, projectKey string, extraKeys [
 		if isCoveredByStaticContext(staticContext, staticLines, f.Content) {
 			continue
 		}
+		// A paraphrase of an already selected card adds no information; leave the slot for a distinct fact.
+		toks := store.DedupTokens(f.Content)
+		nearDup := false
+		for _, k := range keptTokens {
+			if store.IsNearDuplicate(toks, k) {
+				nearDup = true
+				break
+			}
+		}
+		if nearDup {
+			continue
+		}
+		keptTokens = append(keptTokens, toks)
 		out = append(out, f)
 		if len(out) >= limit {
 			break
@@ -393,6 +407,11 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 	if apiKey == "" {
 		return Result{}, fmt.Errorf("missing recall API key (set env %s or `pro-memory config set recall.api_key <key>`)", e.cfg.Recall.APIKeyEnv)
 	}
+	// Local lexical pool still sees the original query; only the outbound user_prompt is scrubbed.
+	outbound, err := outboundQuery(query, 0)
+	if err != nil {
+		return Result{}, err
+	}
 
 	poolCap := e.cfg.Recall.MaxCandidates
 	if poolCap <= 0 || poolCap > 255 {
@@ -432,7 +451,7 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 
 	// Strategy A: Single-candidate or direct parallel Noul (pool <= 24) -> 1 round-trip, independent calibrated 0..1 per card.
 	if len(entries) <= directNoulPoolCap {
-		state := buildFactRecallState(ws, query, entries, now)
+		state := buildFactRecallState(ws, outbound, entries, now)
 		questions := map[string]any{
 			"needs_memory": buildNeedsMemoryQuestion(),
 		}
@@ -520,7 +539,7 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 
 	// Strategy B: Large pool (> 24) -> Pass 1 Choice coarse ranking (null criteria, zero text duplication)
 	// followed by Pass 2 parallel Noul verification on the Top-K shortlist.
-	statePass1 := buildFactRecallState(ws, query, entries, now)
+	statePass1 := buildFactRecallState(ws, outbound, entries, now)
 	choiceCriteria := make(map[string]any, len(entries))
 	for _, ent := range entries {
 		choiceCriteria[ent.ShortID] = nil
@@ -603,7 +622,7 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 			shortEntries = append(shortEntries, item.ent)
 			probByID[item.ent.Fact.ID] = item.prob
 		}
-		statePass2 := buildFactRecallState(ws, query, shortEntries, now)
+		statePass2 := buildFactRecallState(ws, outbound, shortEntries, now)
 		q2 := make(map[string]any, len(shortEntries))
 		for _, ent := range shortEntries {
 			q2["fit::"+ent.ShortID] = buildFactFitNoulQuestion(ent.ShortID)
@@ -925,41 +944,33 @@ func isCoveredByStaticContext(staticContext string, staticLines []map[string]boo
 }
 
 func extractDedupTokens(s string) map[string]bool {
-	tokens := make(map[string]bool)
-	var asciiBuf strings.Builder
-	var cjkRunes []rune
+	return store.DedupTokens(s)
+}
 
-	flushASCII := func() {
-		if asciiBuf.Len() >= 3 {
-			tokens[asciiBuf.String()] = true
-		}
-		asciiBuf.Reset()
+// collapseNearDuplicates keeps the first (highest-ranked) fact of every paraphrase cluster so
+// near-identical memories cannot occupy several of the few injection slots.
+func collapseNearDuplicates(facts []store.Fact) []store.Fact {
+	if len(facts) < 2 {
+		return facts
 	}
-	flushCJK := func() {
-		if len(cjkRunes) >= 2 {
-			for i := 0; i < len(cjkRunes)-1; i++ {
-				tokens[string(cjkRunes[i:i+2])] = true
+	out := make([]store.Fact, 0, len(facts))
+	var kept []map[string]bool
+	for _, f := range facts {
+		toks := store.DedupTokens(f.Content)
+		dup := false
+		for _, k := range kept {
+			if store.IsNearDuplicate(toks, k) {
+				dup = true
+				break
 			}
 		}
-		cjkRunes = cjkRunes[:0]
-	}
-
-	for _, r := range strings.ToLower(s) {
-		switch {
-		case r <= unicode.MaxASCII && (unicode.IsLetter(r) || unicode.IsDigit(r)):
-			flushCJK()
-			asciiBuf.WriteRune(r)
-		case unicode.Is(unicode.Han, r):
-			flushASCII()
-			cjkRunes = append(cjkRunes, r)
-		default:
-			flushASCII()
-			flushCJK()
+		if dup {
+			continue
 		}
+		kept = append(kept, toks)
+		out = append(out, f)
 	}
-	flushASCII()
-	flushCJK()
-	return tokens
+	return out
 }
 
 type systemOneResponse struct {

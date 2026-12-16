@@ -64,6 +64,9 @@ func cmdProjectsList(homeDir string, args []string) error {
 	}
 	for _, r := range records {
 		line := fmt.Sprintf("[%s] (%s | %s | facts=%d) %s", r.Key, r.Role, r.Status, r.ActiveFacts, r.Name)
+		if r.Realm != "" {
+			line += fmt.Sprintf(" {realm: %s}", r.Realm)
+		}
 		if r.Aliases != "" {
 			line += fmt.Sprintf(" [aliases: %s]", r.Aliases)
 		}
@@ -83,6 +86,7 @@ func cmdProjectsSet(homeDir string, args []string) error {
 	summary := fs.String("summary", "", "One-sentence project summary")
 	parent := fs.String("parent", "", "Parent hub project key or directory path (use 'none' to clear)")
 	status := fs.String("status", "", "Status: active|archived")
+	realm := fs.String("realm", "", "Isolation realm slug, e.g. personal|work (use 'none' to clear; hub realms flow to children)")
 	if err := fs.Parse(reorderFlagsBeforePositional(args, nil)); err != nil {
 		return err
 	}
@@ -140,6 +144,13 @@ func cmdProjectsSet(homeDir string, args []string) error {
 	if *status != "" {
 		rec.Status = project.NormalizeStatus(*status)
 	}
+	if *realm != "" {
+		if strings.EqualFold(strings.TrimSpace(*realm), "none") {
+			rec.Realm = ""
+		} else if rec.Realm = store.NormalizeRealm(*realm); rec.Realm == "" {
+			return fmt.Errorf("invalid --realm %q (expected letters, digits, '-' or '_')", *realm)
+		}
+	}
 	if *parent != "" {
 		if strings.EqualFold(strings.TrimSpace(*parent), "none") {
 			rec.ParentKey = ""
@@ -165,11 +176,16 @@ func cmdProjectsScan(homeDir string, args []string) error {
 	role := fs.String("role", project.RoleProject, "Role for discovered subprojects: project|reference")
 	depth := fs.Int("depth", 1, "Directory scan depth (1..5; default 1)")
 	dryRun := fs.Bool("dry-run", false, "Preview discovered repositories without writing state.db")
+	realmFlag := fs.String("realm", "", "Isolation realm applied to the hub (with --mark-hub) and every discovered subproject")
 	if err := fs.Parse(reorderFlagsBeforePositional(args, map[string]bool{"mark-hub": true, "dry-run": true})); err != nil {
 		return err
 	}
 	if *role != project.RoleProject && *role != project.RoleReference {
 		return fmt.Errorf("invalid --role %q for scan (expected project|reference)", *role)
+	}
+	realm := store.NormalizeRealm(*realmFlag)
+	if strings.TrimSpace(*realmFlag) != "" && realm == "" {
+		return fmt.Errorf("invalid --realm %q (expected letters, digits, '-' or '_')", *realmFlag)
 	}
 
 	target := strings.TrimSpace(fs.Arg(0))
@@ -210,11 +226,15 @@ func cmdProjectsScan(homeDir string, args []string) error {
 			existingHub, gErr := st.GetProjectByKey(hubID.Key)
 			hubSummary := hubHints.Summary
 			hubAliases := project.NormalizeAliases(hubHints.Aliases...)
+			hubRealm := realm
 			if gErr == nil {
 				if existingHub.Summary != "" {
 					hubSummary = existingHub.Summary
 				}
 				hubAliases = project.NormalizeAliases(existingHub.Aliases, hubAliases)
+				if hubRealm == "" {
+					hubRealm = existingHub.Realm
+				}
 			}
 			savedHub, err := st.UpsertProjectRecord(store.ProjectRecord{
 				Key:     hubID.Key,
@@ -224,6 +244,7 @@ func cmdProjectsScan(homeDir string, args []string) error {
 				Aliases: hubAliases,
 				Summary: hubSummary,
 				Status:  project.StatusActive,
+				Realm:   hubRealm,
 			})
 			if err != nil {
 				return err
@@ -244,10 +265,14 @@ func cmdProjectsScan(homeDir string, args []string) error {
 				Summary:   item.Hints.Summary,
 				ParentKey: parentKey,
 				Status:    project.StatusActive,
+				Realm:     realm,
 			}
 			if gErr == nil {
-				// Preserve user-curated summary/aliases/status on re-scan; only fill blanks.
+				// Preserve user-curated summary/aliases/status/realm on re-scan; only fill blanks.
 				rec.Status = existing.Status
+				if rec.Realm == "" {
+					rec.Realm = existing.Realm
+				}
 				if existing.Summary != "" {
 					rec.Summary = existing.Summary
 				}

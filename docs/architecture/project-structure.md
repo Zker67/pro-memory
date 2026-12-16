@@ -5,15 +5,21 @@ pro-memory/
 ├── cmd/pro-memory/
 │   ├── sync_batch.go             # 读取双源、分组移交、检查下一轮积压
 │   ├── sync_worker.go            # 单个项目批次的整理、确认与失败处理
-│   └── main.go                   # CLI 子命令路由（setup/config/sync/add/forget/search/show/repo/import-legacy/hook/hooks/status/doctor）
+│   ├── tidy_cmd.go               # tidy 子命令（--hygiene 零模型体检 / 预览 / --apply）
+│   └── main.go                   # CLI 子命令路由（setup/config/sync/add/forget/verify/search/show/repo/import-legacy/hook/hooks/status/doctor/tidy）
 ├── internal/
 │   ├── config/config.go          # ~/.pro-memory/config.json 读写、默认值、参数校验、脱敏视图
 │   ├── project/project.go        # 路径归一化、Git root 解析与稳定 project_key 计算
-│   ├── redact/redact.go          # <pro-memory-context> 注入块剥离 + 常见密钥/token 脱敏
+│   ├── redact/
+│   │   ├── redact.go             # <pro-memory-context> 注入块剥离 + 常见密钥/token 脱敏（落盘用 [REDACTED]）
+│   │   └── query.go              # 出站查询密钥剥离（替换为空格、不插占位词，含未闭合 PEM）
 │   ├── store/
 │   │   ├── sync_jobs.go          # 持久化项目批次、来源进度与重试状态
-│   │   ├── store.go              # SQLite WAL + FTS5 trigram 索引、facts/watermarks/queue/inject_state/synced_files、中英文混合检索
-│   │   ├── markdown.go           # 双层硬上限 Markdown（global/profile.md & project notes.md）原子写入、滚动快照与确定性渲染
+│   │   ├── store.go              # SQLite WAL + FTS5 trigram 索引、facts/watermarks/queue/inject_state/synced_files、中英文混合检索、v6 迁移、召回归因/删除墓碑/核实
+│   │   ├── exact_search.go       # search --exact 字面检索、LIKE 转义、居中摘录与分页
+│   │   ├── dedup.go              # 近重复判定（token 集合 + Jaccard），召回折叠与体检共用
+│   │   ├── projects.go           # 项目注册表、realm 归一化与跨项目边界判定
+│   │   ├── markdown.go           # 双层硬上限 Markdown（global/profile.md & project notes.md）原子写入、滚动快照、确定性渲染与开场索引槽
 │   │   └── reposync.go           # 跨机随行模式（.pro-memory/notes.md + facts.jsonl）、SHA-256 指纹增量同步
 │   ├── collector/
 │   │   ├── collector.go          # 统一 Message 模型、按会话折叠连续 assistant 与按项目分组
@@ -22,10 +28,15 @@ pro-memory/
 │   │   ├── hookqueue.go          # 无 Wake 环境下的 Hook 队列适配器（支持静默期过滤）
 │   │   └── legacy.go             # 遗留 .ai_memory/ 扫描、空模板过滤与只读提炼
 │   ├── llm/
-│   │   ├── client.go             # 零外部 SDK 多厂商客户端（OpenAI-compatible / Anthropic / Gemini / Ollama）
-│   │   └── consolidator.go       # 后台提炼 Prompt 信号护栏、整理前相关旧事实召回合并、纠错 supersede 与滚动快照写入
+│   │   ├── client.go             # 零外部 SDK 多厂商客户端（OpenAI-compatible / Anthropic / Gemini / Ollama），参数不兼容单次降级与截断识别
+│   │   ├── compat.go             # 网关兼容正则与错误分类（配额 / 上下文超长 / 输出截断）
+│   │   ├── json_extract.go       # <think> 剥离 + 字符串状态机括号配平 JSON 提取
+│   │   └── consolidator.go       # 后台提炼 Prompt 信号护栏、整理前相关旧事实召回合并、召回归因与删除墓碑、纠错 supersede 与滚动快照写入
 │   ├── recall/
-│   │   └── jev.go                # 双模式翻卡片引擎（local 程序化 vs TypeSafe Jev 决策模型 + 自动降级）
+│   │   ├── jev.go                # 双模式翻卡片引擎（local 程序化 vs TypeSafe Jev 决策模型 + 自动降级、近重复折叠）
+│   │   ├── router.go             # 跨项目路由与写归属复核（受 realm 边界约束）
+│   │   └── outbound.go           # 发往决策模型前的出站脱敏入口
+│   ├── tidy/                     # 记忆治理：零模型体检（hygiene.go）与模型合并/退役提案（tidy.go），见目录内 README.md
 │   ├── syncer/
 │   │   ├── activity.go           # ~/.pro-memory/activity.ts 轻量活跃时间戳（零 SQLite 锁竞争）
 │   │   ├── wait.go               # 脱离式空闲防抖等待循环（idle_grace_seconds / max_wait_seconds / cooldown）

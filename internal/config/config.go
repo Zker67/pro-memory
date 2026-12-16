@@ -27,11 +27,15 @@ const (
 	DefaultSyncMaxWaitS      = 600
 	DefaultSyncMaxBatches    = 5
 	DefaultMaxMessageAgeDays = 14
-	DefaultDecisionTimeoutMS  = 2000
-	DefaultMaxCandidates      = 80
-	DefaultMinNoul            = 0.55
-	DefaultCrossProjectLimit  = 2
-	EnvHome                   = "PRO_MEMORY_HOME"
+	DefaultDecisionTimeoutMS = 2000
+	DefaultMaxCandidates     = 80
+	DefaultMinNoul           = 0.55
+	DefaultCrossProjectLimit = 2
+	DefaultPlannedTTLDays    = 30
+	DefaultTombstoneDays     = 180
+	DefaultProjectIndexLines = 6
+	DefaultProjectIndexBytes = 600
+	EnvHome                  = "PRO_MEMORY_HOME"
 )
 
 // Config defines persistent local configuration stored in ~/.pro-memory/config.json.
@@ -66,19 +70,20 @@ type LLMConfig struct {
 }
 
 type RecallConfig struct {
-	Mode              string  `json:"mode"`                      // local | decision
-	Provider          string  `json:"provider,omitempty"`        // jev
-	BaseURL           string  `json:"base_url,omitempty"`        // https://api.typesafe.ai
-	Model             string  `json:"model,omitempty"`           // jev-latest
-	APIKeyEnv         string  `json:"api_key_env,omitempty"`     // TYPESAFE_API_KEY
-	TimeoutMS         int     `json:"timeout_ms"`                // 2000
-	MaxCandidates     int     `json:"max_candidates"`            // 80 (<=255)
-	MinNoul           float64 `json:"min_noul"`                  // 0.55
-	FallbackLocal     bool    `json:"fallback_local"`            // true
-	CrossProject      bool    `json:"cross_project"`             // true
-	CrossProjectLimit int     `json:"cross_project_limit"`       // 2 (1..5)
-	HubRouteAll       bool    `json:"hub_route_all"`             // true
-	ProjectJevRoute   bool    `json:"project_jev_route"`         // false
+	Mode              string  `json:"mode"`                  // local | decision
+	Provider          string  `json:"provider,omitempty"`    // jev
+	BaseURL           string  `json:"base_url,omitempty"`    // https://api.typesafe.ai
+	Model             string  `json:"model,omitempty"`       // jev-latest
+	APIKeyEnv         string  `json:"api_key_env,omitempty"` // TYPESAFE_API_KEY
+	TimeoutMS         int     `json:"timeout_ms"`            // 2000
+	MaxCandidates     int     `json:"max_candidates"`        // 80 (<=255)
+	MinNoul           float64 `json:"min_noul"`              // 0.55
+	FallbackLocal     bool    `json:"fallback_local"`        // true
+	CrossProject      bool    `json:"cross_project"`         // true
+	CrossProjectLimit int     `json:"cross_project_limit"`   // 2 (1..5)
+	HubRouteAll       bool    `json:"hub_route_all"`         // true
+	ProjectJevRoute   bool    `json:"project_jev_route"`     // false
+	EnforceRealm      bool    `json:"enforce_realm"`         // true
 }
 
 type localCredentials struct {
@@ -92,6 +97,8 @@ type LimitsConfig struct {
 	GlobalProfileMaxBytes int `json:"global_profile_max_bytes"`
 	ProjectNotesMaxBytes  int `json:"project_notes_max_bytes"`
 	SyncBatchMessages     int `json:"sync_batch_messages"`
+	ProjectIndexMaxLines  int `json:"project_index_max_lines"`
+	ProjectIndexMaxBytes  int `json:"project_index_max_bytes"`
 }
 
 type InjectionConfig struct {
@@ -111,6 +118,8 @@ type SyncConfig struct {
 	MaxBatchesPerRun       int  `json:"max_batches_per_run"`
 	RouteFromHub           bool `json:"route_from_hub"`
 	AllowCrossProjectWrite bool `json:"allow_cross_project_write"`
+	PlannedTTLDays         int  `json:"planned_ttl_days"`
+	TombstoneDays          int  `json:"tombstone_days"`
 }
 
 func Default() Config {
@@ -146,6 +155,7 @@ func Default() Config {
 			CrossProjectLimit: DefaultCrossProjectLimit,
 			HubRouteAll:       true,
 			ProjectJevRoute:   false,
+			EnforceRealm:      true,
 		},
 		Limits: LimitsConfig{
 			GlobalProfileMaxLines: DefaultGlobalMaxLines,
@@ -153,6 +163,8 @@ func Default() Config {
 			GlobalProfileMaxBytes: DefaultGlobalMaxBytes,
 			ProjectNotesMaxBytes:  DefaultProjectMaxBytes,
 			SyncBatchMessages:     DefaultBatchSize,
+			ProjectIndexMaxLines:  DefaultProjectIndexLines,
+			ProjectIndexMaxBytes:  DefaultProjectIndexBytes,
 		},
 		Injection: InjectionConfig{
 			TimeoutMS:    DefaultInjectTimeoutMS,
@@ -170,6 +182,8 @@ func Default() Config {
 			MaxBatchesPerRun:       DefaultSyncMaxBatches,
 			RouteFromHub:           true,
 			AllowCrossProjectWrite: false,
+			PlannedTTLDays:         DefaultPlannedTTLDays,
+			TombstoneDays:          DefaultTombstoneDays,
 		},
 	}
 }
@@ -331,6 +345,13 @@ func (c *Config) Normalize() {
 	if c.Limits.SyncBatchMessages <= 0 {
 		c.Limits.SyncBatchMessages = DefaultBatchSize
 	}
+	// 0 explicitly disables the boot index slot; only negative values fall back to defaults.
+	if c.Limits.ProjectIndexMaxLines < 0 {
+		c.Limits.ProjectIndexMaxLines = DefaultProjectIndexLines
+	}
+	if c.Limits.ProjectIndexMaxBytes <= 0 {
+		c.Limits.ProjectIndexMaxBytes = DefaultProjectIndexBytes
+	}
 	if c.Injection.TimeoutMS <= 0 {
 		c.Injection.TimeoutMS = DefaultInjectTimeoutMS
 	}
@@ -354,6 +375,13 @@ func (c *Config) Normalize() {
 	}
 	if c.Sync.MaxBatchesPerRun <= 0 {
 		c.Sync.MaxBatchesPerRun = DefaultSyncMaxBatches
+	}
+	// 0 explicitly disables planned TTL / tombstones; only negative values fall back to defaults.
+	if c.Sync.PlannedTTLDays < 0 {
+		c.Sync.PlannedTTLDays = DefaultPlannedTTLDays
+	}
+	if c.Sync.TombstoneDays < 0 {
+		c.Sync.TombstoneDays = DefaultTombstoneDays
 	}
 }
 
@@ -597,6 +625,12 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid recall.project_jev_route %q (expected true|false)", value)
 		}
 		c.Recall.ProjectJevRoute = b
+	case "recall.enforce_realm":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid recall.enforce_realm %q (expected true|false)", value)
+		}
+		c.Recall.EnforceRealm = b
 	case "limits.global_profile_max_lines":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 5 || n > 200 {
@@ -627,6 +661,18 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid limits.sync_batch_messages %q (expected integer 5..500)", value)
 		}
 		c.Limits.SyncBatchMessages = n
+	case "limits.project_index_max_lines":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 || n > 20 {
+			return fmt.Errorf("invalid limits.project_index_max_lines %q (expected integer 0..20, 0 disables)", value)
+		}
+		c.Limits.ProjectIndexMaxLines = n
+	case "limits.project_index_max_bytes":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 120 || n > 4096 {
+			return fmt.Errorf("invalid limits.project_index_max_bytes %q (expected integer 120..4096)", value)
+		}
+		c.Limits.ProjectIndexMaxBytes = n
 	case "injection.timeout_ms":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 20 || n > 5000 {
@@ -705,6 +751,18 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid sync.allow_cross_project_write %q (expected true|false)", value)
 		}
 		c.Sync.AllowCrossProjectWrite = b
+	case "sync.planned_ttl_days":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 || n > 3650 {
+			return fmt.Errorf("invalid sync.planned_ttl_days %q (expected integer 0..3650, 0 disables)", value)
+		}
+		c.Sync.PlannedTTLDays = n
+	case "sync.tombstone_days":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 || n > 3650 {
+			return fmt.Errorf("invalid sync.tombstone_days %q (expected integer 0..3650, 0 disables)", value)
+		}
+		c.Sync.TombstoneDays = n
 	default:
 		return fmt.Errorf("unknown config key %q", key)
 	}
@@ -766,6 +824,7 @@ func (c Config) SanitizedMap(homeDir string) map[string]any {
 			"cross_project_limit": c.Recall.CrossProjectLimit,
 			"hub_route_all":       c.Recall.HubRouteAll,
 			"project_jev_route":   c.Recall.ProjectJevRoute,
+			"enforce_realm":       c.Recall.EnforceRealm,
 		},
 		"limits":    c.Limits,
 		"injection": c.Injection,

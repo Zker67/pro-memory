@@ -60,6 +60,9 @@ func (e *Engine) RouteProjects(ctx context.Context, currentProjectKey, query, mo
 		var highTargets []store.ProjectRecord
 		var allTargets []store.ProjectRecord
 		for _, m := range localScored {
+			if !e.realmAllows(curRec.Realm, m.Record) {
+				continue
+			}
 			allTargets = append(allTargets, m.Record)
 			if m.HighConfidence {
 				highTargets = append(highTargets, m.Record)
@@ -108,6 +111,7 @@ func (e *Engine) RouteProjects(ctx context.Context, currentProjectKey, query, mo
 	}
 
 	targets, noul, err := e.routeProjectsWithJev(ctx, curRec, hasCur, currentProjectKey, query, limit, weakHintKeys, !fullSemanticRoute)
+	targets = e.filterRealm(curRec.Realm, targets)
 	if err != nil || len(targets) == 0 {
 		return RouteResult{Source: "none", CurrentIsHub: isHub, RouteNoul: noul}
 	}
@@ -117,6 +121,21 @@ func (e *Engine) RouteProjects(ctx context.Context, currentProjectKey, query, mo
 		CurrentIsHub: isHub,
 		RouteNoul:    noul,
 	}
+}
+
+// realmAllows applies the realm hard boundary unless recall.enforce_realm is disabled (or --cross-realm is used).
+func (e *Engine) realmAllows(currentRealm string, target store.ProjectRecord) bool {
+	return !e.cfg.Recall.EnforceRealm || store.AllowsCrossProjectRealm(currentRealm, target.Realm)
+}
+
+func (e *Engine) filterRealm(currentRealm string, recs []store.ProjectRecord) []store.ProjectRecord {
+	out := recs[:0:0]
+	for _, r := range recs {
+		if e.realmAllows(currentRealm, r) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 type projectCandidateState struct {
@@ -137,6 +156,10 @@ func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectR
 	apiKey, _ := e.cfg.ResolveRecallAPIKey(e.homeDir)
 	if apiKey == "" {
 		return nil, 0, errors.New("missing recall API key")
+	}
+	query, err := outboundQuery(query, 0)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	candidates, err := e.buildRoutingProjectPool(curRec, hasCur, currentProjectKey, 120, weakHintKeys, hintsOnly)
@@ -407,6 +430,10 @@ func (e *Engine) buildRoutingProjectPool(curRec store.ProjectRecord, hasCur bool
 		if p.Key == currentProjectKey || p.Key == "" || p.Key == store.ScopeGlobal {
 			continue
 		}
+		// Projects outside the current realm are never even shown to the routing model.
+		if !e.realmAllows(curRec.Realm, p) {
+			continue
+		}
 		if seen[p.Key] {
 			continue
 		}
@@ -468,7 +495,10 @@ func (e *Engine) ConfirmWriteTargetsWithJev(ctx context.Context, curRec store.Pr
 		}
 	}
 
-	excerpt := compactTranscriptForJev(transcript, 3000)
+	excerpt, err := outboundQuery(compactTranscriptForJev(transcript, 3000), 0)
+	if err != nil {
+		return nil, err
+	}
 	state := map[string]any{
 		"transcript": excerpt,
 		"projects":   projMap,

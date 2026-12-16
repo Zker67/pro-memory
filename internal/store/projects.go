@@ -26,6 +26,7 @@ type ProjectRecord struct {
 	Summary     string `json:"summary"`
 	ParentKey   string `json:"parent_key"`
 	Status      string `json:"status"` // active | archived
+	Realm       string `json:"realm,omitempty"`
 	UpdatedAt   int64  `json:"updated_at"`
 	ActiveFacts int64  `json:"active_facts,omitempty"`
 }
@@ -38,6 +39,33 @@ func (p ProjectRecord) Identity() project.Identity {
 	}
 }
 
+// NormalizeRealm lowercases a realm slug and drops characters outside [a-z0-9_-].
+func NormalizeRealm(realm string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(realm)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// AllowsCrossProjectRealm is the single rule for realm boundaries between a source and target project:
+// only identical realms (including both empty) may read or write across projects; everything else fails closed.
+func AllowsCrossProjectRealm(srcRealm, dstRealm string) bool {
+	return NormalizeRealm(srcRealm) == NormalizeRealm(dstRealm)
+}
+
+// parentRealm returns the realm of parentKey, or "" when it is unknown.
+func (s *Store) parentRealm(parentKey string) string {
+	if parentKey == "" {
+		return ""
+	}
+	var realm string
+	_ = s.db.QueryRow(`SELECT realm FROM projects WHERE project_key = ?`, parentKey).Scan(&realm)
+	return realm
+}
+
 func (s *Store) upsertProjectIdentity(id project.Identity) error {
 	if id.Key == "" || id.Key == ScopeGlobal {
 		return nil
@@ -45,20 +73,20 @@ func (s *Store) upsertProjectIdentity(id project.Identity) error {
 	now := time.Now().Unix()
 	var existing ProjectRecord
 	err := s.db.QueryRow(`
-		SELECT project_key, name, root, role, aliases, summary, parent_key, status, updated_at
+		SELECT project_key, name, root, role, aliases, summary, parent_key, status, realm, updated_at
 		FROM projects WHERE project_key = ?
 	`, id.Key).Scan(
 		&existing.Key, &existing.Name, &existing.Root, &existing.Role,
-		&existing.Aliases, &existing.Summary, &existing.ParentKey, &existing.Status, &existing.UpdatedAt,
+		&existing.Aliases, &existing.Summary, &existing.ParentKey, &existing.Status, &existing.Realm, &existing.UpdatedAt,
 	)
 
 	if errors.Is(err, sql.ErrNoRows) {
 		hints := project.Inspect(id.Root)
 		parentKey := s.findEnclosingHubKey(id.Root, id.Key)
 		_, insErr := s.db.Exec(`
-			INSERT INTO projects(project_key, name, root, role, aliases, summary, parent_key, status, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, id.Key, id.Name, id.Root, project.RoleProject, project.NormalizeAliases(hints.Aliases...), hints.Summary, parentKey, project.StatusActive, now)
+			INSERT INTO projects(project_key, name, root, role, aliases, summary, parent_key, status, realm, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, id.Key, id.Name, id.Root, project.RoleProject, project.NormalizeAliases(hints.Aliases...), hints.Summary, parentKey, project.StatusActive, s.parentRealm(parentKey), now)
 		return insErr
 	}
 	if err != nil {
@@ -80,12 +108,16 @@ func (s *Store) upsertProjectIdentity(id project.Identity) error {
 	if parentKey == "" && existing.Role != project.RoleHub && id.Root != "" {
 		parentKey = s.findEnclosingHubKey(id.Root, id.Key)
 	}
+	realm := existing.Realm
+	if realm == "" {
+		realm = s.parentRealm(parentKey)
+	}
 
 	_, err = s.db.Exec(`
 		UPDATE projects
-		SET name = ?, root = ?, aliases = ?, summary = ?, parent_key = ?, updated_at = ?
+		SET name = ?, root = ?, aliases = ?, summary = ?, parent_key = ?, realm = ?, updated_at = ?
 		WHERE project_key = ?
-	`, id.Name, id.Root, aliases, summary, parentKey, now, id.Key)
+	`, id.Name, id.Root, aliases, summary, parentKey, realm, now, id.Key)
 	return err
 }
 
@@ -104,11 +136,15 @@ func (s *Store) UpsertProjectRecord(rec ProjectRecord) (ProjectRecord, error) {
 	if rec.ParentKey == "" && rec.Role != project.RoleHub && rec.Root != "" {
 		rec.ParentKey = s.findEnclosingHubKey(rec.Root, rec.Key)
 	}
+	rec.Realm = NormalizeRealm(rec.Realm)
+	if rec.Realm == "" {
+		rec.Realm = s.parentRealm(rec.ParentKey)
+	}
 	rec.UpdatedAt = time.Now().Unix()
 
 	_, err := s.db.Exec(`
-		INSERT INTO projects(project_key, name, root, role, aliases, summary, parent_key, status, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO projects(project_key, name, root, role, aliases, summary, parent_key, status, realm, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(project_key) DO UPDATE SET
 			name = excluded.name,
 			root = excluded.root,
@@ -117,14 +153,19 @@ func (s *Store) UpsertProjectRecord(rec ProjectRecord) (ProjectRecord, error) {
 			summary = excluded.summary,
 			parent_key = excluded.parent_key,
 			status = excluded.status,
+			realm = excluded.realm,
 			updated_at = excluded.updated_at
-	`, rec.Key, rec.Name, rec.Root, rec.Role, rec.Aliases, rec.Summary, rec.ParentKey, rec.Status, rec.UpdatedAt)
+	`, rec.Key, rec.Name, rec.Root, rec.Role, rec.Aliases, rec.Summary, rec.ParentKey, rec.Status, rec.Realm, rec.UpdatedAt)
 	if err != nil {
 		return ProjectRecord{}, err
 	}
 	// If this record just became a hub, backfill parent_key for any existing registered child projects lacking one.
 	if rec.Role == project.RoleHub && rec.Root != "" {
 		s.backfillHubChildren(rec.Key, rec.Root)
+	}
+	// A hub's realm flows down to children that have not chosen their own realm yet.
+	if rec.Role == project.RoleHub && rec.Realm != "" {
+		_, _ = s.db.Exec(`UPDATE projects SET realm = ? WHERE parent_key = ? AND realm = ''`, rec.Realm, rec.Key)
 	}
 	return s.GetProjectByKey(rec.Key)
 }
@@ -158,13 +199,13 @@ func (s *Store) UpdateProjectProfile(projectKey, summary, extraAliases string) e
 func (s *Store) GetProjectByKey(projectKey string) (ProjectRecord, error) {
 	var rec ProjectRecord
 	err := s.db.QueryRow(`
-		SELECT p.project_key, p.name, p.root, p.role, p.aliases, p.summary, p.parent_key, p.status, p.updated_at,
+		SELECT p.project_key, p.name, p.root, p.role, p.aliases, p.summary, p.parent_key, p.status, p.realm, p.updated_at,
 		       (SELECT COUNT(*) FROM facts f WHERE f.scope = 'project' AND f.project_key = p.project_key AND f.status = 'active')
 		FROM projects p
 		WHERE p.project_key = ?
 	`, projectKey).Scan(
 		&rec.Key, &rec.Name, &rec.Root, &rec.Role, &rec.Aliases,
-		&rec.Summary, &rec.ParentKey, &rec.Status, &rec.UpdatedAt, &rec.ActiveFacts,
+		&rec.Summary, &rec.ParentKey, &rec.Status, &rec.Realm, &rec.UpdatedAt, &rec.ActiveFacts,
 	)
 	return rec, err
 }
@@ -215,7 +256,7 @@ func (s *Store) ListProjectRecords(roleFilter, statusFilter string) ([]ProjectRe
 		args = append(args, project.NormalizeStatus(statusFilter))
 	}
 	q := `
-		SELECT p.project_key, p.name, p.root, p.role, p.aliases, p.summary, p.parent_key, p.status, p.updated_at,
+		SELECT p.project_key, p.name, p.root, p.role, p.aliases, p.summary, p.parent_key, p.status, p.realm, p.updated_at,
 		       (SELECT COUNT(*) FROM facts f WHERE f.scope = 'project' AND f.project_key = p.project_key AND f.status = 'active')
 		FROM projects p`
 	if len(where) > 0 {
@@ -234,7 +275,7 @@ func (s *Store) ListProjectRecords(roleFilter, statusFilter string) ([]ProjectRe
 		var rec ProjectRecord
 		if err := rows.Scan(
 			&rec.Key, &rec.Name, &rec.Root, &rec.Role, &rec.Aliases,
-			&rec.Summary, &rec.ParentKey, &rec.Status, &rec.UpdatedAt, &rec.ActiveFacts,
+			&rec.Summary, &rec.ParentKey, &rec.Status, &rec.Realm, &rec.UpdatedAt, &rec.ActiveFacts,
 		); err != nil {
 			return nil, err
 		}
@@ -722,7 +763,7 @@ func (s *Store) SearchMultiProject(ctx context.Context, primaryProjectKey string
 		args = append(args, scopeArgs...)
 		args = append(args, limit*6)
 		rows, err := s.db.QueryContext(ctx, `
-			SELECT f.id, f.scope, f.project_key, f.category, f.content, f.tags, f.status, f.superseded_by, f.source, f.confidence, f.created_at, f.updated_at, bm25(facts_fts)
+			SELECT `+fFactColumns+`, bm25(facts_fts)
 			FROM facts_fts
 			JOIN facts f ON f.rowid = facts_fts.rowid
 			WHERE facts_fts MATCH ?
@@ -735,10 +776,7 @@ func (s *Store) SearchMultiProject(ctx context.Context, primaryProjectKey string
 			for rows.Next() {
 				var f Fact
 				var rank float64
-				if scanErr := rows.Scan(
-					&f.ID, &f.Scope, &f.ProjectKey, &f.Category, &f.Content, &f.Tags,
-					&f.Status, &f.SupersededBy, &f.Source, &f.Confidence, &f.CreatedAt, &f.UpdatedAt, &rank,
-				); scanErr == nil {
+				if scanErr := rows.Scan(append(factScanDest(&f), &rank)...); scanErr == nil {
 					f.Score = -rank
 					candidates[f.ID] = f
 				}
@@ -762,7 +800,7 @@ func (s *Store) SearchMultiProject(ctx context.Context, primaryProjectKey string
 		}
 		if len(likeClauses) > 0 {
 			sqlStr := `
-				SELECT id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at
+				SELECT ` + factColumns + `
 				FROM facts
 				WHERE status = 'active'
 				  AND (` + plainScopeClause + `)
@@ -807,7 +845,7 @@ func (s *Store) ListActiveFactsForProjects(projectKeys []string, includeGlobal b
 	scopeClause, scopeArgs := buildProjectScopeClause("", keys, includeGlobal)
 	args := append(scopeArgs, limit)
 	rows, err := s.db.Query(`
-		SELECT id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at
+		SELECT `+factColumns+`
 		FROM facts
 		WHERE status = 'active' AND (`+scopeClause+`)
 		ORDER BY updated_at DESC

@@ -41,8 +41,15 @@ type syncWorker struct {
 func (w *syncWorker) recordFailure(group []collector.Message, err error) {
 	proj := group[0].Project
 	kind := "llm_error"
-	if llm.IsParseError(err) {
+	switch {
+	case llm.IsParseError(err):
 		kind = "parse_error"
+	case llm.IsTruncated(err):
+		kind = "output_truncated"
+	case llm.IsQuotaError(err):
+		kind = "quota_error"
+	case llm.IsContextLengthError(err):
+		kind = "context_length"
 	}
 	detail := redact.Sanitize(err.Error())
 	var source string

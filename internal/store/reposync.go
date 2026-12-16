@@ -181,6 +181,10 @@ func (s *Store) ExportProjectToRepo(proj project.Identity, projectMaxLines int) 
 		exportFact := f
 		exportFact.ProjectKey = ""
 		exportFact.Score = 0
+		// Recall counters are machine-local; exporting them would churn git diffs on every recall.
+		exportFact.RecalledCount = 0
+		exportFact.UsedCount = 0
+		exportFact.LastRecalledAt = 0
 		line, err := json.Marshal(exportFact)
 		if err != nil {
 			return RepoSyncResult{}, err

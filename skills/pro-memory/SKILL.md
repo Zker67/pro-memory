@@ -40,11 +40,16 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
    # 跨项目个人习惯
    pro-memory add "<个人习惯>" --global --category preference
    ```
-3. **搜索与纠错删除**
+3. **搜索、纠错删除与核实**
    ```bash
    pro-memory search "<关键词>" --limit 5
+   # 精确查 IP / 端口 / 配置键 / 报错码（字面子串，不分词）
+   pro-memory search --exact "<字面值>"
    pro-memory list --status active
+   # 删除后 180 天内后台整理不会再写回
    pro-memory forget <fact-id-prefix>
+   # 确认某条仍然有效；planned 类顺延到期时间
+   pro-memory verify <fact-id-prefix>
    ```
 4. **手动触发增量整理（Wake / Hook 队列）**
    ```bash
@@ -84,9 +89,17 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
    pro-memory projects scan "<workspace-root>" --mark-hub --dry-run
    pro-memory projects scan "<reference-dir>" --role reference --depth 2 --dry-run
    pro-memory projects set "<project-path>" --add-alias "业务别名" --summary "一句话定位"
+   # 个人与公司仓库隔离：hub 的 realm 会下沉到子项目，跨 realm 不互相召回或写入
+   pro-memory projects set "<hub-path>" --realm personal
    pro-memory projects bootstrap "<project-path>" --dry-run
    ```
-9. **管理多宿主自动注入 Hook**
+9. **记忆体检与瘦身（先看再改）**
+   ```bash
+   pro-memory tidy --hygiene            # 零模型：近重复 / 过期计划 / 只注入不采纳 / 超长条目
+   pro-memory tidy                      # 预览模型给出的合并与退役提案，不写入
+   pro-memory tidy --apply              # 用户确认后再写入，旧条目标为 superseded
+   ```
+10. **管理多宿主自动注入 Hook**
    ```bash
    pro-memory hooks status
    pro-memory hooks install --host all --dry-run

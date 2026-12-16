@@ -1,0 +1,39 @@
+# lonelyman0108/kioku 参考笔记
+
+- **上游仓库**：<https://github.com/lonelyman0108/kioku>
+- **查阅 Commit**：`4634f1a4607486d86089f41a53b243180bee4d25`（2026-12-14，`feat(hygiene): 精简结构检查面板、补齐断链摘录与常驻提醒并收口入口 (#331)`）
+- **查阅日期**：`2026-12-16`
+- **许可证**：`Apache-2.0`（含 `NOTICE`，部分思路源自 MIT 许可的 `FFatTiger/lore`）
+- **关联计划**：[2026-12-16 Kioku 启发升级计划](../../../plans/2026-12-16-kioku-inspired-upgrades/00-overview.md)
+- **落地状态**：2026-12-16 下表“采纳”各项已全部实现，移植归属见仓库根目录 [NOTICE](../../../NOTICE)，实施偏差见计划 §8
+
+## 为什么参考它
+
+`kioku` 是面向单人多设备、多 Coding Agent 的自托管长期记忆与托管凭据服务（Node 22 + PostgreSQL/pgvector/zhparser + Vue 3 + 11 个 MCP 工具）。其整体架构明显重于 `pro-memory`（Go 单二进制 + SQLite + 极薄 Hook + 零 MCP），但在**召回质量闭环、防退化治理、精确检索、LLM 兼容韧性与出站查询脱敏**上沉淀了大量经过实战打磨的纯算法和工程细节，可直接以 Go/SQLite 轻量化移植吸收。
+
+## 许可证与代码复用边界
+
+- `kioku` 采用 **Apache-2.0**，`pro-memory` 采用 **MIT**。
+- 语言与存储栈不同（TypeScript + PostgreSQL vs Go + SQLite），不存在整文件拷贝；对计划中涉及**算法逻辑、正则规则或数据结构实质性移植**的模块（如 `exactSearch.ts`、`llmJson.ts`、`compatibilityCache.ts`、`retrievalEvalMetrics.ts`、`secretScrubber.ts`），实施时必须在对应 Go 文件顶部注释注明上游仓库、文件路径、commit SHA 与 Apache-2.0 来源，并在 `pro-memory` 根目录维护 `NOTICE` 文件保留上游版权归属。
+
+## 可借鉴点与上游精确路径对照
+
+| 主题 | 上游做法 | 上游精确路径与关键符号 | `pro-memory` 适配结论 |
+| --- | --- | --- | --- |
+| 召回采纳归因 | `prompt.submit` 记下注入短 ID；后台摘要零额外 LLM 成本产出 `used_short_ids`；单条批量 UPDATE 累加注入/采纳计数且不改 `updated_at` | `apps/server/src/extraction/recallAttribution.ts`（`recordRecallAttribution`、`normalizeRecalledShortIds`）<br>`apps/server/src/extraction/prompt.ts`（`buildRecalledBlock`、`ParsedEpisodeSummary.usedShortIds`） | **采纳（Phase 1）**：复用现有 `inject_state.injected_fact_ids` + 后台 `Consolidator` 返回 `used_fact_ids`，写入 `facts.recalled_count` / `used_count` / `last_recalled_at` |
+| 驳回/删除防复活墓碑 | 驳回的整理建议在 30–180 天保留轻量 `fingerprint` 墓碑，防止后台重复复活 | `apps/server/src/jobs/cleanup.ts`（`REJECTED_TOMBSTONE_RETENTION_DAYS = 180`） | **采纳（Phase 1）**：复用 `facts.status='deleted'` + `content_hash`，180 天内注入整理器负约束并拦截重复自动入库 |
+| 短期有效期与核实时间 | 区分长期记忆与短期 `episode`（14 天过期），记录 `valid_to` / `verified_at` | `apps/server/src/db/schema.ts`（`entries.validTo`、`verifiedAt`）<br>`apps/server/src/access/scope.ts`（`stillValidSql`） | **采纳（Phase 1）**：为 `facts` 增 `verified_at` / `expires_at`，给 `planned` 类默认 30 天 TTL 并新增 `pro-memory verify` |
+| 零成本体检与周期整理 | 增量整理与周期深度整理分离；先做零 LLM 成本结构检查再做深度整理 | `apps/server/src/memory/hygieneSweep.ts`（`inspectDeterministicFixes`）<br>`apps/server/src/extraction/crossMemory.ts` | **采纳（Phase 2）**：新增 `pro-memory tidy --hygiene`（零 LLM）与可选 `pro-memory tidy --apply`（LLM 去重瘦身） |
+| 三态常驻与独立目录槽 | `boot_mode: none \| index \| full`；`index` 占独立单行目录槽永不抢占全文预算，按场景精准度分桶且全局 ≤ 50% | `apps/server/src/recall/boot.ts`（`classifyBootBucket`、`compilePinnedRows`、`selectCatalogLines`、`BOOT_GLOBAL_BUDGET_RATIO`） | **采纳（Phase 2）**：保持 `profile.md` / `notes.md` 硬上限不变，末尾增加受控独立索引槽（活跃未进笔记事实主题索引 / Hub 子项目速查） |
+| 静态场域硬边界（`realms`） | 访问密钥与词条均带 `realms`，检索与写入前在应用层与 SQL 双重硬隔离 | `apps/server/src/access/scope.ts`（`entryRealmConditionSql`、`canReadEntry`、`resolveAllowedRealmsWithFocus`） | **轻量化采纳（Phase 3）**：给 `projects` 表加 `realm`（如 `personal` / `indieark`），跨项目读/写路由严禁跨 `realm` 越界 |
+| 精确字面检索 + 居中摘录 | `mode: "exact"` 绕过分词做 `ILIKE` 匹配，纯 ASCII 至少 2 字符，层级排序并裁剪居中单行 `snippet`，0 命中时提示回退混合检索 | `apps/server/src/recall/exactSearch.ts`（`isExactQueryTooShort`、`cropAroundMatch`、`extractExactSnippet`、`shouldHintHybridFallback`、`exactSearchEntries`） | **直接移植算法（Phase 3）**：新增 `pro-memory search --exact` 与 `internal/store/exact_search.go` |
+| 检索评测扩展指标 | 度量近重复簇占位率、超额冗余率、不同侧面被挤出率、场景冲突压制率与无关静音率 | `apps/server/src/recall/__tests__/retrievalEvalMetrics.ts`（`NearDuplicateQueryDetail`、`SceneConflictQueryDetail`、`OffTopicQueryCase`） | **直接移植指标（Phase 3）**：补强 `internal/recall/eval_test.go` |
+| `<think>` 剥离与括号配平 JSON 解析 | 确定性剥离前置 `<think>` 块 + 字符串状态机括号配平提取首个合法 JSON 对象 | `apps/server/src/extraction/llmJson.ts`（`scanFirstJsonObject`、`extractLlmJsonObject`）<br>`apps/server/src/models/compatibilityCache.ts`（`LEADING_THINK_BLOCK_RE`、`isReasoningUnsupportedError`） | **直接移植算法（Phase 4）**：新增 `internal/llm/json_extract.go` 并在 `internal/llm/client.go` 补单次参数兼容降级 |
+| 出站查询剥离密钥（不插占位符） | 查询发往外部模型前，在 32KB 窗口内剥离密钥为空格而非 `[REDACTED]`，避免占位词污染语义匹配 | `apps/server/src/credential/secretScrubber.ts`（`prepareEmbeddingQuery`、`mergeRedactSpans`、`applyRedactSpans`） | **直接移植思路（Phase 4）**：在 `internal/redact/redact.go` 新增 `StripSecretsForQuery`，接入 `internal/recall/jev.go` 出站链路 |
+
+## 明确不采纳的部分
+
+1. **C/S 服务端 + PostgreSQL/pgvector + pg-boss 后台队列**：违背 `pro-memory` Go 单二进制、零常驻、`<150ms` 本地 Hook 与 `.pro-memory/` Git 跨机的核心定位。
+2. **托管凭据库（`credentials` 表 + AES-256-GCM + `kioku run` + 审计）**：属于正交安全域，不混入记忆引擎，继续坚守 `pro-memory`“脱敏、绝不存凭据”原则。
+3. **11 个常驻 MCP 工具与 Web 审校台（Review-first）**：`pro-memory` 已有 `CLI + 极薄 Hook + Skill` 无感闭环与滚动快照回滚，无需常驻 MCP Token 开销或人工工单审校。
+4. **正文 `[[m-xxxxxx]]` 双向图谱与断链扫描**：`pro-memory` 存储原子短事实而非长篇 Wiki 文档，双链维护收益低且复杂度高。
