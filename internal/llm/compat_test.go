@@ -76,6 +76,87 @@ func TestOpenAIParamDowngradeRetriesOnceWithoutRejectedField(t *testing.T) {
 	}
 }
 
+func TestOpenAIParamDowngradeHandlesSeveralRejectedFields(t *testing.T) {
+	// A gateway that rejects both thinking and response_format must converge within one Complete call,
+	// instead of failing every call for the rest of the process.
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		if _, has := body["thinking"]; has {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Unrecognized request argument supplied: thinking"}}`))
+			return
+		}
+		if _, has := body["response_format"]; has {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"response_format json_object is not supported by this model"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"add_facts\":[]}"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	c, _ := newCompatTestClient(t, "openai", srv.URL)
+	out, err := c.Complete(context.Background(), "sys", "user")
+	if err != nil || !strings.Contains(out, "add_facts") {
+		t.Fatalf("expected two downgrades then success, got out=%q err=%v (requests=%d)", out, err, len(bodies))
+	}
+	if len(bodies) != 3 {
+		t.Fatalf("expected 3 requests (two drops), got %d", len(bodies))
+	}
+	_, _ = c.Complete(context.Background(), "sys", "user")
+	if len(bodies) != 4 {
+		t.Fatalf("both drops must persist for the client, got %d requests", len(bodies))
+	}
+}
+
+func TestOpenAIParamDowngradeIsBounded(t *testing.T) {
+	// A gateway that keeps naming the same (already dropped) field never loops.
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"Unrecognized request argument supplied: thinking"}}`))
+	}))
+	defer srv.Close()
+	c, _ := newCompatTestClient(t, "openai", srv.URL)
+	if _, err := c.Complete(context.Background(), "sys", "user"); err == nil {
+		t.Fatalf("expected failure")
+	}
+	if calls != 2 {
+		t.Fatalf("expected one drop + one retry, got %d calls", calls)
+	}
+}
+
+func TestClientDroppedParamsAreConcurrencySafe(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, has := body["thinking"]; has {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Unrecognized request argument supplied: thinking"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"add_facts\":[]}"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+	c, _ := newCompatTestClient(t, "openai", srv.URL)
+	done := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			_, err := c.Complete(context.Background(), "sys", "user")
+			done <- err
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent complete: %v", err)
+		}
+	}
+}
+
 func TestOpenAIContentPolicyAndQuotaNeverDowngrade(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

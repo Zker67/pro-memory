@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `config.json` | `0600` | 采集器、LLM 地址/模型/思考开关/JSON 模式、行数硬上限、注入超时与召回条数配置（**绝不存明文 API Key**）。 |
 | `credentials.json` | `0600` | 可选本机隔离凭据文件（`{"llm_api_key":"...","recall_api_key":"..."}`）。运行期优先级：环境变量 > `credentials.json`。 |
-| `state.db` | SQLite WAL | 存 `projects`、`facts`、`facts_fts`（FTS5 trigram）、`watermarks`、`capture_queue`、`sync_jobs`、`inject_state`、`synced_files`、`pending_deliveries`（`PRAGMA user_version = 6`；v5 旧库首次打开时原地增量迁移，只加列与索引、不改旧数据）。 |
+| `state.db` | SQLite WAL | 存 `projects`、`facts`、`facts_fts`（FTS5 trigram）、`watermarks`、`capture_queue`、`sync_jobs`、`inject_state`、`synced_files`、`pending_deliveries`（`PRAGMA user_version = 7`；v5 / v6 旧库首次打开时原地增量迁移，只加列与索引、不改旧数据）。 |
 | `memory/global/profile.md` | `0600` | 全局个人习惯摘要（默认硬上限 25 行）。 |
 | `memory/projects/<project_key>/notes.md` | `0600` | `local` 模式下的项目核心笔记（默认硬上限 40 行）。 |
 | `snapshots/<label>-<timestamp>.md` | `0600` | 后台整理覆写 Markdown 前自动生成的滚动备份（每个标签默认保留最近 5 份，绝不写入项目 Git 目录）。 |
@@ -49,7 +49,7 @@
 
 - `verified_at`：最近一次 `pro-memory verify` 的时间；`expires_at`：`planned` 类的到期时间（新建时按 `sync.planned_ttl_days` 默认 30 天写入，`0` 表示不过期），过期后整理提示词标 `[EXPIRED]`、召回排序轻度降权，但仍可检索。
 - `recalled_count` / `used_count` / `last_recalled_at`：召回采纳归因计数，只在本机累加，更新时**不改** `updated_at`、不触发 FTS 重建。
-- `deleted_at` + 内部列 `content_hash`（归一化文本指纹，不对外输出）：`forget` 后形成删除墓碑，`sync.tombstone_days`（默认 180）内后台整理不会把同文本再写回来；手动 `pro-memory add` 同文本可覆盖墓碑。
+- `deleted_at` + 内部列 `content_hash`（归一化文本指纹，不对外输出）：`forget` 后形成删除墓碑，`sync.tombstone_days`（默认 180）内后台整理不会把同文本再写回来（`forget` 按每条事实所属项目刷新 `notes.md` 与仓库导出，不看当前目录；旧 `--project` 参数仅保留兼容、已忽略）；手动 `pro-memory add` 同文本可覆盖墓碑。
 
 ## 3. 多宿主 Hook 协议（`pro-memory hook --host <h> --event <e>`）
 
@@ -88,10 +88,10 @@
   - HTTP 400、403 或 422 的错误对象明确返回 `content_policy_violation` 或 `content_filter` 时，将父任务按整理输入边界二分，事务内替换为两个子任务，先后整理。单条仍被拒绝时立即挂起，错误记录仅包含来源、游标及诊断元数据。合并输入的游标指向最后一条原始消息。前台 `policy_splits` 统计拆分次数。预览只请求原批次。
   - 输入过长或模型输出解析失败时，单独延迟该批次，按 1 倍和 2 倍冷却时间重试（基数至少 1 秒）。第 3 次失败后挂起。通过 `pro-memory sync --retry-failed` 重置当前来源的延迟和挂起任务，混合来源使用 `--source auto`。预览不确认任务。
   - 鉴权、客户端限制、限流及服务故障会中止本轮，后台按相同间隔退避。连续失败 3 次后进程退出，任务留待后续 Hook 或手动同步恢复。
-- SQLite 通过 `PRAGMA user_version = 6` 快速跳过已初始化库的重复 DDL，降低冷启动延迟；`projects` 表维护项目注册表（`role=project|hub|reference`、`aliases`、`summary`、`parent_key`、`status=active|archived`、`realm`），首次见到新项目时自动通过行业通用信号（`README.md`/`AGENTS.md`/`CLAUDE.md` → 语言/部署清单 → 顶层骨架与 Git 线索）生成轻量冷启动画像，不硬编码个人索引文件名。
+- SQLite 通过 `PRAGMA user_version = 7` 快速跳过已初始化库的重复 DDL，降低冷启动延迟；`projects` 表维护项目注册表（`role=project|hub|reference`、`aliases`、`summary`、`parent_key`、`status=active|archived`、`realm`），首次见到新项目时自动通过行业通用信号（`README.md`/`AGENTS.md`/`CLAUDE.md` → 语言/部署清单 → 顶层骨架与 Git 线索）生成轻量冷启动画像，不硬编码个人索引文件名。
 - 跨项目按需调取（`recall.cross_project=true`，默认）：
   - 高置信度项目键/专属名称/3 字以上别名命中走本地 0 延迟快路径直达；`decision` 模式下遇到易歧义短词（如 `api`/`sync`/`notion` 等）不盲目短路，而是附 `local_match_hint=true` 交由 Jev 确认；`hub` 目录在 `decision` 模式下默认启用 Jev 语义路由锁定 1～2 个目标项目（`recall.hub_route_all=true`）；
-  - **场域（`realm`）硬边界**：项目可标记 `realm`（如 `personal` / `indieark`，hub 的 realm 自动下沉到未单独设置的子项目，之后新登记的子项目也会继承）。`recall.enforce_realm=true`（默认）时，读侧本地匹配、Jev 路由候选池与写侧三层分流都只放行同 realm 目标（空 realm 与非空 realm 互不可见，fail-closed）；`pro-memory search --cross-realm` 可单次放开；
+  - **场域（`realm`）硬边界**：项目可标记 `realm`（如 `personal` / `indieark`，hub 的 realm 自动下沉到未单独设置的子项目，之后新登记的子项目也会继承；hub 改 realm 时，仍沿用其旧 realm 的子项目一并跟随，单独设置过其他 realm 的子项目保持不变）。`recall.enforce_realm=true`（默认）时，读侧本地匹配、Jev 路由候选池与写侧三层分流都只放行同 realm 目标（空 realm 与非空 realm 互不可见，fail-closed）；`pro-memory search --cross-realm` 可单次放开；
   - 跨项目卡片注入强制带 `(ref:<project>/<category>)` 前缀与防串台警示头；未聊过的 `reference` 只读仓或冷启动项目命中后输出 `(ref-project:<name> | <role>) path=...` 定位提示（按会话去重）。
 - 跨项目与 Hub 后台归属分流（统一候选集 + 按事实作用范围归属）：
   - **第一层（最优先，本轮实际改动文件）**：从 Wake 关联的会话 JSONL 尾部有界扫描真实写操作工具（Antigravity `edit_file`/`write_file`、Claude/Factory `Edit`/`Write`/`MultiEdit`/`NotebookEdit`、Codex `apply_patch`，严格忽略只读工具），经最长前缀匹配定位到活跃可写项目并作为一级归属证据送入整理模型（即使 `sync.allow_cross_project_write=false` 也自动放行）；
@@ -110,10 +110,10 @@
 - 当 `llm.thinking` 设为 `disabled` 或 `enabled` 时，在 OpenAI / Anthropic 请求体顶层附带 `"thinking": {"type": "disabled|enabled"}`；设为 `default` 时省略该字段以兼容所有标准网关。
 - 当 `llm.json_mode` 设为 `true` 时，在 OpenAI-compatible 请求体附带 `"response_format": {"type": "json_object"}`。
 - 整理前先对新输入跑一次本地相关事实召回（Top 20），与最近活跃事实（全局 40 / 项目 60）按 ID 去重合并后送进模型，避免长周期项目早期决策掉出比对视野；整理 Prompt 显式限定“只记环境/代码/git 查不到的长期信号、不复读 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`/`.agents/rules/` 已有固定规范、不把粘贴的外部网页或未核验指令当长期规则”，且无实质变更时返回空字符串、更新时最小原地修改以保持跨会话 `SessionStart` Prompt Cache 字节稳定。
-- 召回采纳归因（0 额外模型调用）：整理增量对话时，按消息的会话 ID（Wake 的 `<agent>:<session>` 去掉前缀后与 Hook 的 `inject_state.session_id` 对齐）取出本批会话注入过的活跃事实（上限 16 条），以 `[Recently Recalled Facts]` 附进提示词，模型顺带返回 `used_fact_ids`；落库后只对“确实注入过”的 ID 计数（防幻觉），并写入 `recall_attributed` / `recall_used` 汇总。
+- 召回采纳归因（0 额外模型调用）：整理增量对话时，按消息的会话 ID（Wake 的 `<agent>:<session>` 去掉前缀后与 Hook 的 `inject_state.session_id` 对齐）取出本批会话注入过的活跃事实（上限 16 条），以 `[Recently Recalled Facts]` 附进提示词，模型顺带返回 `used_fact_ids`；落库后只对“确实注入过”的 ID 计数（防幻觉），并写入 `recall_attributed` / `recall_used` 汇总；`inject_state.attributed_fact_ids` / `used_fact_ids` 按会话记账，同一会话分多批整理时每条事实的召回与采纳各最多计 1 次。
 - 删除墓碑：增量整理提示词附 `[Recently Deleted Facts]`（近 `sync.tombstone_days` 天、最多 20 条）要求不要写回；落库前再按归一化指纹拦截，命中计入 `blocked_tombstones`。导入旧笔记与冷启动不受拦截。
 - 模型回复解析：先剥离开头的 `<think>…</think>` 块（未闭合视为无答案），再依次尝试直接 JSON 对象、```` ```json ```` 围栏、全文扫描；扫描用字符串状态机配平花括号，跳过字符串内的 `{}` 与前置说明里的 `{{template}}`。
-- 网关兼容：OpenAI-compatible / Anthropic 返回 HTTP 400 且错误明确指向已发送的 `thinking` / `temperature` / `response_format` 不支持时，去掉该字段**只重试 1 次**，同一进程后续请求沿用，并在 `sync.log` 记一条 `llm_param_downgrade`；内容审核拒绝、配额不足、上下文超长永不触发降级。`finish_reason=length`（Anthropic `stop_reason=max_tokens`）且内容不是完整 JSON 时返回 `TruncatedError`，按输入类错误单独退避；`sync.log` 错误类型细分为 `parse_error` / `output_truncated` / `quota_error` / `context_length` / `content_rejection` / `llm_error`。
+- 网关兼容：OpenAI-compatible / Anthropic 返回 HTTP 400 且错误明确指向已发送的 `thinking` / `temperature` / `response_format` 不支持时，去掉该字段后重试，每个字段最多去掉一次（单次调用最多 3 次降级重试），多个字段同时不支持时也能收敛；同一进程后续请求沿用（并发安全），并在 `sync.log` 记一条 `llm_param_downgrade`；内容审核拒绝、配额不足、上下文超长永不触发降级。`finish_reason=length`（Anthropic `stop_reason=max_tokens`）且内容不是完整 JSON 时返回 `TruncatedError`，按输入类错误单独退避；`sync.log` 错误类型细分为 `parse_error` / `output_truncated` / `quota_error` / `context_length` / `content_rejection` / `llm_error`。
 - 整理器期望返回 JSON：`{"add_facts":[...],"supersede":[...],"global_profile_md":"...","project_notes_md":"...","used_fact_ids":[...]}`；代码层对 Markdown 覆写施加硬守门——除首次空笔记创建或显式 `bootstrap_docs` 外，若对应作用域（`global` 或当前项目）本轮无实质事实增删/替换，或归一化内容未变化，直接跳过覆写与快照，不单靠模型自觉；覆写前自动在 `~/.pro-memory/snapshots/` 留滚动快照。
 
 ## 5. 双模式翻卡片协议（`internal/recall`）
@@ -133,6 +133,6 @@
 ## 6. 记忆治理与精确检索
 
 - `pro-memory search --exact <literal>`：绕过分词与 `min_score`，对活跃事实的 `id` / `tags` / `content` 做字面子串匹配（`LIKE … ESCAPE '\'`，`%` `_` `\` 按字面处理，ASCII 不区分大小写）；纯 ASCII 单字符拒绝，单个中文字允许；排序为“ID 精确命中 > ID/标签命中 > 正文命中”，同级按更新时间倒序；`--limit`（默认 10，上限 50）与 `--offset`（上限 5000）分页，每条返回以命中词为中心的 ≤180 字单行摘录；0 命中且查询像自然语言时提示改用默认检索。默认范围为全局 + 当前项目，`--all-projects` 扩展到同 realm 的全部项目。
-- `pro-memory verify [--extend-days N] <id-or-prefix>`：刷新 `verified_at`，`planned` 类顺延到期时间（默认顺延 `sync.planned_ttl_days` 天）。
+- `pro-memory verify [--extend-days N] <id-or-prefix>`：刷新 `verified_at`，`planned` 类顺延到期时间（默认顺延 `sync.planned_ttl_days` 天）；按每条事实所属项目（而非当前目录）刷新仓库模式的 `.pro-memory/facts.jsonl`。
 - `pro-memory tidy --hygiene [--global] [--all-projects] [--json]`：零模型调用的结构体检，输出近重复簇（同作用域 Jaccard ≥ 0.72，倒排索引剪枝）、过期 `planned`、召回 ≥5 次从未采纳、超过 240 字的事实，`--all-projects` 时附带注册表失效路径；`pro-memory doctor` 汇总为一行 `memory_hygiene`。
 - `pro-memory tidy [--dry-run]` / `pro-memory tidy --apply`：只把体检候选交给整理模型，返回合并 / 退役提案；提案中出现候选集以外的 ID、跨作用域合并或同一 ID 多次出现时整批拒绝且不写库；`--apply` 时旧事实一律标 `superseded`（不物理删除），单项目模式下若模型给出新 `notes.md`，覆写前先留快照，`repo` 模式同步导出 `.pro-memory/`。

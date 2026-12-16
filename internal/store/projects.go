@@ -141,6 +141,8 @@ func (s *Store) UpsertProjectRecord(rec ProjectRecord) (ProjectRecord, error) {
 		rec.Realm = s.parentRealm(rec.ParentKey)
 	}
 	rec.UpdatedAt = time.Now().Unix()
+	var prevRealm string
+	_ = s.db.QueryRow(`SELECT realm FROM projects WHERE project_key = ?`, rec.Key).Scan(&prevRealm)
 
 	_, err := s.db.Exec(`
 		INSERT INTO projects(project_key, name, root, role, aliases, summary, parent_key, status, realm, updated_at)
@@ -163,9 +165,15 @@ func (s *Store) UpsertProjectRecord(rec ProjectRecord) (ProjectRecord, error) {
 	if rec.Role == project.RoleHub && rec.Root != "" {
 		s.backfillHubChildren(rec.Key, rec.Root)
 	}
-	// A hub's realm flows down to children that have not chosen their own realm yet.
-	if rec.Role == project.RoleHub && rec.Realm != "" {
-		_, _ = s.db.Exec(`UPDATE projects SET realm = ? WHERE parent_key = ? AND realm = ''`, rec.Realm, rec.Key)
+	// A hub's realm flows down to children that have not chosen their own realm yet; when the hub is
+	// re-realmed, children still on its previous realm (i.e. inherited it) move along.
+	if rec.Role == project.RoleHub {
+		if rec.Realm != "" {
+			_, _ = s.db.Exec(`UPDATE projects SET realm = ? WHERE parent_key = ? AND realm = ''`, rec.Realm, rec.Key)
+		}
+		if prevRealm != "" && prevRealm != rec.Realm {
+			_, _ = s.db.Exec(`UPDATE projects SET realm = ? WHERE parent_key = ? AND realm = ?`, rec.Realm, rec.Key, prevRealm)
+		}
 	}
 	return s.GetProjectByKey(rec.Key)
 }

@@ -346,7 +346,8 @@ func cmdAdd(homeDir string, cfg config.Config, args []string) error {
 
 func cmdForget(homeDir string, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("forget", flag.ContinueOnError)
-	projDir := fs.String("project", "", "Project directory to refresh notes.md (defaults to CWD)")
+	// Deprecated and ignored: notes are refreshed for each forgotten fact's own project. Kept so old scripts still parse.
+	_ = fs.String("project", "", "Deprecated, ignored (each forgotten fact's own project is refreshed)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -359,27 +360,35 @@ func cmdForget(homeDir string, cfg config.Config, args []string) error {
 	}
 	defer st.Close()
 
-	n, err := st.ForgetFact(fs.Arg(0))
+	forgotten, err := st.ForgetMatchingFacts(fs.Arg(0))
 	if err != nil {
 		return err
 	}
-	if n == 0 {
+	if len(forgotten) == 0 {
 		return fmt.Errorf("no active memory matching %q", fs.Arg(0))
 	}
-	cwd := *projDir
-	if cwd == "" {
-		cwd, _ = os.Getwd()
+	// A prefix may match facts of any project: refresh each fact's own notes/repo export, not the CWD project's.
+	refreshed := make(map[string]bool)
+	for _, f := range forgotten {
+		if f.Scope != store.ScopeProject || f.ProjectKey == "" || refreshed[f.ProjectKey] {
+			continue
+		}
+		refreshed[f.ProjectKey] = true
+		if rec, err := st.GetProjectByKey(f.ProjectKey); err == nil {
+			_ = st.SyncMarkdownFromFacts(rec.Identity(), cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines)
+		}
 	}
-	proj := project.Resolve(cwd)
-	_ = st.SyncMarkdownFromFacts(proj, cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines)
-	fmt.Printf("Marked %d memory entry as deleted.\n", n)
+	if len(refreshed) == 0 {
+		// Only global facts were forgotten: refresh the global profile alone.
+		_ = st.SyncMarkdownFromFacts(project.Identity{}, cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines)
+	}
+	fmt.Printf("Marked %d memory entry as deleted.\n", len(forgotten))
 	return nil
 }
 
 func cmdVerify(homeDir string, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	extendDays := fs.Int("extend-days", cfg.Sync.PlannedTTLDays, "Days to extend planned facts from now (0 keeps current expiry)")
-	projDir := fs.String("project", "", "Project directory to refresh notes.md (defaults to CWD)")
 	if err := fs.Parse(reorderFlagsBeforePositional(args, nil)); err != nil {
 		return err
 	}
@@ -402,13 +411,16 @@ func cmdVerify(homeDir string, cfg config.Config, args []string) error {
 	if len(verified) == 0 {
 		return fmt.Errorf("no active memory matching %q", fs.Arg(0))
 	}
-	cwd := *projDir
-	if cwd == "" {
-		cwd, _ = os.Getwd()
-	}
-	proj := project.Resolve(cwd)
-	if store.IsRepoSynced(proj) {
-		_, _ = st.ExportProjectToRepo(proj, cfg.Limits.ProjectNotesMaxLines)
+	// A prefix may match facts of any project: refresh each fact's own repo export, not the CWD project's.
+	exported := make(map[string]bool)
+	for _, f := range verified {
+		if f.Scope != store.ScopeProject || f.ProjectKey == "" || exported[f.ProjectKey] {
+			continue
+		}
+		exported[f.ProjectKey] = true
+		if rec, err := st.GetProjectByKey(f.ProjectKey); err == nil && store.IsRepoSynced(rec.Identity()) {
+			_, _ = st.ExportProjectToRepo(rec.Identity(), cfg.Limits.ProjectNotesMaxLines)
+		}
 	}
 	for _, f := range verified {
 		if f.ExpiresAt > 0 {

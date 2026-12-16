@@ -101,6 +101,8 @@ const (
 type consolidateExtras struct {
 	modifiedFiles []string
 	recalledFacts []store.Fact
+	// sessionIDs are the host sessions in this batch; attribution is deduplicated per session across batches.
+	sessionIDs []string
 }
 
 type Consolidator struct {
@@ -151,6 +153,7 @@ func (c *Consolidator) ConsolidateMessages(ctx context.Context, proj project.Ide
 	extras := consolidateExtras{
 		modifiedFiles: modifiedFiles,
 		recalledFacts: c.loadRecalledFacts(sessionIDs),
+		sessionIDs:    sessionIDs,
 	}
 	return c.consolidateRawTextWithExtras(ctx, proj, sourceIncrementalTranscript, transcript.String(), extras, dryRun)
 }
@@ -392,14 +395,17 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 					ExpiresAt:  store.PlannedExpiry(category, c.cfg.Sync.PlannedTTLDays, now),
 				})
 			}
-			if addErr == nil {
-				newID = added.ID
-				summary.AddedFacts++
-				if scope == store.ScopeGlobal {
-					globalFactChanged = true
-				} else if pKey == proj.Key {
-					currentProjFactChanged = true
-				}
+			if addErr != nil || added.ID == sup.OldID {
+				// The replacement did not land (tombstoned / rejected) or is the old fact itself:
+				// keep the old fact instead of retiring it with nothing in its place.
+				continue
+			}
+			newID = added.ID
+			summary.AddedFacts++
+			if scope == store.ScopeGlobal {
+				globalFactChanged = true
+			} else if pKey == proj.Key {
+				currentProjFactChanged = true
 			}
 		}
 		// If old fact belonged to a routed target project, mark that target touched even on retirement.
@@ -458,7 +464,7 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 		for _, f := range extras.recalledFacts {
 			injectedIDs = append(injectedIDs, f.ID)
 		}
-		if n, used, err := c.store.RecordRecallAttribution(injectedIDs, parsed.UsedFactIDs); err == nil {
+		if n, used, err := c.store.RecordSessionRecallAttribution(extras.sessionIDs, injectedIDs, parsed.UsedFactIDs); err == nil {
 			summary.RecallAttributed, summary.RecallUsed = n, used
 		}
 	}

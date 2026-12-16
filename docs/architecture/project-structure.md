@@ -15,7 +15,7 @@ pro-memory/
 │   │   └── query.go              # 出站查询密钥剥离（替换为空格、不插占位词，含未闭合 PEM）
 │   ├── store/
 │   │   ├── sync_jobs.go          # 持久化项目批次、来源进度与重试状态
-│   │   ├── store.go              # SQLite WAL + FTS5 trigram 索引、facts/watermarks/queue/inject_state/synced_files、中英文混合检索、v6 迁移、召回归因/删除墓碑/核实
+│   │   ├── store.go              # SQLite WAL + FTS5 trigram 索引、facts/watermarks/queue/inject_state/synced_files、中英文混合检索、v6/v7 迁移、召回归因（按会话记账）/删除墓碑/核实
 │   │   ├── exact_search.go       # search --exact 字面检索、LIKE 转义、居中摘录与分页
 │   │   ├── dedup.go              # 近重复判定（token 集合 + Jaccard），召回折叠与体检共用
 │   │   ├── projects.go           # 项目注册表、realm 归一化与跨项目边界判定

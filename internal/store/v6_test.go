@@ -59,8 +59,8 @@ func TestSchemaV5UpgradesInPlaceToV6(t *testing.T) {
 	}
 	var ver int
 	_ = st.db.QueryRow(`PRAGMA user_version`).Scan(&ver)
-	if ver != 6 {
-		t.Fatalf("expected user_version 6 after migration, got %d", ver)
+	if ver != currentSchemaVersion {
+		t.Fatalf("expected user_version %d after migration, got %d", currentSchemaVersion, ver)
 	}
 	f, err := st.GetFact("mem_active01")
 	if err != nil || f.Content != "Use PostgreSQL 16 for the ledger service" || f.UpdatedAt != 200 {

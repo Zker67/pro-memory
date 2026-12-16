@@ -94,8 +94,9 @@
 5. **CLI 补充**：`search --exact` 与 `tidy` 增加 `--all-projects`（受 realm 边界约束）；`search --cross-realm` 通过单次关闭 `recall.enforce_realm` 实现。
 6. **错误分类**：`TruncatedError` 归为输入类错误（单批退避后挂起），`sync.log` 新增 `output_truncated` / `quota_error` / `context_length` 类型。
 7. **新增配置项**：`sync.planned_ttl_days`（30）、`sync.tombstone_days`（180）、`limits.project_index_max_lines`（6）、`limits.project_index_max_bytes`（600）、`recall.enforce_realm`（true）；数值项填 `0` 即关闭。
+8. **评审后修正（2026-12-16）**：① Schema 升到 v7，`inject_state` 增 `attributed_fact_ids` / `used_fact_ids` 按会话记账，长会话分批整理不再重复计数；② `supersede` 的替换内容命中墓碑、写入失败或与旧事实相同时保留旧事实，不再“只退役不替换”；③ 参数降级改为每个字段最多去掉一次（单次调用最多 3 次），并加锁；④ `verify` 按事实所属项目导出 `facts.jsonl`，去掉未文档化的 `--project`；`forget` 同样改为刷新每条事实所属项目的笔记与导出（`--project` 保留兼容但忽略）；⑤ hub 改 realm 时沿用旧 realm 的子项目一并跟随（首次设置的下沉此前已实现）。
 
 ### 上线后待办（需用户操作）
 
-- 重新安装二进制后，首次运行会把本机 `state.db` 从 v5 原地迁移到 v6（只加列与索引）。
+- 重新安装二进制后，首次运行会把本机 `state.db` 从 v5（或 v6）原地迁移到 v7（只加列与索引）。
 - 如需个人 / 公司隔离：`pro-memory projects set C:\Vibe_Coding\Zker67 --realm personal`，`pro-memory projects set C:\Vibe_Coding\IndieArk --realm indieark`（需两者已登记为 hub）。

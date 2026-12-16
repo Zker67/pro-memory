@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Zker67/pro-memory/internal/config"
@@ -23,7 +24,8 @@ type Client struct {
 	homeDir    string
 	httpClient *http.Client
 	// dropped records request parameters a gateway rejected as unsupported; lives for this process only.
-	dropped map[string]bool
+	droppedMu sync.Mutex
+	dropped   map[string]bool
 }
 
 func NewClient(homeDir string, cfg config.Config) *Client {
@@ -130,32 +132,44 @@ func (c *Client) completeOpenAI(ctx context.Context, systemPrompt, userPrompt st
 	return content, nil
 }
 
+// maxParamDowngrades bounds retries: each optional parameter (response_format, temperature, thinking)
+// can be dropped at most once, so a gateway rejecting several of them still converges.
+const maxParamDowngrades = 3
+
 // postWithDowngrade sends the payload and, on an HTTP 400 naming a sent parameter as unsupported,
-// drops that parameter and retries exactly once. Drops persist for this client's lifetime.
+// drops that parameter and retries, once per distinct parameter. Drops persist for this client's lifetime.
 func (c *Client) postWithDowngrade(ctx context.Context, endpoint string, headers map[string]string, build func() map[string]any) ([]byte, error) {
 	payloadFor := func() map[string]any {
 		p := build()
+		c.droppedMu.Lock()
 		for key := range c.dropped {
 			delete(p, key)
 		}
+		c.droppedMu.Unlock()
 		return p
 	}
-	payload := payloadFor()
-	body, err := c.postJSON(ctx, endpoint, headers, payload)
-	if err == nil {
-		return body, nil
+	for attempt := 0; ; attempt++ {
+		payload := payloadFor()
+		body, err := c.postJSON(ctx, endpoint, headers, payload)
+		if err == nil {
+			return body, nil
+		}
+		if attempt >= maxParamDowngrades {
+			return nil, err
+		}
+		param := paramDowngrade(err, payload)
+		if param == "" {
+			return nil, err
+		}
+		c.droppedMu.Lock()
+		c.dropped[param] = true
+		c.droppedMu.Unlock()
+		syncer.AppendSyncLog(c.homeDir, syncer.SyncLogEntry{
+			Level:  "warn",
+			Kind:   "llm_param_downgrade",
+			Detail: fmt.Sprintf("provider=%s model=%s rejected %q (HTTP 400); retrying without it", c.cfg.Provider, c.cfg.Model, param),
+		})
 	}
-	param := paramDowngrade(err, payload)
-	if param == "" {
-		return nil, err
-	}
-	c.dropped[param] = true
-	syncer.AppendSyncLog(c.homeDir, syncer.SyncLogEntry{
-		Level:  "warn",
-		Kind:   "llm_param_downgrade",
-		Detail: fmt.Sprintf("provider=%s model=%s rejected %q (HTTP 400); retrying once without it", c.cfg.Provider, c.cfg.Model, param),
-	})
-	return c.postJSON(ctx, endpoint, headers, payloadFor())
 }
 
 func (c *Client) completeAnthropic(ctx context.Context, systemPrompt, userPrompt string) (string, error) {

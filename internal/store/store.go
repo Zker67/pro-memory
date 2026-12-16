@@ -30,7 +30,7 @@ const (
 	StatusSuperseded = "superseded"
 	StatusDeleted    = "deleted"
 
-	currentSchemaVersion = 6
+	currentSchemaVersion = 7
 
 	CategoryPlanned = "planned"
 	SourceManual    = "manual"
@@ -237,6 +237,8 @@ func (s *Store) initSchema() error {
 			session_id        TEXT PRIMARY KEY,
 			last_prompt_hash  TEXT NOT NULL DEFAULT '',
 			injected_fact_ids TEXT NOT NULL DEFAULT '',
+			attributed_fact_ids TEXT NOT NULL DEFAULT '',
+			used_fact_ids     TEXT NOT NULL DEFAULT '',
 			session_started   INTEGER NOT NULL DEFAULT 0,
 			updated_at        INTEGER NOT NULL
 		);`,
@@ -283,6 +285,9 @@ func (s *Store) initSchema() error {
 		_, _ = s.db.Exec(`ALTER TABLE facts ADD COLUMN ` + col + `;`)
 	}
 	_, _ = s.db.Exec(`ALTER TABLE projects ADD COLUMN realm TEXT NOT NULL DEFAULT '';`)
+	// v7: per-session attribution ledger so a session consolidated in several batches is counted once.
+	_, _ = s.db.Exec(`ALTER TABLE inject_state ADD COLUMN attributed_fact_ids TEXT NOT NULL DEFAULT '';`)
+	_, _ = s.db.Exec(`ALTER TABLE inject_state ADD COLUMN used_fact_ids TEXT NOT NULL DEFAULT '';`)
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_facts_tombstone ON facts(scope, project_key, status, content_hash);`); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
@@ -502,15 +507,18 @@ func (s *Store) ListRecentTombstones(projectKey string, tombstoneDays, limit int
 	return scanFacts(rows)
 }
 
+// maxAttributedPerBatch caps how many facts one consolidation batch may bump.
+const maxAttributedPerBatch = 24
+
 // RecordRecallAttribution bumps recall counters for facts injected into a consolidated session batch.
 // usedIDs are intersected with injectedIDs so hallucinated IDs from the model are ignored.
 // updated_at is deliberately left untouched so stats never churn .pro-memory/facts.jsonl or recency ranking.
 // Ported from lonelyman0108/kioku apps/server/src/extraction/recallAttribution.ts @ 4634f1a (Apache-2.0).
+// It does not deduplicate across batches; the consolidator uses RecordSessionRecallAttribution.
 func (s *Store) RecordRecallAttribution(injectedIDs, usedIDs []string) (injected, used int, err error) {
-	const maxAttributed = 24
 	inj := mergeUniqueIDs(injectedIDs)
-	if len(inj) > maxAttributed {
-		inj = inj[:maxAttributed]
+	if len(inj) > maxAttributedPerBatch {
+		inj = inj[:maxAttributedPerBatch]
 	}
 	if len(inj) == 0 {
 		return 0, 0, nil
@@ -525,31 +533,157 @@ func (s *Store) RecordRecallAttribution(injectedIDs, usedIDs []string) (injected
 			usedList = append(usedList, id)
 		}
 	}
-	now := time.Now().Unix()
-	args := []any{}
-	usedClause := "0"
-	if len(usedList) > 0 {
-		usedClause = "CASE WHEN id IN (" + placeholders(len(usedList)) + ") THEN 1 ELSE 0 END"
-		for _, id := range usedList {
-			args = append(args, id)
-		}
-	}
-	args = append(args, now)
-	for _, id := range inj {
-		args = append(args, id)
-	}
-	res, err := s.db.Exec(`
-		UPDATE facts
-		SET recalled_count = recalled_count + 1,
-		    used_count = used_count + `+usedClause+`,
-		    last_recalled_at = ?
-		WHERE id IN (`+placeholders(len(inj))+`)
-	`, args...)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, 0, err
 	}
-	n, _ := res.RowsAffected()
-	return int(n), len(usedList), nil
+	n, err := bumpRecallCounters(tx, inj, usedList)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return n, len(usedList), nil
+}
+
+// RecordSessionRecallAttribution attributes one consolidation batch with a per-session ledger: a fact
+// bumps recalled_count at most once per session and used_count at most once per session, so a long
+// session consolidated across several batches is never re-counted. Only candidateIDs (the facts shown to
+// the model) that were actually injected into a listed session are considered; usedIDs outside them are ignored.
+func (s *Store) RecordSessionRecallAttribution(sessionIDs, candidateIDs, usedIDs []string) (recalled, used int, err error) {
+	cands := mergeUniqueIDs(candidateIDs)
+	if len(cands) > maxAttributedPerBatch {
+		cands = cands[:maxAttributedPerBatch]
+	}
+	if len(cands) == 0 {
+		return 0, 0, nil
+	}
+	usedSet := make(map[string]bool)
+	for _, id := range mergeUniqueIDs(usedIDs) {
+		usedSet[id] = true
+	}
+	type ledger struct {
+		sid              string
+		attributed, used map[string]bool
+		changed          bool
+	}
+	var ledgers []*ledger
+	recalledSet, usedNewSet := make(map[string]bool), make(map[string]bool)
+	var recalledList, usedList []string
+	for _, sid := range mergeUniqueIDs(sessionIDs) {
+		injected := s.GetInjectedFactIDs(sid)
+		if len(injected) == 0 {
+			continue
+		}
+		var attrCSV, usedCSV string
+		_ = s.db.QueryRow(`SELECT attributed_fact_ids, used_fact_ids FROM inject_state WHERE session_id = ?`, sid).Scan(&attrCSV, &usedCSV)
+		l := &ledger{sid: sid, attributed: splitIDSet(attrCSV), used: splitIDSet(usedCSV)}
+		for _, id := range cands {
+			if !injected[id] {
+				continue
+			}
+			if !l.attributed[id] {
+				l.attributed[id], l.changed = true, true
+				if !recalledSet[id] {
+					recalledSet[id] = true
+					recalledList = append(recalledList, id)
+				}
+			}
+			if usedSet[id] && !l.used[id] {
+				l.used[id], l.changed = true, true
+				if !usedNewSet[id] {
+					usedNewSet[id] = true
+					usedList = append(usedList, id)
+				}
+			}
+		}
+		if l.changed {
+			// The ledger only needs ids still in the (capped) injected list.
+			for id := range l.attributed {
+				if !injected[id] {
+					delete(l.attributed, id)
+				}
+			}
+			for id := range l.used {
+				if !injected[id] {
+					delete(l.used, id)
+				}
+			}
+			ledgers = append(ledgers, l)
+		}
+	}
+	if len(ledgers) == 0 {
+		return 0, 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	recalled, err = bumpRecallCounters(tx, recalledList, usedList)
+	if err == nil {
+		for _, l := range ledgers {
+			if _, err = tx.Exec(`UPDATE inject_state SET attributed_fact_ids = ?, used_fact_ids = ? WHERE session_id = ?`,
+				joinIDSet(l.attributed), joinIDSet(l.used), l.sid); err != nil {
+				break
+			}
+		}
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return recalled, len(usedList), nil
+}
+
+// bumpRecallCounters adds one recall to recalledIDs (stamping last_recalled_at) and one use to usedIDs.
+// It returns how many facts had their recall counted.
+func bumpRecallCounters(tx *sql.Tx, recalledIDs, usedIDs []string) (int, error) {
+	n := int64(0)
+	if len(recalledIDs) > 0 {
+		args := []any{time.Now().Unix()}
+		for _, id := range recalledIDs {
+			args = append(args, id)
+		}
+		res, err := tx.Exec(`UPDATE facts SET recalled_count = recalled_count + 1, last_recalled_at = ? WHERE id IN (`+placeholders(len(recalledIDs))+`)`, args...)
+		if err != nil {
+			return 0, err
+		}
+		n, _ = res.RowsAffected()
+	}
+	if len(usedIDs) > 0 {
+		args := make([]any, 0, len(usedIDs))
+		for _, id := range usedIDs {
+			args = append(args, id)
+		}
+		if _, err := tx.Exec(`UPDATE facts SET used_count = used_count + 1 WHERE id IN (`+placeholders(len(usedIDs))+`)`, args...); err != nil {
+			return 0, err
+		}
+	}
+	return int(n), nil
+}
+
+func splitIDSet(csv string) map[string]bool {
+	out := make(map[string]bool)
+	for _, id := range strings.Split(csv, ",") {
+		if t := strings.TrimSpace(id); t != "" {
+			out[t] = true
+		}
+	}
+	return out
+}
+
+func joinIDSet(set map[string]bool) string {
+	ids := make([]string, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
 }
 
 func placeholders(n int) string {
@@ -626,20 +760,48 @@ func (s *Store) SupersedeFact(oldID, newID string) error {
 }
 
 func (s *Store) ForgetFact(idOrPrefix string) (int64, error) {
+	forgotten, err := s.ForgetMatchingFacts(idOrPrefix)
+	return int64(len(forgotten)), err
+}
+
+// ForgetMatchingFacts marks every active fact matching the id or prefix as deleted and returns them,
+// so callers can refresh the notes of each fact's own project.
+func (s *Store) ForgetMatchingFacts(idOrPrefix string) ([]Fact, error) {
 	idOrPrefix = strings.TrimSpace(idOrPrefix)
 	if idOrPrefix == "" {
-		return 0, errors.New("fact id cannot be empty")
+		return nil, errors.New("fact id cannot be empty")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.Query(`SELECT `+factColumns+` FROM facts WHERE status = 'active' AND (id = ? OR id LIKE ?) ORDER BY id`, idOrPrefix, idOrPrefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	matched, err := scanFacts(rows)
+	rows.Close()
+	if err != nil || len(matched) == 0 {
+		return nil, err
 	}
 	now := time.Now().Unix()
-	// content_hash is already populated on insert/migration; deleted_at starts the tombstone window.
-	res, err := s.db.Exec(`
-		UPDATE facts SET status = 'deleted', updated_at = ?, deleted_at = ?
-		WHERE status = 'active' AND (id = ? OR id LIKE ?)
-	`, now, now, idOrPrefix, idOrPrefix+"%")
-	if err != nil {
-		return 0, err
+	ids := make([]any, 0, len(matched)+2)
+	ids = append(ids, now, now)
+	for _, f := range matched {
+		ids = append(ids, f.ID)
 	}
-	return res.RowsAffected()
+	// content_hash is already populated on insert/migration; deleted_at starts the tombstone window.
+	if _, err := tx.Exec(`UPDATE facts SET status = 'deleted', updated_at = ?, deleted_at = ? WHERE status = 'active' AND id IN (`+placeholders(len(matched))+`)`, ids...); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	for i := range matched {
+		matched[i].Status, matched[i].UpdatedAt, matched[i].DeletedAt = StatusDeleted, now, now
+	}
+	return matched, nil
 }
 
 func (s *Store) ListFacts(scope, projectKey, status string, limit int) ([]Fact, error) {
