@@ -238,6 +238,70 @@ func (c *Client) completeOllama(ctx context.Context, systemPrompt, userPrompt st
 	return resp.Message.Content, nil
 }
 
+type responseError struct {
+	status  int
+	message string
+	policy  bool
+}
+
+func (e *responseError) Error() string {
+	return fmt.Sprintf("llm HTTP %d: %s", e.status, e.message)
+}
+
+// IsContentRejection checks the provider's error code. Free-form messages can
+// mention a filter even for configuration or authorization failures.
+func IsContentRejection(err error) bool {
+	var resp *responseError
+	return errors.As(err, &resp) && resp.policy
+}
+
+func rejectedByPolicy(status int, body []byte) bool {
+	if status != 400 && status != 403 && status != 422 {
+		return false
+	}
+	var payload struct {
+		Error struct {
+			Code   string `json:"code"`
+			Type   string `json:"type"`
+			Reason string `json:"reason"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	for _, code := range []string{payload.Error.Code, payload.Error.Type, payload.Error.Reason} {
+		switch strings.ToLower(code) {
+		case "content_policy_violation", "content_filter":
+			return true
+		}
+	}
+	return false
+}
+
+// IsInputError only isolates failures attributable to the submitted content.
+// Client restrictions and authentication errors can share the same HTTP status.
+func IsInputError(err error) bool {
+	if IsParseError(err) || IsContentRejection(err) {
+		return true
+	}
+	var resp *responseError
+	if !errors.As(err, &resp) {
+		return false
+	}
+	switch resp.status {
+	case 413, 422:
+		return true
+	case 400, 403:
+		msg := strings.ToLower(resp.message)
+		for _, code := range []string{"content_policy_violation", "content_filter", "context_length_exceeded", "prompt_too_long", "request_too_large"} {
+			if strings.Contains(msg, code) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Client) postJSON(ctx context.Context, endpoint string, headers map[string]string, payload any) ([]byte, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -265,7 +329,7 @@ func (c *Client) postJSON(ctx context.Context, endpoint string, headers map[stri
 		if len(msg) > 400 {
 			msg = msg[:400] + "…"
 		}
-		return nil, fmt.Errorf("llm HTTP %d: %s", resp.StatusCode, msg)
+		return nil, &responseError{status: resp.StatusCode, message: msg, policy: rejectedByPolicy(resp.StatusCode, body)}
 	}
 	return body, nil
 }

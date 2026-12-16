@@ -22,6 +22,7 @@ const (
 
 // WakeAdapter incrementally reads conversations from a local Wake SQLite index in strict read-only mode.
 type WakeAdapter struct {
+	Scheduled     ScheduledPrompts
 	DBPath        string
 	SkipSubagents bool
 	MaxAgeDays    int
@@ -153,6 +154,10 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 		if project.IsEphemeralPath(projPath) {
 			continue
 		}
+		clean, ok := PrepareForConsolidation(role, text)
+		if ok && w.Scheduled.MatchesWake(sessKey, agentID, role, clean) {
+			continue
+		}
 		if sessKey != "" && filePath != "" {
 			meta, ok := sessionMeta[sessKey]
 			if !ok {
@@ -162,7 +167,6 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 				meta.minTS = msgSec
 			}
 		}
-		clean, ok := PrepareForConsolidation(role, text)
 		if !ok {
 			continue
 		}

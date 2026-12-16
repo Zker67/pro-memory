@@ -3,12 +3,15 @@
 ```text
 pro-memory/
 ├── cmd/pro-memory/
+│   ├── sync_batch.go             # 读取双源、分组移交、检查下一轮积压
+│   ├── sync_worker.go            # 单个项目批次的整理、确认与失败处理
 │   └── main.go                   # CLI 子命令路由（setup/config/sync/add/forget/search/show/repo/import-legacy/hook/hooks/status/doctor）
 ├── internal/
 │   ├── config/config.go          # ~/.pro-memory/config.json 读写、默认值、参数校验、脱敏视图
 │   ├── project/project.go        # 路径归一化、Git root 解析与稳定 project_key 计算
 │   ├── redact/redact.go          # <pro-memory-context> 注入块剥离 + 常见密钥/token 脱敏
 │   ├── store/
+│   │   ├── sync_jobs.go          # 持久化项目批次、来源进度与重试状态
 │   │   ├── store.go              # SQLite WAL + FTS5 trigram 索引、facts/watermarks/queue/inject_state/synced_files、中英文混合检索
 │   │   ├── markdown.go           # 双层硬上限 Markdown（global/profile.md & project notes.md）原子写入、滚动快照与确定性渲染
 │   │   └── reposync.go           # 跨机随行模式（.pro-memory/notes.md + facts.jsonl）、SHA-256 指纹增量同步

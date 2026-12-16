@@ -30,7 +30,7 @@
 | 能力 | 实现 |
 | --- | --- |
 | **多宿主 Hook 自动注入** | 原生支持 6 个本地宿主：Claude Code、Codex、Antigravity、Gemini CLI、Cursor（开场注入 + 提交选卡、首次工具返回原子交付）、Factory Droid（原生逐轮注入 + 旧版 `hooks/hooks.json` 自动合并）；支持一键 `hooks install / uninstall / status`（改前自动 `.bak` 备份）。 |
-| **空闲防抖自动整理 + 启动补扫** | `Prompt`/`Stop` 刷新活跃标记，停聊满 `sync.idle_grace_seconds`（默认 120s，可配）由脱离窗口的短命后台进程一次性整理整段对话并退出（关窗口不中断，长会话由 `sync.max_wait_seconds` 默认 600s 兜底）；异常强关/重启由下次 `SessionStart` 自动异步补扫；**未配置整理模型时 `<1ms` 静默跳过**。 |
+| **空闲整理与积压续跑** | 停聊满 `sync.idle_grace_seconds`（默认 120s）后，后台按项目整理，跨轮消化成熟积压。长会话由 `sync.max_wait_seconds`（默认 600s）兜底，异常退出后由后续 Hook 补扫。内容审核拒绝时按消息边界二分，单独提交仍被拒绝的输入会挂起，来源和游标见 `sync.log`。 |
 | **双模式翻卡片（程序化 + Jev 决策模型）** | 默认 `local` 纯本地程序化翻卡片（零隐私出境、零费用）；可选开启 `decision` 模式接入 [TypeSafe Jev](https://docs.typesafe.ai/api/system-one)（结构化 JSON + 短 ID、独立 `noul` 相关性精筛 / 大池两阶段 `choice + noul` 复核、3 层混合候选池与 `search --explain`），解决同义词召回盲区，超时/断网自动无缝降级回 `local`。 |
 | **保缓存 & 防重读** | `SessionStart` 仅注入静态头；`Prompt/PreInvocation` 支持 `injection.prompt_recall` 一键开关、英文技术词优先 + 中文虚词剥离分词、相关性门槛与会话级 `fact_id` 去重；注入块显式声明禁止重复手读 `.pro-memory/` 或 `.ai_memory/`。 |
 | **本地降噪省 Token** | 送进整理模型前自动跳过 Wake 子代理/侧链流水账（`collector.skip_subagents`）、按会话把连续多条 `assistant` 过程播报折叠为每轮最终结论（`collector.final_assistant_only`）、剥离 IDE/宿主 XML 包裹块并保留用户正文、跳过陈年重索引回放（`collector.max_message_age_days`）、折叠长代码块为 `[code block omitted]`。 |
@@ -104,6 +104,8 @@ pro-memory config set recall.api_key "<your-typesafe-api-key>"
 pro-memory doctor
 ```
 
+使用 Codeg 定时任务时，可运行 `pro-memory config set collector.codeg_db_path "<codeg.db 的绝对路径>"`。本机只读核对定时运行记录、会话 ID 和固定启动提示词，过滤匹配的自动化输入，保留普通对话和人工追问。
+
 ### 3. 安装多宿主自动注入 Hook
 
 ```bash
@@ -157,6 +159,7 @@ pro-memory import-legacy /path/to/workspace --recursive --dry-run
 | `pro-memory setup` | 初始化 `~/.pro-memory/config.json`，支持 `--bootstrap-wake` |
 | `pro-memory config list \| set <k> <v> \| unset <llm.api_key\|recall.api_key>` | 查看（脱敏）或修改配置与本机隔离凭据 |
 | `pro-memory sync [--dry-run] [--bootstrap] [--wait-idle] [--idle-grace N] [--max-wait N]` | 增量读取 Wake / Hook 队列并用自配模型整理 |
+| `pro-memory sync --retry-failed` | 恢复延迟及挂起的项目批次并执行前台整理。先用 `pro-memory doctor` 查看挂起数量，用 `sync.log` 核对失败原因。 |
 | `pro-memory add "<text>" [--global] [--category preference\|decision\|pitfall\|workflow\|planned\|fact]` | 手动记录一条记忆并立即刷新硬上限 Markdown |
 | `pro-memory search "<query>" [--mode local\|decision] [--cross-project true\|false] [--limit 5]` | 检索记忆（支持指定模式与跨项目路由开关） |
 | `pro-memory projects list \| set \| scan \| bootstrap` | 管理项目注册表（`project`/`hub`/`reference`）、通用冷启动画像与总目录扫描 |

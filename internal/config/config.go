@@ -49,6 +49,7 @@ type Config struct {
 type CollectorConfig struct {
 	Mode               string `json:"mode"` // auto | wake | hook
 	WakeDBPath         string `json:"wake_db_path,omitempty"`
+	CodegDBPath        string `json:"codeg_db_path,omitempty"`
 	SkipSubagents      bool   `json:"skip_subagents"`
 	FinalAssistantOnly bool   `json:"final_assistant_only"`
 	MaxMessageAgeDays  int    `json:"max_message_age_days"`
@@ -456,6 +457,11 @@ func (c *Config) SetKey(key, value string) error {
 		c.Collector.Mode = value
 	case "collector.wake_db_path":
 		c.Collector.WakeDBPath = value
+	case "collector.codeg_db_path":
+		if value != "" && !filepath.IsAbs(value) {
+			return fmt.Errorf("collector.codeg_db_path requires an absolute path")
+		}
+		c.Collector.CodegDBPath = value
 	case "collector.skip_subagents":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -730,6 +736,7 @@ func (c Config) SanitizedMap(homeDir string) map[string]any {
 		"collector": map[string]any{
 			"mode":                 c.Collector.Mode,
 			"wake_db_path":         c.Collector.WakeDBPath,
+			"codeg_db_path":        c.Collector.CodegDBPath,
 			"skip_subagents":       c.Collector.SkipSubagents,
 			"final_assistant_only": c.Collector.FinalAssistantOnly,
 			"max_message_age_days": c.Collector.MaxMessageAgeDays,

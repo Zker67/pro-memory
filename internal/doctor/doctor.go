@@ -61,7 +61,7 @@ func Run(homeDir string, cfg config.Config) Report {
 		rep.Checks = append(rep.Checks, Check{
 			Name:   "sqlite_store",
 			Status: "ok",
-			Detail: fmt.Sprintf("WAL+FTS5 ok (global=%d, project=%d, projects=%d, queued=%d)", stats.GlobalActive, stats.ProjectActive, stats.ProjectCount, stats.PendingQueue),
+			Detail: fmt.Sprintf("WAL+FTS5 ok (global=%d, project=%d, projects=%d, queued=%d, pending_jobs=%d, paused_jobs=%d)", stats.GlobalActive, stats.ProjectActive, stats.ProjectCount, stats.PendingQueue, stats.PendingSyncJobs, stats.PausedSyncJobs),
 		})
 	}
 
@@ -154,6 +154,9 @@ func buildSyncPipelineCheck(stats store.Stats, lastErrMsg string, lastErrAt int6
 		lastSyncStr = time.Unix(lastSyncTS, 0).Format(time.RFC3339)
 	}
 
+	if stats.PausedSyncJobs > 0 {
+		return Check{Name: "sync_pipeline", Status: "warn", Detail: fmt.Sprintf("%d paused project batches; inspect sync.log then run pro-memory sync --retry-failed", stats.PausedSyncJobs)}
+	}
 	if strings.TrimSpace(lastErrMsg) != "" {
 		errAtStr := "unknown"
 		if lastErrAt > 0 {
@@ -165,7 +168,7 @@ func buildSyncPipelineCheck(stats store.Stats, lastErrMsg string, lastErrAt int6
 			Detail: fmt.Sprintf("last sync error at %s: %s (last_ok=%s, wake_lag=%d, queued=%d)", errAtStr, lastErrMsg, lastSyncStr, wakeLag, stats.PendingQueue),
 		}
 	}
-	if lastSpawnTS > 0 && lastSyncTS > 0 && lastSpawnTS-lastSyncTS > 1800 && (wakeLag > 0 || stats.PendingQueue > 0) {
+	if lastSpawnTS > 0 && lastSyncTS > 0 && lastSpawnTS-lastSyncTS > 1800 && (wakeLag > 0 || stats.PendingQueue > 0 || stats.PendingSyncJobs > 0) {
 		return Check{
 			Name:   "sync_pipeline",
 			Status: "warn",

@@ -260,6 +260,18 @@ func maybeWriteHookTrace(homeDir, host, event string, timeout time.Duration, sta
 	_, _ = f.Write(append(line, '\n'))
 }
 
+func shouldCapturePrompt(ctx context.Context, cfg config.CollectorConfig, sessionID, prompt string) bool {
+	if cfg.Mode == "wake" {
+		return false
+	}
+	clean, ok := collector.PrepareForConsolidation("user", prompt)
+	if !ok || sessionID == "" {
+		return ok
+	}
+	scheduled := collector.LoadScheduledPrompts(ctx, cfg.CodegDBPath, sessionID)
+	return !scheduled.Matches(sessionID, "user", clean)
+}
+
 func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, event, fallbackCWD string, payload IncomingPayload) ([]byte, error) {
 	cwd := payload.ResolveCWDForHost(host, fallbackCWD)
 	proj := project.Resolve(cwd)
@@ -280,8 +292,7 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		sessionID := payload.ResolveSessionID()
 		generationID := payload.ResolveGenerationID()
 
-		_, okCapture := collector.PrepareForConsolidation("user", promptText)
-		shouldCaptureAtSubmit := cfg.Collector.Mode != "wake" && okCapture && !project.IsEphemeralPath(proj.Root)
+		shouldCaptureAtSubmit := shouldCapturePrompt(ctx, cfg.Collector, sessionID, promptText) && !project.IsEphemeralPath(proj.Root)
 		canRecall := cfg.Injection.Enabled && cfg.Injection.PromptRecall && !shouldSkipPromptRecall(promptText)
 		if host == HostCursor && (sessionID == "" || generationID == "") {
 			// Cursor deferred delivery is strictly scoped to (conversation_id, generation_id); skip dynamic staging if missing.
@@ -477,9 +488,9 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		// deduplicated against EventPrompt via CheckAndMarkPrompt so a turn is never captured twice.
 		if cfg.Collector.Mode != "wake" && host != HostCursor && host != HostFactory {
 			promptText := redact.StripInjected(payload.ResolvePrompt())
-			if _, okCapture := collector.PrepareForConsolidation("user", promptText); okCapture {
+			sessionID := payload.ResolveSessionID()
+			if shouldCapturePrompt(ctx, cfg.Collector, sessionID, promptText) {
 				if s := openStore(); s != nil {
-					sessionID := payload.ResolveSessionID()
 					shouldEnqueue := true
 					if sessionID != "" {
 						promptHash := computePromptHash(payload.ResolveGenerationID(), promptText)
@@ -529,7 +540,8 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		useWake := cfg.Collector.Mode == "wake" || (cfg.Collector.Mode == "auto" && wake.Available())
 		if !useWake {
 			pending, err := st.PendingCaptureCount()
-			if err != nil || pending < int64(cfg.Sync.MinNewMessages) {
+			next, jobErr := st.NextSyncJob(cfg.Collector.Mode)
+			if err != nil || jobErr != nil || (pending < int64(cfg.Sync.MinNewMessages) && next < 0) {
 				return []byte("{}"), nil
 			}
 		}
@@ -644,6 +656,9 @@ func maybeSpawnCatchupSync(homeDir string, cfg config.Config, state *atomic.Int3
 	}
 
 	var maturePending int64
+	if next, err := st.NextSyncJob(cfg.Collector.Mode); err == nil && next >= 0 {
+		maturePending = minRequired
+	}
 	// Check local hook capture_queue first (sub-millisecond on tiny state.db) so we avoid opening a large wake.db
 	// whenever hook captures already meet the threshold.
 	if cfg.Collector.Mode == "hook" || cfg.Collector.Mode == "auto" {

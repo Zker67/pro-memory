@@ -233,15 +233,11 @@ func (c *Consolidator) consolidateRawTextWithFiles(ctx context.Context, proj pro
 			userPrompt +
 			"\n\n[FINAL REQUIREMENT]\nYour previous reply was NOT valid JSON. Output ONLY a single raw JSON object matching the exact schema above (if nothing is worth storing, return empty arrays and empty strings)."
 		retryResp, retryErr := c.client.Complete(ctx, retrySystem, retryUser)
-		if retryErr == nil {
-			if reparsed, pErr := parseConsolidationJSON(retryResp); pErr == nil {
-				parsed = reparsed
-				err = nil
-			} else {
-				err = pErr
-				respText = retryResp
-			}
+		if retryErr != nil {
+			return ConsolidationOutput{}, summary, retryErr
 		}
+		parsed, err = parseConsolidationJSON(retryResp)
+		respText = retryResp
 	}
 	if err != nil {
 		return ConsolidationOutput{}, summary, &ParseError{

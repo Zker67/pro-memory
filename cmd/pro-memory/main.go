@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -670,14 +669,21 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	bootstrap := fs.Bool("bootstrap", false, "Move Wake watermark to latest message id without replaying history")
 	background := fs.Bool("background", false, "Background mode: silent exit if locked or LLM not configured")
 	waitIdle := fs.Bool("wait-idle", false, "Wait until conversation stays idle for idle-grace seconds before consolidating")
+	retryFailed := fs.Bool("retry-failed", false, "Resume paused and delayed project batches")
 	limit := fs.Int("limit", cfg.Limits.SyncBatchMessages, "Max messages per sync batch")
-	maxBatches := fs.Int("max-batches", cfg.Sync.MaxBatchesPerRun, "Max sequential batches per sync run")
+	maxBatches := fs.Int("max-batches", cfg.Sync.MaxBatchesPerRun, "Max batches per foreground run or background round")
 	idleGrace := fs.Int("idle-grace", -1, "Ignore messages newer than N seconds (default: config sync.idle_grace_seconds; 0 disables)")
 	maxWait := fs.Int("max-wait", -1, "Max wait seconds when --wait-idle is set (default: config sync.max_wait_seconds)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	if *limit <= 0 || (*source != "auto" && *source != "hook" && *source != "wake") {
+		return errors.New("sync requires a positive limit and source auto, hook or wake")
+	}
+	if *retryFailed && (*dryRun || *bootstrap || *background) {
+		return errors.New("--retry-failed requires a foreground sync without --dry-run or --bootstrap")
+	}
 	var lock *syncer.Lock
 	if !*dryRun && !*bootstrap {
 		acquired, err := syncer.AcquireLock(homeDir)
@@ -736,29 +742,17 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		batchesAllowed = 1
 	}
 
-	type syncProjectError struct {
-		ProjectKey string `json:"project_key"`
-		Project    string `json:"project"`
-		Kind       string `json:"kind"` // parse_error | llm_error
-		Error      string `json:"error"`
+	worker := syncWorker{
+		st: st, cons: cons, lock: lock, background: *background, dryRun: *dryRun, cooldown: cfg.Sync.CooldownSeconds,
 	}
-
-	totalMsgs := 0
 	totalQueueDrained := 0
 	var lastWakeMax int64
-	var allSummaries []llm.ApplySummary
-	var allErrors []syncProjectError
-	syncMode := "foreground"
-	if *background {
-		syncMode = "background"
-	}
 
-	useWake := *source == "wake" || (*source == "auto" && wake.Available())
-	useHookQueue := *source == "hook" || *source == "auto"
-
-	maxCycles := 1
-	if *waitIdle && !*dryRun {
-		maxCycles = 3
+	inputs := syncInputs{st: st, wake: wake, source: *source, limit: *limit, graceSec: graceSec, finalOnly: cfg.Collector.FinalAssistantOnly}
+	if *retryFailed {
+		if err := st.ResumeSyncJobs(*source); err != nil {
+			return err
+		}
 	}
 	minRequired := 1
 	if *background && cfg.Sync.MinNewMessages > 1 {
@@ -785,215 +779,124 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		return time.Unix(latestTS, 0).Add(time.Duration(cfg.Sync.CooldownSeconds) * time.Second)
 	}
 
-	recordSyncFailure := func(proj project.Identity, kind string, msgCount int, err error) {
-		if *dryRun || err == nil {
-			return
-		}
-		nowStr := strconv.FormatInt(time.Now().Unix(), 10)
-		detail := fmt.Sprintf("project=%s (%s): %v", proj.Name, kind, err)
-		_ = st.SetWatermark(syncer.LastSyncErrorKey, detail)
-		_ = st.SetWatermark(syncer.LastSyncErrorAtKey, nowStr)
-		syncer.AppendSyncLog(homeDir, syncer.SyncLogEntry{
-			Level:      "error",
-			Mode:       syncMode,
-			ProjectKey: proj.Key,
-			Project:    proj.Name,
-			Kind:       kind,
-			Messages:   msgCount,
-			Detail:     err.Error(),
-		})
-	}
-
 	if !*waitIdle && *background {
 		if cdUntil := readCooldownUntil(); !cdUntil.IsZero() && time.Now().Before(cdUntil) {
 			return nil
 		}
 	}
 
-	for cycle := 0; cycle < maxCycles; cycle++ {
-		if *waitIdle && !*dryRun {
-			syncer.WaitForIdle(syncer.IdleWaitOptions{
-				IdleGrace:     time.Duration(graceSec) * time.Second,
-				MaxWait:       time.Duration(maxWaitSec) * time.Second,
-				CooldownUntil: readCooldownUntil(),
-				LastActivity:  func() (time.Time, bool) { return syncer.LastActivityTime(homeDir) },
-				OnTick: func() {
-					if lock != nil {
-						_ = lock.Touch()
-					}
-				},
-			})
+	automatic := *background && !*dryRun
+	var retryUntil time.Time
+	globalFailures := 0
+	for {
+		if (*waitIdle && !*dryRun) || !retryUntil.IsZero() {
+			until := readCooldownUntil()
+			if retryUntil.After(until) {
+				until = retryUntil
+			}
+			// A long backoff must outlive max-wait, which only bounds activity debounce.
+			wait := syncer.IdleWaitOptions{
+				CooldownUntil: until,
+				OnTick:        func() { _ = lock.Touch() },
+			}
+			if *waitIdle {
+				wait.IdleGrace = time.Duration(graceSec) * time.Second
+				wait.MaxWait = time.Duration(maxWaitSec) * time.Second
+				wait.LastActivity = func() (time.Time, bool) { return syncer.LastActivityTime(homeDir) }
+			}
+			syncer.WaitForIdle(wait)
+			if time.Now().Before(until) {
+				syncer.WaitForIdle(syncer.IdleWaitOptions{CooldownUntil: until, OnTick: wait.OnTick})
+			}
 		}
 
 		cycleStart := time.Now()
+		fullRound := true
+		retryUntil = time.Time{}
+	batches:
 		for batch := 0; batch < batchesAllowed; batch++ {
-			var msgs []collector.Message
-			var wakeMaxID int64
-			var queueIDs []int64
-			var prevWakeCursor string
-
-			if useWake {
-				prevWakeCursor, err = st.GetWatermark(collector.WakeSourceName)
-				if err != nil {
-					return err
-				}
-				rawLimit := *limit
-				if cfg.Collector.FinalAssistantOnly {
-					rawLimit = *limit * 5
-					if rawLimit > 400 {
-						rawLimit = 400
-					}
-				}
-				wMsgs, maxID, err := wake.FetchSinceWithGrace(prevWakeCursor, rawLimit, graceSec)
-				if err != nil {
-					return err
-				}
-				msgs = append(msgs, wMsgs...)
-				wakeMaxID = maxID
+			scheduled := collector.LoadScheduledPrompts(context.Background(), cfg.Collector.CodegDBPath, "")
+			inputs.wake.Scheduled = scheduled
+			worker.scheduled = scheduled
+			input, err := inputs.next(minRequired, *dryRun)
+			if err != nil {
+				return err
 			}
-
-			if useHookQueue {
-				qMsgs, qIDs, err := collector.FetchFromHookQueueWithGrace(st, *limit, graceSec)
-				if err != nil {
-					return err
-				}
-				msgs = append(msgs, qMsgs...)
-				queueIDs = qIDs
-			}
-
-			if useWake && useHookQueue && len(msgs) > 1 {
-				msgs = collector.DeduplicateCrossSource(msgs)
-			}
-			msgs = collector.NormalizeMessages(msgs, cfg.Collector.FinalAssistantOnly)
-
-			// Even if all raw messages were filtered out as noise, advance watermark/queue so they aren't re-scanned.
-			// Do NOT advance last_sync_at on empty/noise-only passes so cooldown is never burned without an LLM run.
-			wakeMoved := useWake && wakeMaxID > 0 && strconv.FormatInt(wakeMaxID, 10) != prevWakeCursor
-			if len(msgs) == 0 {
-				if !*dryRun {
-					if wakeMoved {
-						_ = st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(wakeMaxID, 10))
-						lastWakeMax = wakeMaxID
-					}
-					if len(queueIDs) > 0 {
-						_ = st.MarkCapturesProcessed(queueIDs)
-						totalQueueDrained += len(queueIDs)
-					}
-				}
-				if !wakeMoved && len(queueIDs) == 0 {
-					break
-				}
-				continue
-			}
-
-			if batch == 0 && len(msgs) < minRequired {
+			if input.wakeID == 0 && input.captures == 0 && len(input.jobs) == 0 {
+				fullRound = false
 				break
 			}
-
-			grouped := collector.GroupByProject(msgs)
-			keys := make([]string, 0, len(grouped))
-			for k := range grouped {
-				keys = append(keys, k)
+			minRequired = 1
+			if input.wakeID > 0 {
+				lastWakeMax = input.wakeID
 			}
-			sort.Strings(keys)
-
-			ctx := context.Background()
-			batchLLMCalls := 0
-			batchSuccesses := 0
-			batchParseErrs := 0
-			for _, k := range keys {
-				group := grouped[k]
-				proj := group[0].Project
-				batchLLMCalls++
-				_, sum, err := cons.ConsolidateMessages(ctx, proj, group, *dryRun)
-				if err != nil {
-					if llm.IsParseError(err) {
-						// Poison-pill model formatting failure (already retried once): isolate this project
-						// so sibling projects still proceed, while tracking whether the entire batch failed.
-						batchParseErrs++
-						allErrors = append(allErrors, syncProjectError{
-							ProjectKey: proj.Key,
-							Project:    proj.Name,
-							Kind:       "parse_error",
-							Error:      err.Error(),
-						})
-						recordSyncFailure(proj, "parse_error", len(group), err)
-						continue
+			if !*dryRun {
+				totalQueueDrained += input.captures
+			}
+			for _, job := range input.jobs {
+				if err := worker.process(job); err != nil {
+					if !automatic {
+						return err
 					}
-					// Infrastructure/network/auth error: record for doctor + cooldown backoff and stop retrying immediately.
-					recordSyncFailure(proj, "llm_error", len(group), err)
-					if *background {
+					globalFailures++
+					if globalFailures >= maxSyncFailures {
 						return nil
 					}
-					return fmt.Errorf("consolidate project %s: %w", proj.Name, err)
+					retryUntil = time.Now().Add(retryDelay(cfg.Sync.CooldownSeconds, globalFailures))
+					break batches
 				}
-				batchSuccesses++
-				allSummaries = append(allSummaries, sum)
-				if lock != nil {
-					_ = lock.Touch()
-				}
-			}
-
-			// Guardrail against systemic model/proxy misconfiguration: if >=2 projects were attempted in this batch
-			// and EVERY SINGLE ONE failed JSON parsing (0 successes), halt without advancing cursors so memories are not lost.
-			if batchParseErrs >= 2 && batchSuccesses == 0 {
-				if *background {
-					return nil
-				}
-				return fmt.Errorf("all %d projects in batch failed JSON consolidation (upstream model/proxy may be ignoring JSON instructions; see sync.log)", batchParseErrs)
-			}
-
-			totalMsgs += len(msgs)
-			if !*dryRun {
-				if wakeMoved {
-					if err := st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(wakeMaxID, 10)); err != nil {
-						return err
-					}
-					lastWakeMax = wakeMaxID
-				}
-				if len(queueIDs) > 0 {
-					if err := st.MarkCapturesProcessed(queueIDs); err != nil {
-						return err
-					}
-					totalQueueDrained += len(queueIDs)
-				}
-				if batchLLMCalls > 0 {
-					_ = st.SetWatermark(hook.LastSyncWatermarkKey, strconv.FormatInt(time.Now().Unix(), 10))
-					if batchParseErrs == 0 && len(allErrors) == 0 {
-						_ = st.DeleteWatermark(syncer.LastSyncErrorKey)
-						_ = st.DeleteWatermark(syncer.LastSyncErrorAtKey)
-					}
-				}
-			}
-			if *dryRun {
-				break
+				globalFailures = 0
 			}
 		}
-
-		if *waitIdle && !*dryRun {
+		if !retryUntil.IsZero() {
+			continue
+		}
+		if !*dryRun && worker.messages > 0 {
+			if next, err := st.NextSyncJob("auto"); err == nil && next < 0 {
+				_ = st.DeleteWatermark(syncer.LastSyncErrorKey)
+				_ = st.DeleteWatermark(syncer.LastSyncErrorAtKey)
+			}
+		}
+		if !automatic {
+			break
+		}
+		next, more, err := inputs.nextRun(fullRound)
+		if err != nil {
+			return err
+		}
+		if *waitIdle {
 			if lastAct, ok := syncer.LastActivityTime(homeDir); ok && lastAct.After(cycleStart) {
-				continue
+				more = true
+				next = time.Time{}
 			}
 		}
-		break
+		if !more {
+			break
+		}
+		retryUntil = next
+		if retryUntil.IsZero() {
+			retryUntil = time.Now()
+		}
 	}
 
 	if *background {
 		return nil
 	}
-	if totalMsgs == 0 && totalQueueDrained == 0 {
+	if worker.messages == 0 && worker.filtered == 0 && totalQueueDrained == 0 {
 		fmt.Println("No new signal messages to consolidate.")
 		return nil
 	}
 	out := map[string]any{
-		"dry_run":        *dryRun,
-		"messages_read":  totalMsgs,
-		"wake_watermark": lastWakeMax,
-		"queue_drained":  totalQueueDrained,
-		"projects":       allSummaries,
+		"dry_run":                   *dryRun,
+		"messages_read":             worker.messages,
+		"filtered_scheduled_inputs": worker.filtered,
+		"policy_splits":             worker.splits,
+		"wake_watermark":            lastWakeMax,
+		"queue_drained":             totalQueueDrained,
+		"projects":                  worker.summaries,
 	}
-	if len(allErrors) > 0 {
-		out["errors"] = allErrors
+	if len(worker.failures) > 0 {
+		out["errors"] = worker.failures
 	}
 	printJSON(out)
 	return nil

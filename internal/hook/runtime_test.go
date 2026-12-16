@@ -519,6 +519,43 @@ func TestMidTurnMultiplePromptsCapturedAtSubmitAndDeduplicatedOnStop(t *testing.
 	}
 }
 
+func TestCatchupResumesStagedJobsWithoutNewCaptures(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Default()
+	cfg.Collector.Mode = "hook"
+	cfg.Sync.MinNewMessages = 10
+	st, err := store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	jobs := []store.SyncJob{{Source: "hook", Messages: []byte("staged")}}
+	if err := st.StageSyncJobs(jobs, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	original := BackgroundSpawner
+	defer func() { BackgroundSpawner = original }()
+	starts := 0
+	BackgroundSpawner = func(string) error {
+		starts++
+		return nil
+	}
+	if err := st.FailSyncJob(jobs[0].ID, -1); err != nil {
+		t.Fatal(err)
+	}
+	maybeSpawnCatchupSync(home, cfg, nil)
+	if starts != 0 {
+		t.Fatal("paused work triggered a worker")
+	}
+	if err := st.ResumeSyncJobs("hook"); err != nil {
+		t.Fatal(err)
+	}
+	maybeSpawnCatchupSync(home, cfg, nil)
+	if starts != 1 {
+		t.Fatal("staged jobs did not trigger catch-up")
+	}
+}
+
 func TestRunBoundedCatchupWaitsForInFlightSpawn(t *testing.T) {
 	origCatchupSpawner := BackgroundSpawner
 	var spawnCompleted atomic.Bool

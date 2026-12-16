@@ -28,7 +28,7 @@ const (
 	StatusSuperseded = "superseded"
 	StatusDeleted    = "deleted"
 
-	currentSchemaVersion = 4
+	currentSchemaVersion = 5
 )
 
 type Fact struct {
@@ -61,12 +61,14 @@ type QueuedEvent struct {
 }
 
 type Stats struct {
-	GlobalActive    int64            `json:"global_active"`
-	ProjectActive   int64            `json:"project_active"`
-	SupersededCount int64            `json:"superseded_count"`
-	DeletedCount    int64            `json:"deleted_count"`
-	ProjectCount    int64            `json:"project_count"`
-	PendingQueue    int64            `json:"pending_queue"`
+	GlobalActive    int64             `json:"global_active"`
+	ProjectActive   int64             `json:"project_active"`
+	SupersededCount int64             `json:"superseded_count"`
+	DeletedCount    int64             `json:"deleted_count"`
+	ProjectCount    int64             `json:"project_count"`
+	PendingQueue    int64             `json:"pending_queue"`
+	PendingSyncJobs int64             `json:"pending_sync_jobs"`
+	PausedSyncJobs  int64             `json:"paused_sync_jobs"`
 	Watermarks      map[string]string `json:"watermarks"`
 }
 
@@ -179,6 +181,14 @@ func (s *Store) initSchema() error {
 			processed    INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_capture_queue_pending ON capture_queue(processed, id);`,
+		`CREATE TABLE IF NOT EXISTS sync_jobs (
+			id INTEGER PRIMARY KEY,
+			source TEXT NOT NULL,
+			messages BLOB NOT NULL,
+			failures INTEGER NOT NULL DEFAULT 0,
+			retry_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_sync_jobs_due ON sync_jobs(retry_at, id);`,
 		`CREATE TABLE IF NOT EXISTS inject_state (
 			session_id        TEXT PRIMARY KEY,
 			last_prompt_hash  TEXT NOT NULL DEFAULT '',
@@ -841,26 +851,7 @@ func (s *Store) PopPendingCapturesWithGrace(limit int, idleGraceSec int) ([]Queu
 }
 
 func (s *Store) MarkCapturesProcessed(ids []int64) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	stmt, err := tx.Prepare(`UPDATE capture_queue SET processed = 1 WHERE id = ?`)
-	if err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	defer stmt.Close()
-	for _, id := range ids {
-		if _, err := stmt.Exec(id); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-	}
-	return tx.Commit()
+	return s.StageSyncJobs(nil, ids, 0)
 }
 
 // CheckAndMarkPrompt atomically returns true if promptHash is new for sessionID and updates the state
@@ -1360,6 +1351,8 @@ func (s *Store) Stats(projectKey string) (Stats, error) {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE status = 'deleted'`).Scan(&st.DeletedCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&st.ProjectCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM capture_queue WHERE processed = 0`).Scan(&st.PendingQueue)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sync_jobs WHERE retry_at >= 0`).Scan(&st.PendingSyncJobs)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sync_jobs WHERE retry_at < 0`).Scan(&st.PausedSyncJobs)
 
 	rows, err := s.db.Query(`SELECT source, cursor FROM watermarks`)
 	if err == nil {

@@ -27,6 +27,8 @@ type SyncLogEntry struct {
 	Project    string `json:"project,omitempty"`
 	Kind       string `json:"kind,omitempty"` // parse_error | llm_error | low_signal_skip | batch_ok
 	Messages   int    `json:"messages,omitempty"`
+	Source     string `json:"source,omitempty"`
+	CursorID   int64  `json:"cursor_id,omitempty"`
 	Detail     string `json:"detail,omitempty"`
 }
 
