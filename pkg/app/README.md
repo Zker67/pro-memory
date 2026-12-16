@@ -8,10 +8,16 @@
 | --- | --- |
 | `service.go` | `Open` / `Close`、配置读取、类型别名（`Fact`、`ProjectRecord`、`TidyReport` 等）、`Fingerprint`（SQLite `data_version` 加数据库、`sync.log`、配置、全局档案的修改指纹，界面据此刷新）、`CLIPath` |
 | `memories.go` | 笔记读写：`Notes`、`SaveNotes`（基于 SHA-256 的冲突检测，返回 `*ConflictError`）、`MeasureNotes`（与写入器同一套截断规则）、快照列表 / 读取 / 还原、`BootIndex`；事实：`Facts`、`AddFact`、`VerifyFact`、`ForgetFact`、`ExactSearch`、`Recall` |
-| `tidy_sync.go` | `Inspect`（零模型体检）、`PlanTidy` / `ApplyTidy`、`SyncStatus`、`SyncLog`、`RunSync`（以子进程运行 `pro-memory sync`，不弹黑框） |
+| `facts_query.go` | 列表与详情：`QueryFacts`（跨作用域分页：视图 all / recall / trash、项目含 `GlobalKey`、realm、分类、标记、字面子串、白名单排序）、`NavCounts`、`EditFact`（取代式编辑，错误 `ErrTombstoned` / `ErrDuplicate` 带 ID，`ErrFactNotActive`）、`RestoreFact`、`FactLineage`、批量 `VerifyFacts` / `ForgetFacts` / `RestoreFacts`；体检忽略 `FindingFingerprint` / `RegistryFingerprint` / `DismissFinding` / `UndismissFinding` |
+| `fact.go` | `Fact(id)`：按 ID 读一条事实（任意状态） |
+| `facts_merge.go` | `MergeFacts`（选定保留哪条与合并后正文，其余标为已取代）、`SplitFact`（第一段取代原条，其余新增，归属 / 分类 / 标签不变）；实现在 `internal/ops/merge.go` |
+| `queues.go` | 只读的 `PendingCaptures` / `SyncJobs`：待整理捕获、排队与挂起批次，整理页列出它们 |
+| `tidy_sync.go` | `Inspect`（零模型体检，`TidyScope.IncludeDismissed` 显示已忽略项）、`PlanTidy` / `ApplyTidy`、`SyncStatus`、`SyncLog`、`RunSync`（以子进程运行 `pro-memory sync`，不弹黑框） |
 | `projects.go` | `RealmImpact`、`UpdateProject`、`ScanProjects`、`PruneProjects`、`BootstrapProject`、`RepoEnable` / `RepoSync` / `RepoDisable` |
 | `settings.go` | `SetConfig` / `SetConfigs`（与 `pro-memory config set` 同样校验，批量时要么全写要么不写）、密钥写入 / 清除（只进 `credentials.json`，`KeyStatus` 只报来源）、连通测试、`Doctor`、宿主 Hook 的 `PreviewHook` / `ApplyHook` |
 | `proc_*.go` | Windows 上子进程加 `CREATE_NO_WINDOW` |
+| `facts_merge_test.go` | 集成测试：合并保留选中项并取代其余、合并后正文与另一条相同时保留那条、拆分写出多条且原条被取代、空段拒绝 |
+| `facts_query_test.go` | 集成测试：跨项目移动后两边笔记刷新、取代链、类型化错误、批量遗忘 / 恢复 / 复核与回滚、查询与计数、忽略的默认时长 |
 | `service_test.go` | 集成测试：冲突与快照、预算与脱敏、跨机随行、精确搜索 / 遗忘 / 复核、密钥不落 `config.json`、Hook 预览不写盘且与实际写入一致、Hub 场域级联、体检与日志、指纹 |
 
 CLI 与门面共用的业务逻辑放在 [`internal/ops`](../../internal/ops/README.md)。

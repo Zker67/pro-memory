@@ -22,6 +22,7 @@ func cmdTidy(homeDir string, cfg config.Config, args []string) error {
 	projDir := fs.String("project", "", "Project directory (defaults to CWD)")
 	dryRun := fs.Bool("dry-run", false, "Show model proposals without writing (default unless --apply)")
 	apply := fs.Bool("apply", false, "Apply model proposals (old facts are superseded, never deleted)")
+	includeDismissed := fs.Bool("include-dismissed", false, "Also report findings ignored in the desktop app")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -39,7 +40,7 @@ func cmdTidy(homeDir string, cfg config.Config, args []string) error {
 	}
 	defer st.Close()
 
-	opts := tidy.Options{IncludeGlobal: *includeGlobal, IncludeRegistry: *allProjects}
+	opts := tidy.Options{IncludeGlobal: *includeGlobal, IncludeRegistry: *allProjects, IncludeDismissed: *includeDismissed}
 	var target tidy.Target
 	if !*allProjects {
 		cwd := *projDir
@@ -106,6 +107,9 @@ func cmdTidy(homeDir string, cfg config.Config, args []string) error {
 
 func printHygieneReport(r tidy.Report) {
 	fmt.Printf("# Hygiene: %d active facts scanned in %dms, %d findings\n", r.ActiveFacts, r.ElapsedMS, r.IssueCount())
+	if r.Dismissed > 0 {
+		fmt.Printf("(%d ignored findings hidden; --include-dismissed shows them)\n", r.Dismissed)
+	}
 	if len(r.NearDuplicates) > 0 {
 		fmt.Printf("\n## Near-duplicate clusters (%d)\n", len(r.NearDuplicates))
 		for i, c := range r.NearDuplicates {

@@ -16,9 +16,9 @@ import (
 
 const (
 	// LowAdoptionMinRecalls is how many injections a fact needs before "never used" counts as a signal.
-	LowAdoptionMinRecalls = 5
+	LowAdoptionMinRecalls = store.LowAdoptionMinRecalls
 	// TooLongRunes flags facts that stopped being atomic (consolidator targets <= 120).
-	TooLongRunes = 240
+	TooLongRunes = store.MaxFactRunes
 	// maxTokenFanout skips very common tokens when building candidate pairs, bounding the pair search.
 	maxTokenFanout   = 64
 	maxFactsPerScope = 5000
@@ -55,7 +55,9 @@ type Report struct {
 	LowAdoption    []FactRef           `json:"low_adoption"`
 	FormatIssues   []FormatIssue       `json:"format_issues"`
 	RegistryIssues []store.PruneAction `json:"registry_issues,omitempty"`
-	ElapsedMS      int64               `json:"elapsed_ms"`
+	// Dismissed counts findings left out because the user ignored them (see IncludeDismissed).
+	Dismissed int   `json:"dismissed,omitempty"`
+	ElapsedMS int64 `json:"elapsed_ms"`
 }
 
 // IssueCount is the number of actionable findings (a cluster counts once).
@@ -69,7 +71,9 @@ type Options struct {
 	IncludeGlobal bool
 	// IncludeRegistry adds missing-root / ephemeral project registry findings.
 	IncludeRegistry bool
-	Now             time.Time
+	// IncludeDismissed keeps findings the user chose to ignore.
+	IncludeDismissed bool
+	Now              time.Time
 }
 
 func ref(f store.Fact) FactRef {
@@ -136,6 +140,13 @@ func Inspect(st *store.Store, opts Options) (Report, error) {
 			return rep, err
 		}
 		rep.RegistryIssues = actions
+	}
+	if !opts.IncludeDismissed {
+		dismissed, err := st.ActiveDismissals(nowUnix)
+		if err != nil {
+			return rep, err
+		}
+		rep.Dismissed = filterDismissed(&rep, dismissed)
 	}
 	rep.ElapsedMS = time.Since(started).Milliseconds()
 	return rep, nil

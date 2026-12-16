@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `config.json` | `0600` | 采集器、LLM 地址/模型/思考开关/JSON 模式、行数硬上限、注入超时与召回条数配置（**绝不存明文 API Key**）。 |
 | `credentials.json` | `0600` | 可选本机隔离凭据文件（`{"llm_api_key":"...","recall_api_key":"..."}`）。运行期优先级：环境变量 > `credentials.json`。 |
-| `state.db` | SQLite WAL | 存 `projects`、`facts`、`facts_fts`（FTS5 trigram）、`watermarks`、`capture_queue`、`sync_jobs`、`inject_state`、`synced_files`、`pending_deliveries`（`PRAGMA user_version = 7`；v5 / v6 旧库首次打开时原地增量迁移，只加列与索引、不改旧数据）。 |
+| `state.db` | SQLite WAL | 存 `projects`、`facts`、`facts_fts`（FTS5 trigram）、`watermarks`、`capture_queue`、`sync_jobs`、`inject_state`、`synced_files`、`pending_deliveries`、`hygiene_dismissals`（`PRAGMA user_version = 8`；v5 / v6 / v7 旧库首次打开时原地增量迁移，只加列、索引与新表、不改旧数据；遇到更高版本号的库直接使用、不回写版本号。旧版二进制打开 v8 库会照常工作，并把版本号写回 7、保留新表，新版再次打开时幂等补回）。 |
 | `memory/global/profile.md` | `0600` | 全局个人习惯摘要（默认硬上限 25 行）。 |
 | `memory/projects/<project_key>/notes.md` | `0600` | `local` 模式下的项目核心笔记（默认硬上限 40 行）。 |
 | `snapshots/<label>-<timestamp>.md` | `0600` | 后台整理覆写 Markdown 前自动生成的滚动备份（每个标签默认保留最近 5 份，绝不写入项目 Git 目录）。 |
@@ -88,7 +88,7 @@
   - HTTP 400、403 或 422 的错误对象明确返回 `content_policy_violation` 或 `content_filter` 时，将父任务按整理输入边界二分，事务内替换为两个子任务，先后整理。单条仍被拒绝时立即挂起，错误记录仅包含来源、游标及诊断元数据。合并输入的游标指向最后一条原始消息。前台 `policy_splits` 统计拆分次数。预览只请求原批次。
   - 输入过长或模型输出解析失败时，单独延迟该批次，按 1 倍和 2 倍冷却时间重试（基数至少 1 秒）。第 3 次失败后挂起。通过 `pro-memory sync --retry-failed` 重置当前来源的延迟和挂起任务，混合来源使用 `--source auto`。预览不确认任务。
   - 鉴权、客户端限制、限流及服务故障会中止本轮，后台按相同间隔退避。连续失败 3 次后进程退出，任务留待后续 Hook 或手动同步恢复。
-- SQLite 通过 `PRAGMA user_version = 7` 快速跳过已初始化库的重复 DDL，降低冷启动延迟；`projects` 表维护项目注册表（`role=project|hub|reference`、`aliases`、`summary`、`parent_key`、`status=active|archived`、`realm`），首次见到新项目时自动通过行业通用信号（`README.md`/`AGENTS.md`/`CLAUDE.md` → 语言/部署清单 → 顶层骨架与 Git 线索）生成轻量冷启动画像，不硬编码个人索引文件名。
+- SQLite 通过 `PRAGMA user_version = 8` 快速跳过已初始化库的重复 DDL，降低冷启动延迟；`projects` 表维护项目注册表（`role=project|hub|reference`、`aliases`、`summary`、`parent_key`、`status=active|archived`、`realm`），首次见到新项目时自动通过行业通用信号（`README.md`/`AGENTS.md`/`CLAUDE.md` → 语言/部署清单 → 顶层骨架与 Git 线索）生成轻量冷启动画像，不硬编码个人索引文件名。
 - 跨项目按需调取（`recall.cross_project=true`，默认）：
   - 高置信度项目键/专属名称/3 字以上别名命中走本地 0 延迟快路径直达；`decision` 模式下遇到易歧义短词（如 `api`/`sync`/`notion` 等）不盲目短路，而是附 `local_match_hint=true` 交由 Jev 确认；`hub` 目录在 `decision` 模式下默认启用 Jev 语义路由锁定 1～2 个目标项目（`recall.hub_route_all=true`）；
   - **场域（`realm`）硬边界**：项目可标记 `realm`（如 `personal` / `indieark`，hub 的 realm 自动下沉到未单独设置的子项目，之后新登记的子项目也会继承；hub 改 realm 时，仍沿用其旧 realm 的子项目一并跟随，单独设置过其他 realm 的子项目保持不变）。`recall.enforce_realm=true`（默认）时，读侧本地匹配、Jev 路由候选池与写侧三层分流都只放行同 realm 目标（空 realm 与非空 realm 互不可见，fail-closed）；`pro-memory search --cross-realm` 可单次放开；
@@ -134,5 +134,8 @@
 
 - `pro-memory search --exact <literal>`：绕过分词与 `min_score`，对活跃事实的 `id` / `tags` / `content` 做字面子串匹配（`LIKE … ESCAPE '\'`，`%` `_` `\` 按字面处理，ASCII 不区分大小写）；纯 ASCII 单字符拒绝，单个中文字允许；排序为“ID 精确命中 > ID/标签命中 > 正文命中”，同级按更新时间倒序；`--limit`（默认 10，上限 50）与 `--offset`（上限 5000）分页，每条返回以命中词为中心的 ≤180 字单行摘录；0 命中且查询像自然语言时提示改用默认检索。默认范围为全局 + 当前项目，`--all-projects` 扩展到同 realm 的全部项目。
 - `pro-memory verify [--extend-days N] <id-or-prefix>`：刷新 `verified_at`，`planned` 类顺延到期时间（默认顺延 `sync.planned_ttl_days` 天）；按每条事实所属项目（而非当前目录）刷新仓库模式的 `.pro-memory/facts.jsonl`。
-- `pro-memory tidy --hygiene [--global] [--all-projects] [--json]`：零模型调用的结构体检，输出近重复簇（同作用域 Jaccard ≥ 0.72，倒排索引剪枝）、过期 `planned`、召回 ≥5 次从未采纳、超过 240 字的事实，`--all-projects` 时附带注册表失效路径；`pro-memory doctor` 汇总为一行 `memory_hygiene`。
+- `pro-memory edit [--content <text>] [--category <c>] [--tags <t>] [--project <key|global>] [--force] [--json] <id-or-unique-prefix>`：手动修改活跃事实。只改分类 / 标签时原地更新（变成 `planned` 时按 `sync.planned_ttl_days` 补到期时间，离开 `planned` 时清除）；改正文或归属时在同一事务里写一条 `source=manual_edit` 的新事实（继承 `recalled_count` / `used_count` / `last_recalled_at` / `verified_at`），旧事实标 `superseded` 并指向新事实，取代链即历史。新正文必须 ≤240 字；同作用域已有相同正文的活跃事实时报 `ErrDuplicate`；同作用域 `sync.tombstone_days` 内遗忘过同文本时报 `ErrTombstoned`，`--force` 清除该墓碑后保存。写完按新旧两个归属刷新笔记与仓库导出。
+- `pro-memory restore <id-or-unique-prefix>`：把 `deleted` 事实恢复为 `active`（清 `deleted_at`、重建内容指纹），同作用域已有相同正文的活跃事实时报 `ErrDuplicate`；超过墓碑期的删除也能恢复。
+- `pro-memory tidy --hygiene [--global] [--all-projects] [--include-dismissed] [--json]`：零模型调用的结构体检，输出近重复簇（同作用域 Jaccard ≥ 0.72，倒排索引剪枝）、过期 `planned`、召回 ≥5 次从未采纳、超过 240 字的事实，`--all-projects` 时附带注册表失效路径；`pro-memory doctor` 汇总为一行 `memory_hygiene`。
+- 体检忽略（`hygiene_dismissals` 表，桌面工作台写入）：每条发现有指纹 = 类型 + 涉及事实的 ID 与归一化正文哈希（过期计划另含到期时间，续期后会重新出现）；体检默认过滤掉未到期的忽略项并在报告中计数 `dismissed`，`--include-dismissed` 全部显示。「低采纳」默认忽略 90 天，其余类型默认永久；改了涉及事实的正文后指纹变化，发现会重新出现。
 - `pro-memory tidy [--dry-run]` / `pro-memory tidy --apply`：只把体检候选交给整理模型，返回合并 / 退役提案；提案中出现候选集以外的 ID、跨作用域合并或同一 ID 多次出现时整批拒绝且不写库；`--apply` 时旧事实一律标 `superseded`（不物理删除），单项目模式下若模型给出新 `notes.md`，覆写前先留快照，`repo` 模式同步导出 `.pro-memory/`。

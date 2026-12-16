@@ -5,8 +5,9 @@ pro-memory/
 ├── cmd/pro-memory/
 │   ├── sync_batch.go             # 读取双源、分组移交、检查下一轮积压
 │   ├── sync_worker.go            # 单个项目批次的整理、确认与失败处理
-│   ├── tidy_cmd.go               # tidy 子命令（--hygiene 零模型体检 / 预览 / --apply）
-│   └── main.go                   # CLI 子命令路由（setup/config/sync/add/forget/verify/search/show/repo/import-legacy/hook/hooks/status/doctor/tidy）
+│   ├── tidy_cmd.go               # tidy 子命令（--hygiene 零模型体检 / 预览 / --apply / --include-dismissed）
+│   ├── edit_cmd.go               # edit（取代式编辑）与 restore（从遗忘恢复）子命令
+│   └── main.go                   # CLI 子命令路由（setup/config/sync/add/forget/verify/edit/restore/search/show/repo/import-legacy/hook/hooks/status/doctor/tidy）
 ├── internal/
 │   ├── config/config.go          # ~/.pro-memory/config.json 读写、默认值、参数校验、脱敏视图
 │   ├── project/project.go        # 路径归一化、Git root 解析与稳定 project_key 计算
@@ -15,7 +16,10 @@ pro-memory/
 │   │   └── query.go              # 出站查询密钥剥离（替换为空格、不插占位词，含未闭合 PEM）
 │   ├── store/
 │   │   ├── sync_jobs.go          # 持久化项目批次、来源进度与重试状态
-│   │   ├── store.go              # SQLite WAL + FTS5 trigram 索引、facts/watermarks/queue/inject_state/synced_files、中英文混合检索、v6/v7 迁移、召回归因（按会话记账）/删除墓碑/核实
+│   │   ├── store.go              # SQLite WAL + FTS5 trigram 索引、facts/watermarks/queue/inject_state/synced_files、中英文混合检索、v6/v7/v8 迁移、召回归因（按会话记账）/删除墓碑/核实
+│   │   ├── query.go              # 跨作用域分页查询（视图 / 项目 / realm / 分类 / 标记 / 字面子串 / 白名单排序）与导航计数
+│   │   ├── edit.go               # 取代式编辑、恢复、批量复核 / 遗忘 / 恢复、ID 前缀解析与取代链
+│   │   ├── dismissals.go         # 体检忽略（hygiene_dismissals，v8）
 │   │   ├── exact_search.go       # search --exact 字面检索、LIKE 转义、居中摘录与分页
 │   │   ├── dedup.go              # 近重复判定（token 集合 + Jaccard），召回折叠与体检共用
 │   │   ├── projects.go           # 项目注册表、realm 归一化与跨项目边界判定
@@ -46,7 +50,7 @@ pro-memory/
 │   ├── hook/
 │   │   ├── runtime.go            # 毫秒级 Hook 执行器（硬超时熔断、四宿主协议适配、空闲防抖触发与 SessionStart 补扫）
 │   │   └── installer.go          # Claude Code / Codex / Antigravity / Gemini CLI hooks 安装与卸载（自动备份）
-│   ├── ops/                      # CLI 与 pkg/app 共用的操作（新增/遗忘/复核/精确检索、项目编辑/扫描/画像/随行），见目录内 README.md
+│   ├── ops/                      # CLI 与 pkg/app 共用的操作（新增/编辑/遗忘/恢复/复核及其批量版、精确检索、项目编辑/扫描/画像/随行），见目录内 README.md
 │   └── doctor/doctor.go          # 脱敏健康检查
 ├── pkg/app/                      # 给 gui/ 用的引擎门面（笔记冲突检测与快照、事实、体检整理、项目、设置与 Hook 预览），见目录内 README.md
 ├── gui/                          # 独立 Go 子模块：MyGo 原生 ui 桌面工作台（零 WebView / Node），见目录内 README.md

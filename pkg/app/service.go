@@ -66,7 +66,7 @@ const (
 )
 
 // Categories are the fact categories the engine writes, in display order.
-var Categories = []string{"decision", "pitfall", "workflow", "preference", "planned", "fact"}
+var Categories = store.FactCategories
 
 // Options configures Open. Zero values use the user's real directories.
 type Options struct {

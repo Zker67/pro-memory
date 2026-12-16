@@ -65,6 +65,10 @@ func run(args []string) error {
 		return cmdForget(homeDir, cfg, rest)
 	case "verify":
 		return cmdVerify(homeDir, cfg, rest)
+	case "edit":
+		return cmdEdit(homeDir, cfg, rest)
+	case "restore":
+		return cmdRestore(homeDir, cfg, rest)
 	case "search":
 		return cmdSearch(homeDir, cfg, rest)
 	case "list":
@@ -109,6 +113,8 @@ Core commands:
   add             Manually record a durable global or project memory fact
   forget          Mark an active memory fact as deleted and refresh notes
   verify          Mark a fact as re-verified (planned facts get their TTL extended)
+  edit            Edit a fact (new text or owner supersedes it; category/tags change in place)
+  restore         Bring a forgotten (deleted) fact back
   search          Hybrid search (global + current project, optional cross-project routing)
   list            List stored memory facts
   show            Display bounded global/profile.md and project notes.md

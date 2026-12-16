@@ -27,10 +27,12 @@ import (
 type TidyScope struct {
 	Key           string
 	IncludeGlobal bool
+	// IncludeDismissed keeps findings ignored with DismissFinding.
+	IncludeDismissed bool
 }
 
 func (s *Service) tidyOptions(sc TidyScope) tidy.Options {
-	opts := tidy.Options{IncludeGlobal: sc.IncludeGlobal}
+	opts := tidy.Options{IncludeGlobal: sc.IncludeGlobal, IncludeDismissed: sc.IncludeDismissed}
 	if sc.Key == "" || sc.Key == GlobalKey {
 		opts.IncludeRegistry = true
 	} else {

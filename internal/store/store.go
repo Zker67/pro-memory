@@ -30,7 +30,7 @@ const (
 	StatusSuperseded = "superseded"
 	StatusDeleted    = "deleted"
 
-	currentSchemaVersion = 7
+	currentSchemaVersion = 8
 
 	CategoryPlanned = "planned"
 	SourceManual    = "manual"
@@ -155,7 +155,9 @@ func (s *Store) initSchema() error {
 	}
 	// Fast path: skip all DDL statements when schema is already at currentSchemaVersion.
 	var ver int
-	if err := s.db.QueryRow(`PRAGMA user_version;`).Scan(&ver); err == nil && ver == currentSchemaVersion {
+	if err := s.db.QueryRow(`PRAGMA user_version;`).Scan(&ver); err == nil && ver >= currentSchemaVersion {
+		// A newer binary already migrated this database: its additions are additive, so this one runs
+		// as is and never stamps the version back down.
 		return nil
 	}
 
@@ -268,6 +270,13 @@ func (s *Store) initSchema() error {
 			PRIMARY KEY (session_id, generation_id)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_pending_deliveries_expires ON pending_deliveries(expires_at);`,
+		// v8: hygiene findings the user chose to ignore (until = 0 means for good).
+		`CREATE TABLE IF NOT EXISTS hygiene_dismissals (
+			fingerprint  TEXT PRIMARY KEY,
+			kind         TEXT NOT NULL,
+			dismissed_at INTEGER NOT NULL,
+			until        INTEGER NOT NULL DEFAULT 0
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {

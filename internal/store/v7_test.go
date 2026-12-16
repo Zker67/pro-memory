@@ -32,8 +32,8 @@ func TestSchemaV6UpgradesInPlaceToV7(t *testing.T) {
 	defer st2.Close()
 	var ver int
 	_ = st2.db.QueryRow(`PRAGMA user_version`).Scan(&ver)
-	if ver != 7 {
-		t.Fatalf("expected user_version 7, got %d", ver)
+	if ver != currentSchemaVersion {
+		t.Fatalf("expected user_version %d, got %d", currentSchemaVersion, ver)
 	}
 	var attributed, used string
 	if err := st2.db.QueryRow(`SELECT attributed_fact_ids, used_fact_ids FROM inject_state WHERE session_id = 'sess-old'`).Scan(&attributed, &used); err != nil || attributed != "" || used != "" {
