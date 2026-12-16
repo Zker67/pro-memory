@@ -46,7 +46,8 @@ plans/
 
 | 计划 | 状态 | 说明 |
 | --- | --- | --- |
-| [2026-12-16 MyGo 原生 UI 图形化工作台](./2026-12-16-mygo-native-gui/00-overview.md) | `[partial]` | 独立 `gui/` 子模块（最新 MyGo 原生 `ui` 包，零 WebView/Node）+ 根模块 `pkg/app` 薄门面，交付记忆/快照、体检瘦身、项目场域与设置 Hook 四页桌面工作台（4 阶段） |
+| [2026-12-16 桌面工作台按 Kioku 布局重构](./2026-12-16-kioku-style-workbench/00-overview.md) | `[partial]` | 参照 `lonelyman0108/kioku` 的界面结构：顶栏页签 + 三栏工作台（导航 / 列表 / 详情）+ 原位编辑与历史 + 整理审校台 + 纸墨令牌；补跨作用域查询、取代式编辑、恢复、体检忽略和 CLI `edit` / `restore`（5 阶段） |
+| [2026-12-16 MyGo 原生 UI 图形化工作台](./2026-12-16-mygo-native-gui/00-overview.md) | `[partial]` | 独立 `gui/` 子模块（最新 MyGo 原生 `ui` 包，零 WebView/Node）+ 根模块 `pkg/app` 薄门面，交付记忆/快照、体检瘦身、项目场域与设置 Hook 四页桌面工作台（4 阶段）；页面结构已由「桌面工作台按 Kioku 布局重构」替换 |
 | [2026-12-16 Kioku 启发升级计划](./2026-12-16-kioku-inspired-upgrades/00-overview.md) | `[done]` | 吸收 `lonelyman0108/kioku` 的召回采纳归因、防复活墓碑、`planned` TTL、零成本体检与开场索引槽、`realm` 隔离、`search --exact`、评测指标及 LLM/脱敏韧性（4 阶段） |
 | [定时任务提示词过滤](./2026-12-12-scheduled-prompts/00-overview.md) | [done] | 按运行来源和提示词过滤自动化输入 |
 | [内容审核批次拆分](./2026-12-12-policy-split/00-overview.md) | [done] | 隔离被拒绝的单条整理输入并保留来源 |

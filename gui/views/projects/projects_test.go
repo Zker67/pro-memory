@@ -9,16 +9,18 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Zker67/pro-memory/gui/kit"
+	"github.com/Zker67/pro-memory/gui/model"
 	"github.com/Zker67/pro-memory/gui/uitest"
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
 func mount(t *testing.T, f *uitest.Fixture) *ui.Tester {
 	t.Helper()
+	f.Model.Page.Set(model.PageProjects)
 	tt := ui.NewTester(func() {
 		kit.Install(ui.Current())
 		View(f.Model)
-	}, 1160, 720)
+	}, 1440, 860)
 	uitest.Settle(tt)
 	return tt
 }
@@ -56,13 +58,13 @@ func project(t *testing.T, f *uitest.Fixture, name string) app.ProjectInfo {
 func TestEditProjectAndHubRealmCascade(t *testing.T) {
 	f := uitest.New(t)
 	tt := mount(t, f)
-	for _, want := range []string{"alpha", "beta", "ws", "3 个活跃项目 · 1 个 Hub · 1 个跨机同步"} {
+	for _, want := range []string{"alpha", "beta", "ws", "3 个活跃 · 1 个 Hub · 1 个跨机"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing %q: %q", want, tt.Texts())
 		}
 	}
 	clickOK(t, tt, "alpha")
-	if !tt.HasText("在记忆页打开") {
+	if !tt.HasText("查看这个项目的记忆（2）") {
 		t.Fatalf("the detail opens: %q", tt.Texts())
 	}
 	replaceText(t, tt, "项目别名", "al, alpha-app")
@@ -71,7 +73,6 @@ func TestEditProjectAndHubRealmCascade(t *testing.T) {
 		t.Fatalf("aliases saved: %q", got)
 	}
 
-	clickOK(t, tt, "关闭详情")
 	clickOK(t, tt, "ws")
 	replaceText(t, tt, "项目场域", "indieark")
 	clickOK(t, tt, "保存")
@@ -86,6 +87,31 @@ func TestEditProjectAndHubRealmCascade(t *testing.T) {
 		if r := project(t, f, n).Realm; r != "indieark" {
 			t.Fatalf("%s realm %q after the cascade", n, r)
 		}
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked reads: %v", u)
+	}
+}
+
+// The navigation narrows by role and status; navigating to a project chooses it.
+func TestNavigationAndTarget(t *testing.T) {
+	f := uitest.New(t)
+	tt := mount(t, f)
+	clickOK(t, tt, "Hub")
+	if !tt.HasText("Hub · 1 个") || tt.HasText("alpha") {
+		t.Fatalf("the hub view: %q", tt.Texts())
+	}
+	f.Model.Navigate(model.Target{Page: model.PageProjects, Item: f.Beta.Key})
+	uitest.Settle(tt)
+	if !tt.HasText("全部项目 · 3 个") || f.Model.Nav.Peek().Item != f.Beta.Key {
+		t.Fatalf("navigating shows every project: %q", tt.Texts())
+	}
+	if !tt.HasText("查看这个项目的记忆（1）") {
+		t.Fatalf("beta is chosen: %q", tt.Texts())
+	}
+	clickOK(t, tt, "查看这个项目的记忆（1）")
+	if f.Model.Page.Peek() != model.PageMemories || f.Model.Nav.Peek().Project != f.Beta.Key {
+		t.Fatalf("the memory page opens on beta: %+v", f.Model.Nav.Peek())
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("untracked reads: %v", u)
@@ -129,7 +155,7 @@ func TestPruneListsThenCleans(t *testing.T) {
 	if !tt.HasText("目录不存在") {
 		t.Fatalf("a missing root is flagged: %q", tt.Texts())
 	}
-	clickOK(t, tt, "清理失效项目")
+	clickOK(t, tt, "清理失效")
 	if !tt.HasText("归档（1 条记忆）") {
 		t.Fatalf("prune previews archiving the project that still holds memory: %q", tt.Texts())
 	}

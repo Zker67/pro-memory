@@ -46,138 +46,137 @@ func levelTone(level string) s.Color {
 	return theme.InkSoft
 }
 
-// syncPanel shows the consolidation queues, runs a sync, and lists sync.log.
-func syncPanel(m *model.Model) {
-	c := ui.Current()
-	level := ui.NewSignal(0) // 0 all, 1 warnings and errors, 2 errors
-	entries := ui.NewSignalFunc[[]app.SyncLogEntry](nil, nil)
-	ui.Watch(m.Revision.Get, func(_, _ int) {
-		kit.Async(c, func() ([]app.SyncLogEntry, error) { return m.Svc.SyncLog(100) }, func(e []app.SyncLogEntry, err error) {
-			if err == nil {
-				entries.Set(e)
-			}
+func logWhen(e app.SyncLogEntry) string {
+	if t, err := time.Parse(time.RFC3339, e.Timestamp); err == nil {
+		return t.Local().Format("01-02 15:04:05")
+	}
+	return e.Timestamp
+}
+
+func logText(e app.SyncLogEntry) string {
+	return fmt.Sprintf("%s [%s] %s %s %s", e.Timestamp, e.Level, e.Kind, e.Project, e.Detail)
+}
+
+// captureDetail shows a capture waiting for the next sync.
+func (p *page) captureDetail(c app.PendingCapture) {
+	m := p.m
+	kit.PaneHead(func() {
+		ui.Text(clip(c.Text, 80)).Style(kit.HeadTitle)
+	}, func() {
+		p.syncButton(false)
+	}, func() {
+		ui.Row().Style(kit.Line, s.Gap(10), s.Wrap(true)).Children(func() {
+			kit.Tag("待整理捕获", theme.InkSoft)
+			kit.MetaItem("Folder", c.ProjectName)
+			kit.MetaItem("Bot", c.Host)
+			kit.MetaItem("Clock", kit.Ago(time.Unix(c.CreatedAt, 0)))
 		})
 	})
-	shown := ui.NewMemoFunc(func() []app.SyncLogEntry {
-		var out []app.SyncLogEntry
-		for _, e := range entries.Get() {
-			switch level.Get() {
-			case 1:
-				if e.Level == "info" {
-					continue
-				}
-			case 2:
-				if e.Level != "error" {
-					continue
-				}
-			}
-			out = append(out, e)
-		}
-		return out
-	}, nil)
-	run := func(retry bool) {
-		m.StartSync(c, retry, func(out string, err error) {
-			switch {
-			case err != nil:
-				kit.Fail(c, "整理没有完成", fmt.Errorf("%s", model.HumanError(err)))
-			case strings.Contains(out, "No new signal"):
-				kit.Note(c, "没有新的对话需要整理")
-			default:
-				kit.Done(c, "整理完成", "新的记忆已写入")
-			}
-		})
-	}
-	busy := func() bool { return m.SyncBusy.Get() != "" || m.SyncStatus.Get().Running }
-
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(theme.Paper)).Children(func() {
-		ui.Column().Style(s.Padding(16, 18, 12, 18), s.Gap(14), s.NoShrink(true)).Children(func() {
-			ui.Row().Style(kit.Line).Children(func() {
-				ui.Text("后台整理").Style(kit.Title, kit.Fill)
-				ui.Show(busy, func() {
-					kit.Spinner(14)
-					ui.Text("进行中").Style(kit.Small)
-				})
+	ui.ScrollView().Style(kit.PaneBody).Children(func() {
+		ui.Text(c.Text).Style(kit.Body, s.LineHeight(1.7)).Selectable()
+		ui.Show(func() bool { return m.SyncStatus.Get().LLMError != "" }, func() {
+			kit.Notice("TriangleAlert", theme.Warning, func() string { return "整理模型还没准备好，这条会一直排队" }, func() {
+				kit.Button("打开设置", func() { m.SettingsOpen.Set(true) }, kit.ButtonOptions{Small: true})
 			})
-			ui.Row().Style(s.Gap(18), s.Wrap(true), s.GapY(10)).Children(func() {
-				kit.Stat(func() string { return fmt.Sprint(m.SyncStatus.Get().PendingCaptures) }, "待处理采集", theme.Ink)
-				kit.Stat(func() string { return fmt.Sprint(m.SyncStatus.Get().PendingJobs) }, "待整理批次", theme.Ink)
-				kit.Stat(func() string { return fmt.Sprint(m.SyncStatus.Get().PausedJobs) }, "挂起批次", theme.Warning)
-				kit.Stat(func() string { return kit.Ago(m.SyncStatus.Get().LastSyncAt) }, "上次整理", theme.Ink)
-			})
-			ui.Show(func() bool { return m.SyncStatus.Get().LLMError != "" }, func() {
-				ui.Row().Style(kit.Line, kit.Well).Children(func() {
-					kit.Icon("Info", 14).Style(kit.Soft)
-					ui.Text(func() string {
-						return "整理模型未就绪：" + model.HumanError(fmt.Errorf("%s", m.SyncStatus.Get().LLMError))
-					}).Style(kit.Small, kit.Fill)
-				})
-			})
-			ui.Show(func() bool { return m.SyncStatus.Get().LastError != "" }, func() {
-				ui.Column().Style(kit.Well, s.Gap(4), s.Background(theme.Tint(theme.Danger, 0.08))).Children(func() {
-					ui.Text(func() string { return "最近一次失败 · " + kit.Ago(m.SyncStatus.Get().LastErrorAt) }).Style(kit.Label, s.TextColor(theme.Danger))
-					ui.Text(func() string { return m.SyncStatus.Get().LastError }).Style(kit.Small, s.MaxLines(4))
-				})
-			})
-			ui.Row().Style(kit.Line).Children(func() {
-				kit.Button(func() string {
-					if m.SyncBusy.Get() == "sync" {
-						return "正在整理…"
-					}
-					return "立即整理"
-				}, func() { run(false) }, kit.ButtonOptions{Variant: kit.Primary, Icon: "RefreshCw"}).
-					Disabled(func() bool { return busy() || m.SyncStatus.Get().LLMError != "" })
-				kit.Button("恢复挂起批次", func() { run(true) }, kit.ButtonOptions{Icon: "RotateCcw"}).
-					Disabled(func() bool { return busy() || m.SyncStatus.Get().PausedJobs == 0 || m.SyncStatus.Get().LLMError != "" })
-				ui.Show(func() bool { return m.SyncBusy.Get() != "" }, func() {
-					kit.Button("停止", func() {
-						if m.SyncCancel != nil {
-							m.SyncCancel()
-						}
-					}, kit.ButtonOptions{Variant: kit.Ghost})
-				})
-			})
-		})
-		ui.Box().Style(kit.Divider)
-		ui.Row().Style(kit.Line, s.Padding(10, 18), s.NoShrink(true)).Children(func() {
-			ui.Text("整理日志").Style(kit.Heading, kit.Fill)
-			ui.Segmented(level, "全部", "警告", "错误").Label("日志级别")
-		})
-		ui.Show(func() bool { return len(shown.Get()) == 0 }, func() {
-			kit.Empty("FileText", "暂无日志", "")
-		}, func() {
-			ui.List(shown, func(e app.SyncLogEntry) string { return e.Timestamp + e.Kind + e.ProjectKey + e.Detail }, func(e app.SyncLogEntry, _ ui.ListRow) {
-				logRow(c, e)
-			}).Label("整理日志").Style(kit.Fill, s.Padding(0, 10, 10, 10))
 		})
 	})
 }
 
-func logRow(c *ui.Context, e app.SyncLogEntry) {
-	when := e.Timestamp
-	if t, err := time.Parse(time.RFC3339, e.Timestamp); err == nil {
-		when = t.Local().Format("01-02 15:04:05")
-	}
-	el := ui.Column().Style(s.Gap(3), s.Padding(8), s.Radius(theme.RadiusMD), s.Hover(s.Background(theme.Hover))).Children(func() {
-		ui.Row().Style(kit.Line, s.Gap(6)).Children(func() {
-			ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(levelTone(e.Level)), s.NoShrink(true))
-			ui.Text(kindName(e.Kind)).Style(s.FontSize(theme.TextMD), s.FontWeight(s.Medium), s.TextColor(levelTone(e.Level)), kit.NoWrap)
-			if e.Project != "" {
-				ui.Text(e.Project).Style(kit.Small, kit.OneLine, kit.Fill)
+// jobDetail shows a staged consolidation batch.
+func (p *page) jobDetail(j app.SyncJobInfo) {
+	kit.PaneHead(func() {
+		title := fmt.Sprintf("批次 #%d", j.ID)
+		ui.Text(title).Style(kit.HeadTitle)
+	}, func() {
+		p.syncButton(j.Paused)
+	}, func() {
+		ui.Row().Style(kit.Line, s.Gap(10), s.Wrap(true)).Children(func() {
+			if j.Paused {
+				kit.Tag("已挂起", theme.Warning)
 			} else {
-				ui.Box().Style(s.Grow(1))
+				kit.Tag("排队中", theme.InkSoft)
 			}
-			ui.Text(when).Style(kit.Meta, kit.NoWrap)
+			kit.MetaItem("ScrollText", fmt.Sprintf("%d 条消息", j.Messages))
+			kit.MetaItem("RotateCcw", fmt.Sprintf("失败 %d 次", j.Failures))
+			if j.RetryAt > 0 {
+				kit.MetaItem("Clock", "下次重试 "+time.Unix(j.RetryAt, 0).Format("01-02 15:04"))
+			}
 		})
+	})
+	ui.ScrollView().Style(kit.PaneBody).Children(func() {
+		if len(j.Projects) > 0 {
+			kit.SectionHead("涉及项目", nil, nil)
+			ui.Text(strings.Join(j.Projects, "、")).Style(kit.Small)
+		}
+		ui.Text("来源：" + j.Source).Style(kit.Faint)
+		if j.Paused {
+			kit.Notice("TriangleAlert", theme.Warning, func() string { return "连续失败后已挂起，恢复后会再试一次" }, nil)
+		}
+	})
+}
+
+// logDetail shows a sync.log entry.
+func (p *page) logDetail(e app.SyncLogEntry) {
+	kit.PaneHead(func() {
+		ui.Text(kindName(e.Kind)).Style(kit.HeadTitle, s.TextColor(levelTone(e.Level)))
+	}, func() {
+		kit.Button("复制详情", func() { p.c.WriteClipboard(logText(e)); kit.Note(p.c, "已复制") }, kit.ButtonOptions{Icon: "Copy"})
+	}, func() {
+		ui.Row().Style(kit.Line, s.Gap(10), s.Wrap(true)).Children(func() {
+			kit.Tag(e.Level, levelTone(e.Level))
+			if e.Project != "" {
+				kit.MetaItem("Folder", e.Project)
+			}
+			kit.MetaItem("Clock", logWhen(e))
+			if e.Messages > 0 {
+				kit.MetaItem("ScrollText", fmt.Sprintf("%d 条消息", e.Messages))
+			}
+			if e.Mode != "" {
+				kit.MetaItem("Activity", e.Mode)
+			}
+		})
+	})
+	ui.ScrollView().Style(kit.PaneBody).Children(func() {
 		if e.Detail != "" {
-			ui.Text(e.Detail).Style(kit.Small, s.MaxLines(3))
+			ui.Text(e.Detail).Style(kit.Mono, s.LineHeight(1.6)).Selectable()
 		}
-		if e.Messages > 0 {
-			ui.Text(fmt.Sprintf("%d 条消息 · %s", e.Messages, e.Mode)).Style(kit.Faint)
+		if e.Source != "" {
+			ui.Text(fmt.Sprintf("来源 %s · 游标 %d", e.Source, e.CursorID)).Style(kit.Faint)
 		}
 	})
-	el.ContextMenu(func(menu *ui.Menu) {
-		menu.Item("复制详情").OnClick(func() {
-			c.WriteClipboard(fmt.Sprintf("%s [%s] %s %s %s", e.Timestamp, e.Level, e.Kind, e.Project, e.Detail))
-		})
+}
+
+// syncButton runs a sync (retry resumes paused batches).
+func (p *page) syncButton(retry bool) {
+	m := p.m
+	label := "立即整理"
+	if retry {
+		label = "恢复挂起"
+	}
+	kit.Button(func() string {
+		if m.SyncBusy.Get() != "" {
+			return "整理中…"
+		}
+		return label
+	}, func() { p.runSync(retry) }, kit.ButtonOptions{Variant: kit.Primary, Icon: "Play"}).Disabled(func() bool { return m.SyncBusy.Get() != "" })
+}
+
+func (p *page) runSync(retry bool) {
+	c := p.c
+	p.m.StartSync(c, retry, func(_ string, err error) {
+		if err != nil {
+			kit.Fail(c, "整理没有完成", fmt.Errorf("%s", model.HumanError(err)))
+			return
+		}
+		kit.Done(c, "整理完成")
 	})
+}
+
+func clip(text string, n int) string {
+	text = strings.Join(strings.Fields(text), " ")
+	r := []rune(text)
+	if len(r) <= n {
+		return text
+	}
+	return string(r[:n]) + "…"
 }

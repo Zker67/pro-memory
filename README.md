@@ -158,11 +158,13 @@ pro-memory import-legacy /path/to/workspace --recursive --dry-run
 
 不想记命令时，可以用原生桌面应用 `Pro Memory` 管理同一份记忆（独立子模块 [`gui/`](./gui/README.md)，MyGo 原生绘制，不含 WebView、不需要 Node）：
 
-- **记忆**：按场域 / Hub / 项目浏览，直接编辑全局档案和项目笔记（行数、字节水位实时显示，后台改动时先对比再保存），快照历史一键还原，原子事实搜索、复核、遗忘、新建。
-- **体检与整理**：零模型体检清单就地处理；瘦身提案在 Diff 里审阅修改后再应用；查看同步队列和 `sync.log`，一键整理或恢复挂起批次。
-- **项目**：编辑角色、场域、别名、简介，扫描目录先预览再登记，启用跨机随行，清理失效项目。
-- **设置**（侧栏左下角弹窗）：模型与召回配置、密钥（只显示来源，从不回显），6 个宿主 Hook 先看配置文件 Diff 再写入，预算策略与健康诊断。
-- **使用说明**（侧栏左下角，`F1`）：每个页面、术语和快捷键的说明。
+记忆页是「范围 / 列表 / 详情」三栏，整理页和项目页是「列表 / 详情」两栏（分隔线可拖动并记住宽度，窗口窄时记忆页的范围栏收进抽屉），分栏思路参考了 [kioku](https://github.com/lonelyman0108/kioku)，配色沿用原来的纸墨风格：
+
+- **记忆**：左栏先选范围（全部记忆、全局、各项目，有场域时按场域分组），列表顶部固定该范围的开场笔记，分类和回收站用列表上方的标签切换；笔记就地编辑（分栏预览、`Ctrl+S`、后台改动先对比、快照还原）；事实编辑留版本历史，复核、遗忘（可撤销）、回收站恢复、多选批量处理。
+- **整理**：列表上方三个页签。「待处理」按类型标签筛选体检发现，近似重复合并、超长条目拆分逐条核对，过期计划、低采纳、失效项目可多选批量处理，`A` 应用 / `E` 改写 / `D` 忽略；「后台整理」看队列数字、待整理捕获、整理批次和 `sync.log`；「瘦身提案」按项目生成、在 Diff 里审阅后应用。
+- **项目**：用标签按角色、状态筛选，场域在列表上方切换；编辑角色、场域、别名、简介，扫描目录先预览再登记，启用跨机随行，清理失效项目。
+- **顶栏**：页签（整理页签显示待处理数）、居中的「搜索或跳转」（`Ctrl+K`，可搜记忆全文）、后台整理进度与取消。
+- **设置 / 使用说明**（每页左下角，`Ctrl+,` / `F1`）：模型与召回、密钥（只显示来源）、6 个宿主 Hook 先看 Diff 再写入、预算策略与健康诊断。
 
 ```bash
 go -C gui tool mygo build    # 产物：gui/build/windows-amd64/Pro Memory.exe
@@ -187,7 +189,9 @@ go -C gui tool mygo build    # 产物：gui/build/windows-amd64/Pro Memory.exe
 | `pro-memory list [--global] [--status active]` | 列出当前记忆条目与 ID |
 | `pro-memory forget <id-prefix>` | 将过时/错误记忆标记删除并刷新笔记（180 天内后台不会再写回） |
 | `pro-memory verify <id-prefix> [--extend-days N]` | 标记已核实；`planned` 类顺延到期时间 |
-| `pro-memory tidy --hygiene [--all-projects]` / `pro-memory tidy [--apply]` | 零模型体检；默认只预览模型合并提案，`--apply` 才写入（旧条目标为 superseded） |
+| `pro-memory edit <id-prefix> [--content <text>] [--category <c>] [--tags <t>] [--project <key\|global>] [--force]` | 修改一条记忆：只改分类 / 标签时原地更新；改正文或归属时写一条新记忆取代旧的（保留历史与召回统计）；命中 180 天内遗忘过的同文本时拒绝，`--force` 仍然保存 |
+| `pro-memory restore <id-prefix>` | 把遗忘的记忆恢复为活跃并刷新笔记 |
+| `pro-memory tidy --hygiene [--all-projects] [--include-dismissed]` / `pro-memory tidy [--apply]` | 零模型体检（默认隐藏在桌面工作台里忽略过的发现）；默认只预览模型合并提案，`--apply` 才写入（旧条目标为 superseded） |
 | `pro-memory show` | 查看当前的全局 `profile.md` 和项目 `notes.md` |
 | `pro-memory repo enable \| sync \| status \| disable` | 管理项目级跨机随行 `.pro-memory/` |
 | `pro-memory import-legacy [path] [--recursive]` | 提炼迁移旧 `.ai_memory/` 目录 |

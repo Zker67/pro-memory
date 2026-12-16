@@ -10,6 +10,7 @@ import (
 
 	"github.com/Zker67/pro-memory/gui/kit"
 	"github.com/Zker67/pro-memory/gui/model"
+	"github.com/Zker67/pro-memory/gui/theme"
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
@@ -21,8 +22,9 @@ func field(label string, control func()) {
 }
 
 // detail edits one project. Its form keeps the user's edits while the registry refreshes.
-func detail(m *model.Model, key string, close func()) {
-	c := ui.Current()
+func detail(pg *page, key string) {
+	m := pg.m
+	c := pg.c
 	p, ok := m.Project(key)
 	if !ok {
 		return
@@ -73,18 +75,35 @@ func detail(m *model.Model, key string, close func()) {
 		save()
 	}
 
-	ui.Row().Style(kit.Line, s.Padding(14, 12, 10, 18), s.NoShrink(true)).Children(func() {
-		ui.Column().Style(kit.Fill, s.Gap(3)).Children(func() {
-			ui.Text(p.Name).Style(kit.Title, kit.OneLine)
-			ui.Text(p.Root).Style(kit.Meta, kit.OneLine).Tooltip(p.Root)
+	kit.PaneHead(func() {
+		ui.Row().Style(kit.Line, s.Gap(10)).Children(func() {
+			ui.Dynamic(func() {
+				if src := m.Icon(key); src != nil {
+					kit.Picture(src, 24)
+				}
+			})
+			ui.Text(p.Name).Style(kit.HeadTitle, kit.OneLine)
 		})
-		kit.IconButton("X", "关闭详情", close)
+	}, func() {
+		kit.Button(func() string { return fmt.Sprintf("查看这个项目的记忆（%d）", current().ActiveFacts) }, func() { m.OpenScope(key) },
+			kit.ButtonOptions{Variant: kit.Primary, Icon: "Brain"})
+		kit.IconButton("Ellipsis", "更多", nil).PopoverMenuButton(func(mn *ui.Menu) { pg.menu(mn, current()) })
+		ui.Dynamic(func() {
+			if pg.fullscreen.Get() {
+				kit.IconButton("Minimize2", "退出全屏（Esc）", func() { pg.fullscreen.Set(false) })
+			} else {
+				kit.IconButton("Maximize2", "全屏", func() { pg.fullscreen.Set(true) })
+			}
+		})
+	}, func() {
+		ui.Row().Style(kit.Line, s.Gap(10), s.Wrap(true), s.GapY(6)).Children(func() {
+			kit.Tag(func() string { return RoleNames[current().Role] }, theme.InkSoft)
+			ui.Show(func() bool { return current().Missing }, func() { kit.Tag("目录不存在", theme.Danger) })
+			kit.MetaItem("Clock", func() string { return "更新 " + updated(current().UpdatedAt) })
+			kit.CopyID("路径", p.Root, func() string { return p.Root })
+		})
 	})
-	ui.ScrollView().Style(kit.Fill, s.Padding(4, 18, 18, 18), s.Gap(16)).Children(func() {
-		ui.Row().Style(kit.Line, s.Wrap(true), s.GapY(6)).Children(func() {
-			ui.Text(func() string { return fmt.Sprintf("%d 条活跃记忆", current().ActiveFacts) }).Style(kit.Small, kit.Fill)
-			kit.Button("在记忆页打开", func() { m.OpenScope(key) }, kit.ButtonOptions{Small: true, Icon: "BookOpenText"})
-		})
+	ui.ScrollView().Style(kit.PaneBody, s.Gap(16)).Children(func() {
 		field("角色", func() {
 			ui.SelectNamed(role, []string{app.RoleProject, app.RoleHub, app.RoleReference}, func(v string) string { return RoleNames[v] }).Label("项目角色").Style(s.Width(s.Fill))
 		})
@@ -128,7 +147,9 @@ func detail(m *model.Model, key string, close func()) {
 					return
 				}
 				ui.Text("当前只保存在本机。开启后会在项目目录里建 .pro-memory/，可以随 Git 带到其他机器。").Style(kit.Small)
-				kit.Button("开启跨机同步", func() { enableOpen.Set(true) }, kit.ButtonOptions{Small: true, Icon: "FolderGit2"}).Disabled(cur.Missing)
+				ui.Row().Style(kit.Line).Children(func() {
+					kit.Button("开启跨机同步", func() { enableOpen.Set(true) }, kit.ButtonOptions{Small: true, Icon: "FolderGit2"}).Disabled(cur.Missing)
+				})
 			})
 		})
 		kit.Section("冷启动画像", func() {

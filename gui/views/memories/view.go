@@ -1,73 +1,107 @@
-// Package memories is the memory page: the scopes (the global profile and every project, by realm
-// and hub) on the left, and for the scope chosen its session-start notes (with their budget, the
-// boot index slot, snapshots and conflict-safe saving) and its atomic facts (recall or literal
-// search, verify, forget, add).
 package memories
 
 import (
-	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Zker67/pro-memory/gui/kit"
 	"github.com/Zker67/pro-memory/gui/model"
-	"github.com/Zker67/pro-memory/gui/theme"
-	"github.com/Zker67/pro-memory/pkg/app"
 )
 
-var headerStyle = s.Of(kit.Line, s.Gap(10), s.Padding(14, 20, 10, 20), s.NoShrink(true), s.MinWidth(0))
-
-// View is the memories page.
+// View is the memory page.
 func View(m *model.Model) {
-	treeWidth := ui.NewSignal[float32](260)
-	notes := newNotes(m)
-	ui.Split(treeWidth, func() { tree(m, notes) }, func() {
-		ui.Column().Style(kit.Fill, s.Height(s.Fill)).Children(func() { workspace(m, notes) })
-	}).Reset(260).Style(s.Width(s.Fill), s.Height(s.Fill))
-}
+	p := newPage(m)
+	p.notes = newNotes(m)
+	p.forgetDialog()
+	p.addDialog()
+	nav, list := m.Panes().Panes(pageKey)
+	kit.Workbench{Label: "记忆", Nav: p.nav, List: p.listPane, Detail: p.detail,
+		NavWidth: nav, ListWidth: list, Fullscreen: p.fullscreen, NavDrawer: p.drawer}.View()
 
-func workspace(m *model.Model, notes *notesPane) {
-	tab := ui.NewSignal(0)
-	ui.Row().Style(headerStyle).Children(func() {
-		ui.Column().Style(kit.Fill, s.Gap(3)).Children(func() {
-			ui.Row().Style(kit.Line).Children(func() {
-				ui.Text(func() string { return m.ScopeName(m.Scope.Get()) }).Style(kit.PageHead, kit.OneLine)
-				ui.Dynamic(func() { scopeChips(m, m.Scope.Get()) })
-			})
-			ui.Text(func() string {
-				m.Revision.Get()
-				return m.Svc.NotesPath(m.Scope.Get())
-			}).Style(kit.Meta, kit.OneLine)
-		})
-		ui.Segmented(tab, "开场笔记", "原子事实").Label("内容")
+	ui.Watch(p.chip.Get, func(c, _ string) { p.applyChip(c) })
+	ui.Watch(p.q, func(q, prev listQuery) {
+		if q.Project != prev.Project {
+			// The old scope's pinned document must not be the first row the new list chooses.
+			p.docs.Set(nil)
+		}
+		p.load(q, 0)
+		if q.View != prev.View || q.Project != prev.Project || q.Realm != prev.Realm || q.Rev != prev.Rev || q.Text != prev.Text ||
+			q.Cats != prev.Cats || q.Flags != prev.Flags {
+			p.loadCounts(q)
+		}
 	})
-	ui.TabPanels(tab, func() { notes.view() }, func() { facts(m) })
+	// The notes pane follows the document the detail shows.
+	ui.Watch(func() string {
+		if sub := p.subject.Get(); sub.Doc == docProfile || sub.Doc == docNotes {
+			return sub.Scope
+		}
+		return ""
+	}, func(scope, _ string) {
+		if scope != "" && m.Scope.Peek() != scope {
+			m.Scope.Set(scope)
+		}
+	})
+	ui.Watch(m.Nav.Get, func(t, _ model.Target) {
+		if t.Page == model.PageMemories {
+			p.navigate(t)
+		}
+	})
+	p.shortcuts()
 }
 
-func scopeChips(m *model.Model, key string) {
-	if key == app.GlobalKey {
-		kit.Chip("所有项目共享", theme.InkSoft)
-		return
+// shortcuts are the page's keys, live while it shows and nothing covers it.
+func (p *page) shortcuts() {
+	m := p.m
+	free := func() bool {
+		return p.active() && !m.AddFactOpen.Peek() && !m.SettingsOpen.Peek() && !m.HelpOpen.Peek() && !m.RecallOpen.Peek() &&
+			!p.notes.snapOpen.Peek() && !p.notes.conflictOpen.Peek() && !p.forget.open.Peek()
 	}
-	p, ok := m.Project(key)
-	if !ok {
-		return
-	}
-	if p.Mode == "repo" {
-		kit.Chip("跨机同步", theme.Info)
-	}
-	switch p.Role {
-	case app.RoleHub:
-		kit.Chip("Hub", theme.InkSoft)
-	case app.RoleReference:
-		kit.Chip("参考仓库", theme.InkSoft)
-	}
-	if p.Realm != "" {
-		kit.Chip(p.Realm, theme.InkSoft)
-	}
-	if p.Status != app.ProjectActive {
-		kit.Chip("已归档", theme.Warning)
-	}
-	if p.Missing {
-		kit.Chip("目录不存在", theme.Danger)
-	}
+	reading := func() bool { return free() && !p.editing.Peek() && !p.notes.editing.Peek() }
+	ui.Shortcut(0, ui.KeyJ, func() {
+		if reading() {
+			p.move(1)
+		}
+	})
+	ui.Shortcut(0, ui.KeyK, func() {
+		if reading() {
+			p.move(-1)
+		}
+	})
+	ui.Shortcut(0, ui.KeyE, func() {
+		if !reading() {
+			return
+		}
+		if p.subject.Peek().Doc == "" {
+			p.startEdit()
+		} else if p.subject.Peek().Doc != docIndex {
+			p.notes.editing.Set(true)
+		}
+	})
+	ui.Shortcut(0, ui.KeyDelete, func() {
+		if reading() && p.subject.Peek().Doc == "" {
+			facts := p.chosenFacts()
+			if len(facts) > 0 && facts[0].Status != "deleted" {
+				p.askForget(facts)
+			}
+		}
+	})
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if !free() {
+			return
+		}
+		switch {
+		case p.editing.Peek():
+			if !p.editDirty.Peek() {
+				p.editing.Set(false)
+			}
+		case p.notes.editing.Peek() && !p.notes.dirty.Peek():
+			p.notes.editing.Set(false)
+		case p.fullscreen.Peek():
+			p.fullscreen.Set(false)
+		case p.drawer.Peek():
+			p.drawer.Set(false)
+		case p.batch.Peek() || p.chosen.PeekLen() > 1:
+			p.batch.Set(false)
+			p.chosen.Replace(p.cursor.Peek())
+		}
+	})
 }

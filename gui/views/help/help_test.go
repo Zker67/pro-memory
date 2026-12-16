@@ -23,7 +23,7 @@ func TestEveryTabRenders(t *testing.T) {
 			t.Fatalf("tab %s shows its lead: %q", sec.label, tt.Texts())
 		}
 	}
-	if !tt.HasText("Ctrl K") || !tt.HasText("保存笔记") {
+	if !tt.HasText("Ctrl K") || !tt.HasText("忽略或保留") {
 		t.Fatalf("the shortcuts tab lists the keys: %q", tt.Texts())
 	}
 	if err := tt.Click("关闭"); err != nil {

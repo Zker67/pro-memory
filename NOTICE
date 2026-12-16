@@ -23,6 +23,11 @@ translated from TypeScript to Go and adapted; each derived file names its upstre
   - internal/tidy/                    <- apps/server/src/memory/hygieneSweep.ts,
                                          apps/server/src/extraction/crossMemory.ts
   - internal/recall/eval_kioku_test.go <- apps/server/src/recall/__tests__/retrievalEvalMetrics.ts
+  - gui/kit/workbench.go, gui/kit/nav.go, gui/kit/listrow.go
+                                      <- apps/web/src/components/WorkbenchShell.vue,
+                                         apps/web/src/assets/css/layout.css,
+                                         apps/web/src/components/ui/ListFilterBar.vue
+                                         (three-pane layout and list anatomy, re-implemented in Go)
 
 Kioku's NOTICE file contains the following attribution notice:
 

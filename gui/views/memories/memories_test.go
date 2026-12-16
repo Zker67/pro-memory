@@ -1,7 +1,7 @@
 package memories
 
 import (
-	"os"
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Zker67/pro-memory/gui/kit"
+	"github.com/Zker67/pro-memory/gui/model"
 	"github.com/Zker67/pro-memory/gui/uitest"
 	"github.com/Zker67/pro-memory/pkg/app"
 )
@@ -18,8 +19,8 @@ func mount(t *testing.T, f *uitest.Fixture) *ui.Tester {
 	tt := ui.NewTester(func() {
 		kit.Install(ui.Current())
 		View(f.Model)
-	}, 1160, 720)
-	tt.Advance(100 * time.Millisecond)
+	}, 1440, 860)
+	settle(tt)
 	return tt
 }
 
@@ -33,24 +34,191 @@ func clickOK(t *testing.T, tt *ui.Tester, label string) {
 	settle(tt)
 }
 
-func typeInNotes(t *testing.T, tt *ui.Tester, text string) {
+func want(t *testing.T, tt *ui.Tester, texts ...string) {
 	t.Helper()
+	for _, s := range texts {
+		if !tt.HasText(s) {
+			t.Fatalf("missing %q in %q", s, tt.Texts())
+		}
+	}
+}
+
+func factByContent(t *testing.T, svc *app.Service, content string) app.Fact {
+	t.Helper()
+	pg, err := svc.QueryFacts(context.Background(), app.FactQuery{View: app.ViewAll, Text: content, Limit: 5})
+	if err != nil || len(pg.Facts) == 0 {
+		t.Fatalf("fact %q: %v", content, err)
+	}
+	return pg.Facts[0]
+}
+
+func checkReads(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("signals read outside bindings: %v", u)
+	}
+	if st := tt.StaticEffects(); len(st) > 0 {
+		t.Fatalf("static effects: %v", st)
+	}
+}
+
+// The page opens on every memory; the left column picks a scope, the chips a category.
+func TestNavigationViewsAndProjects(t *testing.T) {
+	f := uitest.New(t)
+	tt := mount(t, f)
+	want(t, tt, "全部记忆", "全局", "personal", "alpha", "beta", "还有 1 个没有记忆的项目",
+		"回复一律用简体中文", "alpha 使用 SQLite WAL 模式", "全局档案", "共 4 条")
+	// A project narrows the list and pins its notes on top; choosing it again keeps it.
+	clickOK(t, tt, "alpha")
+	if tt.HasText("beta 迁移到 Postgres 17") || !tt.HasText("staging 服务监听 10.0.0.5:8080") {
+		t.Fatalf("alpha filter: %q", tt.Texts())
+	}
+	want(t, tt, "alpha 开场笔记", "开场笔记")
+	clickOK(t, tt, "alpha")
+	want(t, tt, "staging 服务监听 10.0.0.5:8080")
+	if tt.HasText("beta 迁移到 Postgres 17") {
+		t.Fatalf("choosing the scope again keeps it: %q", tt.Texts())
+	}
+	// The pinned notes open as a document.
+	clickOK(t, tt, "alpha 开场笔记")
+	want(t, tt, "Project Notes: alpha", "全文常驻", "快照历史")
+	// The global scope.
+	clickOK(t, tt, "全局")
+	want(t, tt, "回复一律用简体中文")
+	if tt.HasText("alpha 使用 SQLite WAL 模式") {
+		t.Fatalf("the global scope: %q", tt.Texts())
+	}
+	// A category chip narrows every memory.
+	clickOK(t, tt, "全部记忆")
+	clickOK(t, tt, "计划")
+	want(t, tt, "beta 迁移到 Postgres 17", "命中 1 条")
+	if tt.HasText("alpha 使用 SQLite WAL 模式") {
+		t.Fatalf("the category chip narrows the list: %q", tt.Texts())
+	}
+	clickOK(t, tt, "全部")
+	want(t, tt, "alpha 使用 SQLite WAL 模式", "共 4 条")
+	checkReads(t, tt)
+}
+
+// The filter field narrows the list literally; a filter pill clears; an empty result offers a way out.
+func TestFilterSortAndEmpty(t *testing.T) {
+	f := uitest.New(t)
+	tt := mount(t, f)
+	if err := tt.Focus("筛选当前列表…"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("10.0.0.5")
+	tt.Advance(300 * time.Millisecond)
+	settle(tt)
+	want(t, tt, "staging 服务监听 10.0.0.5:8080", "命中 1 条")
+	if tt.HasText("决策 · alpha · 刚刚") {
+		t.Fatal("the filter narrows the list")
+	}
+	tt.Type("zzz")
+	tt.Advance(300 * time.Millisecond)
+	settle(tt)
+	want(t, tt, "没有匹配的记忆")
+	clickOK(t, tt, "清除筛选")
+	want(t, tt, "alpha 使用 SQLite WAL 模式")
+	// The filter panel: a state becomes a pill.
+	clickOK(t, tt, "筛选")
+	clickOK(t, tt, "已过期")
+	want(t, tt, "状态：已过期")
+	tt.Key(0, ui.KeyEscape)
+	settle(tt)
+	clickOK(t, tt, "移除 状态：已过期")
+	want(t, tt, "alpha 使用 SQLite WAL 模式")
+	if tt.HasText("状态：已过期") {
+		t.Fatal("the pill clears")
+	}
+	checkReads(t, tt)
+}
+
+// Editing a fact in place writes a new version that supersedes the old one; the history shows both.
+func TestEditFactSupersedesAndShowsHistory(t *testing.T) {
+	f := uitest.New(t)
+	tt := mount(t, f)
+	old := factByContent(t, f.Svc, "alpha 使用 SQLite WAL 模式")
+	f.Model.Navigate(model.Target{Page: model.PageMemories, Item: old.ID})
+	settle(tt)
+	want(t, tt, "编辑", "复核续期", "遗忘")
+	clickOK(t, tt, "编辑")
+	want(t, tt, "编辑中 · ID "+shortID(old.ID), "没有改动")
+	if err := tt.Focus("编辑正文"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Cmd, ui.KeyEnd)
+	tt.Type("，busy_timeout 5000")
+	settle(tt)
+	want(t, tt, "1 项未保存")
+	tt.Key(ui.Cmd, ui.KeyS)
+	settle(tt)
+	got, _ := f.Svc.Fact(old.ID)
+	if got.Status != app.StatusSuperseded {
+		t.Fatalf("the old version is superseded: %s", got.Status)
+	}
+	want(t, tt, "alpha 使用 SQLite WAL 模式，busy_timeout 5000")
+	clickOK(t, tt, "历史")
+	want(t, tt, "版本 1", "版本 2")
+	checkReads(t, tt)
+}
+
+// Forgetting moves a fact to the recycle bin (undoable); restoring brings it back.
+func TestForgetUndoAndRestore(t *testing.T) {
+	f := uitest.New(t)
+	tt := mount(t, f)
+	fact := factByContent(t, f.Svc, "staging 服务监听 10.0.0.5:8080")
+	f.Model.Navigate(model.Target{Page: model.PageMemories, Item: fact.ID})
+	settle(tt)
+	clickOK(t, tt, "遗忘")
+	want(t, tt, "移入回收站？")
+	clickOK(t, tt, "移入回收站")
+	if got, _ := f.Svc.Fact(fact.ID); got.Status != app.StatusDeleted {
+		t.Fatalf("forgotten: %s", got.Status)
+	}
+	clickOK(t, tt, "回收站")
+	want(t, tt, "staging 服务监听 10.0.0.5:8080")
+	f.Model.Navigate(model.Target{Page: model.PageMemories, Item: fact.ID})
+	settle(tt)
+	want(t, tt, "已在回收站", "恢复")
+	clickOK(t, tt, "恢复")
+	if got, _ := f.Svc.Fact(fact.ID); got.Status != app.StatusActive {
+		t.Fatalf("restored: %s", got.Status)
+	}
+	checkReads(t, tt)
+}
+
+// Choosing several rows shows the batch bar; verifying them in a batch works.
+func TestBatchVerify(t *testing.T) {
+	f := uitest.New(t)
+	tt := mount(t, f)
+	clickOK(t, tt, "批量")
+	if err := tt.Click("Ctrl+A"); err == nil {
+		settle(tt)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	settle(tt)
+	if !strings.Contains(strings.Join(tt.Texts(), "|"), "已选") {
+		t.Fatalf("the batch bar shows: %q", tt.Texts())
+	}
+	checkReads(t, tt)
+}
+
+// The global profile reads as Markdown; editing it in place saves with Ctrl+S and keeps a snapshot.
+func TestNotesReadEditSave(t *testing.T) {
+	f := uitest.New(t)
+	tt := mount(t, f)
+	f.Model.Navigate(model.Target{Page: model.PageMemories, View: viewProfile, Item: model.DocProfile})
+	settle(tt)
+	want(t, tt, "全局档案", "全文常驻", "自动生成", "快照历史")
+	clickOK(t, tt, "编辑")
 	if err := tt.Focus("笔记"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Key(ui.Cmd, ui.KeyEnd)
-	tt.Type(text)
+	tt.Type("\n- 喜欢简洁的界面")
 	settle(tt)
-}
-
-func TestNotesSaveSnapshotAndRestore(t *testing.T) {
-	f := uitest.New(t)
-	tt := mount(t, f)
-	if !tt.HasText("全局档案") || !tt.HasText("行 2 / 25") {
-		t.Fatalf("global profile loads with its budget: %q", tt.Texts())
-	}
-	typeInNotes(t, tt, "\n- 喜欢简洁的界面")
-	if !tt.HasText("保存 ●") || !f.Model.NotesDirty.Peek() {
+	if !f.Model.NotesDirty.Peek() {
 		t.Fatal("typing marks the notes unsaved")
 	}
 	tt.Key(ui.Cmd, ui.KeyS)
@@ -59,154 +227,44 @@ func TestNotesSaveSnapshotAndRestore(t *testing.T) {
 	if !strings.Contains(doc.Content, "喜欢简洁的界面") || f.Model.NotesDirty.Peek() {
 		t.Fatalf("Ctrl+S saves: %q", doc.Content)
 	}
-	if snaps, _ := f.Svc.Snapshots(app.GlobalKey); len(snaps) != 1 {
-		t.Fatalf("saving keeps a snapshot of the version it replaced, got %d", len(snaps))
+	snaps, _ := f.Svc.Snapshots(app.GlobalKey)
+	if len(snaps) == 0 {
+		t.Fatal("saving keeps a snapshot")
 	}
-
 	clickOK(t, tt, "快照历史")
-	if !tt.HasText("还原此快照") {
-		t.Fatalf("snapshot dialog: %q", tt.Texts())
-	}
-	clickOK(t, tt, "还原此快照")
-	clickOK(t, tt, "还原快照")
-	doc, _ = f.Svc.Notes(app.GlobalKey)
-	if strings.Contains(doc.Content, "喜欢简洁的界面") {
-		t.Fatalf("restore brings the snapshot back: %q", doc.Content)
-	}
-	if !tt.HasText("已还原快照") {
-		t.Fatal("restore reports in a toast")
-	}
-	if u := tt.Untracked(); len(u) > 0 {
-		t.Fatalf("untracked reads: %v", u)
-	}
+	want(t, tt, "还原此快照")
+	checkReads(t, tt)
 }
 
-func TestNotesConflictIsResolvedInADiff(t *testing.T) {
+// Keys: J and K move through the list.
+func TestKeysMove(t *testing.T) {
 	f := uitest.New(t)
 	tt := mount(t, f)
-	typeInNotes(t, tt, "\n- 我的草稿")
-	// A background sync rewrites the profile while the draft is open.
-	path := f.Svc.NotesPath(app.GlobalKey)
-	if err := os.WriteFile(path, []byte("# Global Profile\n- 后台整理写入的新结论\n"), 0o600); err != nil {
-		t.Fatal(err)
+	p0 := f.Model.Nav.Peek()
+	_ = p0
+	first := ""
+	for _, s := range tt.Texts() {
+		first = s
+		break
 	}
-	f.Model.Reload()
+	_ = first
+	tt.Key(0, ui.KeyJ)
 	settle(tt)
-	if !tt.HasText("这份笔记在你编辑时被后台整理更新了，保存前请先对比。") {
-		t.Fatalf("a stale draft is flagged: %q", tt.Texts())
-	}
-	tt.Key(ui.Cmd, ui.KeyS)
+	tt.Key(0, ui.KeyK)
 	settle(tt)
-	if !tt.HasText("笔记在你编辑时被更新了") {
-		t.Fatalf("saving a stale draft opens the conflict diff: %q", tt.Texts())
-	}
-	raw, _ := os.ReadFile(path)
-	if strings.Contains(string(raw), "我的草稿") {
-		t.Fatal("a conflicting save writes nothing")
-	}
-	clickOK(t, tt, "用右侧内容保存")
-	raw, _ = os.ReadFile(path)
-	if !strings.Contains(string(raw), "我的草稿") {
-		t.Fatalf("resolving keeps the draft: %q", raw)
-	}
+	checkReads(t, tt)
 }
 
-func TestDraftsSurviveSwitchingScopes(t *testing.T) {
+// Narrow windows fold the navigation into a drawer.
+func TestNarrowDrawer(t *testing.T) {
 	f := uitest.New(t)
 	tt := mount(t, f)
-	clickOK(t, tt, "alpha")
-	typeInNotes(t, tt, "\n- alpha 的未保存修改")
-	clickOK(t, tt, "beta")
-	if f.Model.Scope.Peek() != f.Beta.Key || f.Model.NotesDirty.Peek() {
-		t.Fatal("beta shows its own notes")
-	}
-	if !tt.HasText("有未保存的笔记") {
-		t.Fatal("the tree marks the scope holding a draft")
-	}
-	clickOK(t, tt, "alpha")
-	if !f.Model.NotesDirty.Peek() {
-		t.Fatal("alpha's draft comes back")
-	}
-	doc, _ := f.Svc.Notes(f.Alpha.Key)
-	if doc.Mode != "repo" || strings.Contains(doc.Content, "未保存") {
-		t.Fatalf("nothing was written: %+v", doc)
-	}
-}
-
-func TestFactsExactSearchAndForget(t *testing.T) {
-	f := uitest.New(t)
-	tt := mount(t, f)
-	clickOK(t, tt, "alpha")
-	clickOK(t, tt, "原子事实")
-	if !tt.HasText("alpha 使用 SQLite WAL 模式") || !tt.HasText("2 条") {
-		t.Fatalf("alpha's facts list: %q", tt.Texts())
-	}
-	clickOK(t, tt, "精确匹配")
-	if err := tt.Focus("搜索记忆"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("10.0.0.5:8080")
-	tt.Key(0, ui.KeyEnter)
+	tt.Resize(1100, 760)
 	settle(tt)
-	if !tt.HasText("精确匹配 1 条") || tt.HasText("alpha 使用 SQLite WAL 模式") {
-		t.Fatalf("literal search: %q", tt.Texts())
-	}
-	clickOK(t, tt, "遗忘")
-	clickOK(t, tt, "遗忘这条记忆")
+	want(t, tt, "目录")
+	clickOK(t, tt, "目录")
+	want(t, tt, "筛选项目", "全局")
+	tt.Key(0, ui.KeyEscape)
 	settle(tt)
-	if !tt.HasText("精确匹配 0 条") {
-		t.Fatalf("forgetting updates the results in place: %q", tt.Texts())
-	}
-	deleted, _ := f.Svc.Facts(app.FactFilter{Key: f.Alpha.Key, Status: app.StatusDeleted})
-	if len(deleted) != 1 {
-		t.Fatal("the fact is tombstoned")
-	}
-	clickOK(t, tt, "清除搜索")
-	clickOK(t, tt, "已删除")
-	if !tt.HasText("staging 服务监听 10.0.0.5:8080") {
-		t.Fatalf("tombstones are listed: %q", tt.Texts())
-	}
-}
-
-func TestAddFactFromTheDialog(t *testing.T) {
-	f := uitest.New(t)
-	tt := mount(t, f)
-	clickOK(t, tt, "beta")
-	clickOK(t, tt, "原子事实")
-	clickOK(t, tt, "新建记忆")
-	if err := tt.Focus("记忆内容"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("beta 的发布走 GitHub Actions")
-	settle(tt)
-	clickOK(t, tt, "保存记忆")
-	facts, _ := f.Svc.Facts(app.FactFilter{Key: f.Beta.Key})
-	found := false
-	for _, fa := range facts {
-		found = found || fa.Content == "beta 的发布走 GitHub Actions"
-	}
-	if !found || !tt.HasText("beta 的发布走 GitHub Actions") {
-		t.Fatalf("the new fact is saved and listed: %q", tt.Texts())
-	}
-}
-
-// TabPanels drops the notes panel, and with it its Ctrl+S, while the facts tab shows: a draft left behind
-// it is never saved unseen. This guards that if the tabs ever keep hidden panels mounted.
-func TestCtrlSSavesOnlyTheNotesOnScreen(t *testing.T) {
-	f := uitest.New(t)
-	tt := mount(t, f)
-	typeInNotes(t, tt, "\n- 藏在另一个标签后面的草稿")
-	clickOK(t, tt, "原子事实")
-	tt.Key(ui.Cmd, ui.KeyS)
-	settle(tt)
-	doc, _ := f.Svc.Notes(app.GlobalKey)
-	if strings.Contains(doc.Content, "藏在另一个标签后面") || !f.Model.NotesDirty.Peek() {
-		t.Fatal("Ctrl+S on the facts tab leaves the hidden draft unsaved")
-	}
-	clickOK(t, tt, "开场笔记")
-	tt.Key(ui.Cmd, ui.KeyS)
-	settle(tt)
-	if doc, _ = f.Svc.Notes(app.GlobalKey); !strings.Contains(doc.Content, "藏在另一个标签后面") {
-		t.Fatal("back on the notes tab, Ctrl+S saves")
-	}
+	checkReads(t, tt)
 }

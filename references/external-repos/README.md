@@ -20,7 +20,7 @@ references/external-repos/
 
 | 仓库 | commit/release | license | 参考范围 | 状态 |
 |---|---|---|---|---|
-| [lonelyman0108/kioku](./lonelyman0108__kioku/README.md) | `4634f1a` (2026-12-14) | Apache-2.0 | 召回采纳归因、防复活墓碑、结构体检与开场索引槽、`realms` 隔离、`exactSearch`、评测指标、`<think>`/JSON 解析与查询脱敏 | 借鉴思路（[已排入计划](../../plans/2026-12-16-kioku-inspired-upgrades/00-overview.md)） |
+| [lonelyman0108/kioku](./lonelyman0108__kioku/README.md) | `4634f1a` (2026-12-14) | Apache-2.0 | 召回采纳归因、防复活墓碑、结构体检与开场索引槽、`realms` 隔离、`exactSearch`、评测指标、`<think>`/JSON 解析与查询脱敏；桌面界面结构与纸墨令牌 | 借鉴思路（[机制已实现](../../plans/2026-12-16-kioku-inspired-upgrades/00-overview.md)；[界面已实现，待验收](../../plans/2026-12-16-kioku-style-workbench/00-overview.md)） |
 
 ## 使用边界
 

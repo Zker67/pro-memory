@@ -83,6 +83,23 @@ var (
 	Ring = pair("#5b5449", "#bdb6a9")
 )
 
+// Names the workbench uses, laid over the colors above so that the three-pane layout keeps the look.
+var (
+	// Rail is the ground of a workbench's navigation column; Elevated and Accented are quiet grounds.
+	Rail     = Ground
+	Elevated = Hover
+	Accented = Pressed
+	// InkStrong, InkMuted: heading and secondary text.
+	InkStrong = Ink
+	InkMuted  = InkSoft
+	// LineMuted separates rows; Rule underlines a chosen tab.
+	LineMuted = Line
+	Rule      = Ink
+	// OnSelected and OnSelectedMuted are the text on a chosen row or item (the ground is Selected).
+	OnSelected      = Ink
+	OnSelectedMuted = InkSoft
+)
+
 // Tint is c at a part of its strength, for the ground of a chip in the color of its text.
 func Tint(c s.Color, a float32) s.Color { return c.Alpha(a) }
 

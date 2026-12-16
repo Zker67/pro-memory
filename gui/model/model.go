@@ -14,24 +14,51 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/Zker67/pro-memory/gui/kit"
 	"github.com/Zker67/pro-memory/gui/theme"
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
-// Page is one of the three views; settings and the usage guide open as dialogs.
+// Page is one of the three pages, chosen by the tabs in the title bar; settings and the usage guide
+// open as dialogs from the foot of each page's navigation.
 type Page int
 
 const (
 	PageMemories Page = iota
-	PageTidy
+	PageOrganize
 	PageProjects
 )
 
 // PageNames are the pages' titles, by Page.
-var PageNames = []string{"记忆", "体检与整理", "项目"}
+var PageNames = []string{"记忆", "整理", "项目"}
 
 // PageIcons are the pages' icons, by Page.
-var PageIcons = []string{"BookOpenText", "Stethoscope", "FolderTree"}
+var PageIcons = []string{"Brain", "ListChecks", "FolderTree"}
+
+// Target is where Navigate goes: a page, and what to show there. Empty fields leave the page's own
+// choice as it is.
+type Target struct {
+	Page Page
+	// View is a view of the page's navigation (memories: all, boot, recall, trash; organize: review,
+	// batch, a finding kind, captures, jobs, log; projects: a role, a status or a realm).
+	View string
+	// Project filters by a project key or app.GlobalKey; AllProjects clears the filter.
+	Project     string
+	AllProjects bool
+	// Item is the item to choose: a fact id, a document key (DocProfile, DocNotes+key, DocIndex+key),
+	// a finding's fingerprint or a project key.
+	Item string
+	// Query fills the page's filter.
+	Query string
+	seq   int
+}
+
+// Document keys of the memories page.
+const (
+	DocProfile = "doc:profile"
+	DocNotes   = "doc:notes:"
+	DocIndex   = "doc:index:"
+)
 
 // Model is shared by the window's pages. Its signals are written on the main thread only.
 type Model struct {
@@ -41,7 +68,9 @@ type Model struct {
 	Scope *ui.Signal[string] // the memory scope: app.GlobalKey or a project key
 	Mode  *ui.Signal[string] // theme.ModeSystem, ModeLight or ModeDark
 
-	Projects     *ui.Signal[[]app.ProjectInfo]
+	Projects *ui.Signal[[]app.ProjectInfo]
+	// Icons holds each project's own icon by key (WatchIcons keeps it).
+	Icons        *ui.Signal[map[string]ui.ImageSource]
 	GlobalActive *ui.Signal[int64]
 	Config       *ui.Signal[app.Config]
 	SyncStatus   *ui.Signal[app.SyncStatus]
@@ -58,18 +87,32 @@ type Model struct {
 	// Requests the command palette sends to pages.
 	AddFactOpen *ui.Signal[bool]
 	ScanOpen    *ui.Signal[bool]
+	// Nav is the last place Navigate sent the window to; each page acts on the targets of its own page.
+	Nav *ui.Signal[Target]
+	// RecallOpen shows the recall preview.
+	RecallOpen *ui.Signal[bool]
+	// Pending is what waits for a decision (WatchPending keeps it).
+	Pending *ui.Signal[Pending]
 	// The settings and usage guide dialogs, opened from the foot of the rail.
 	SettingsOpen *ui.Signal[bool]
 	HelpOpen     *ui.Signal[bool]
 
 	prefsPath   string
 	fingerprint string
+	saved       prefs
+	navSeq      int
+	// refreshPending sweeps again now; WatchPending sets it.
+	refreshPending func()
 }
 
 type prefs struct {
 	Mode  string `json:"mode"`
 	Scope string `json:"scope"`
 	Page  int    `json:"page"`
+	// Panes holds each workbench's navigation and list widths, by page key.
+	Panes map[string][2]float32 `json:"panes,omitempty"`
+	// Views holds each page's navigation choice (view and project filter), by page key.
+	Views map[string][2]string `json:"views,omitempty"`
 }
 
 // New makes the model for svc, with preferences kept in prefsDir ("" keeps none).
@@ -80,6 +123,7 @@ func New(svc *app.Service, prefsDir string) *Model {
 		Scope:        ui.NewSignal(app.GlobalKey),
 		Mode:         ui.NewSignal(theme.ModeSystem),
 		Projects:     ui.NewSignalFunc[[]app.ProjectInfo](nil, nil),
+		Icons:        ui.NewSignalFunc[map[string]ui.ImageSource](nil, nil),
 		GlobalActive: ui.NewSignal(int64(0)),
 		Config:       ui.NewSignalFunc(svc.Config(), nil),
 		SyncStatus:   ui.NewSignalFunc(app.SyncStatus{}, nil),
@@ -91,12 +135,16 @@ func New(svc *app.Service, prefsDir string) *Model {
 		ScanOpen:     ui.NewSignal(false),
 		SettingsOpen: ui.NewSignal(false),
 		HelpOpen:     ui.NewSignal(false),
+		Nav:          ui.NewSignalFunc(Target{}, nil),
+		RecallOpen:   ui.NewSignal(false),
+		Pending:      ui.NewSignalFunc(Pending{}, nil),
 	}
 	if prefsDir != "" {
 		m.prefsPath = filepath.Join(prefsDir, "gui.json")
 		if raw, err := os.ReadFile(m.prefsPath); err == nil {
 			var p prefs
 			if json.Unmarshal(raw, &p) == nil {
+				m.saved = p
 				if p.Mode == theme.ModeLight || p.Mode == theme.ModeDark {
 					m.Mode.Set(p.Mode)
 				}
@@ -121,7 +169,10 @@ func (m *Model) SavePrefs() {
 	if m.prefsPath == "" {
 		return
 	}
-	raw, _ := json.MarshalIndent(prefs{Mode: m.Mode.Peek(), Scope: m.Scope.Peek(), Page: int(m.Page.Peek())}, "", "  ")
+	p := m.saved
+	p.Mode, p.Scope, p.Page = m.Mode.Peek(), m.Scope.Peek(), int(m.Page.Peek())
+	m.saved = p
+	raw, _ := json.MarshalIndent(p, "", "  ")
 	_ = os.MkdirAll(filepath.Dir(m.prefsPath), 0o700)
 	_ = os.WriteFile(m.prefsPath, raw, 0o600)
 }
@@ -201,10 +252,46 @@ func (m *Model) ScopeName(key string) string {
 	return key
 }
 
-// OpenScope shows a scope on the memories page.
+// OpenScope shows a scope's memories: the memories page filtered by the project (or the global profile).
 func (m *Model) OpenScope(key string) {
-	m.Scope.Set(key)
-	m.Page.Set(PageMemories)
+	m.Navigate(Target{Page: PageMemories, View: "all", Project: key})
+}
+
+// Navigate shows t's page and asks it to show what t names.
+func (m *Model) Navigate(t Target) {
+	m.navSeq++
+	t.seq = m.navSeq
+	m.Page.Set(t.Page)
+	m.Nav.Set(t)
+	m.SavePrefs()
+}
+
+// Panes keeps the workbench widths of the pages between launches.
+func (m *Model) Panes() *kit.PaneStore {
+	return &kit.PaneStore{
+		Get: func(key string) ([2]float32, bool) { v, ok := m.saved.Panes[key]; return v, ok },
+		Set: func(key string, v [2]float32) {
+			if m.saved.Panes == nil {
+				m.saved.Panes = map[string][2]float32{}
+			}
+			m.saved.Panes[key] = v
+			m.SavePrefs()
+		},
+	}
+}
+
+// SavedView is a page's last navigation choice: its view and project filter.
+func (m *Model) SavedView(page string) (view, project string) {
+	v := m.saved.Views[page]
+	return v[0], v[1]
+}
+
+// SaveView keeps a page's navigation choice for the next launch.
+func (m *Model) SaveView(page, view, project string) {
+	if m.saved.Views == nil {
+		m.saved.Views = map[string][2]string{}
+	}
+	m.saved.Views[page] = [2]string{view, project}
 	m.SavePrefs()
 }
 

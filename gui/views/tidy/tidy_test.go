@@ -12,16 +12,19 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Zker67/pro-memory/gui/kit"
+	"github.com/Zker67/pro-memory/gui/model"
 	"github.com/Zker67/pro-memory/gui/uitest"
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
 func mount(t *testing.T, f *uitest.Fixture) *ui.Tester {
 	t.Helper()
+	f.Model.Page.Set(model.PageOrganize)
 	tt := ui.NewTester(func() {
 		kit.Install(ui.Current())
+		f.Model.WatchPending(ui.Current())
 		View(f.Model)
-	}, 1160, 720)
+	}, 1440, 860)
 	uitest.Settle(tt)
 	return tt
 }
@@ -43,29 +46,129 @@ func addDuplicates(t *testing.T, f *uitest.Fixture) {
 	}
 }
 
-func TestHygieneFixesInPlaceWithoutAModel(t *testing.T) {
+func waitFor(t *testing.T, tt *ui.Tester, text string) {
+	t.Helper()
+	for i := 0; i < 60 && !tt.HasText(text); i++ {
+		uitest.Settle(tt)
+	}
+	if !tt.HasText(text) {
+		t.Fatalf("missing %q in %q", text, tt.Texts())
+	}
+}
+
+func checkReads(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("signals read outside bindings: %v", u)
+	}
+	if st := tt.StaticEffects(); len(st) > 0 {
+		t.Fatalf("static effects: %v", st)
+	}
+}
+
+// A near-duplicate pair waits in the 待处理 tab; A merges it into the longer text and supersedes the other.
+func TestReviewDeskMergesNearDuplicates(t *testing.T) {
 	f := uitest.New(t)
 	addDuplicates(t, f)
 	tt := mount(t, f)
-	if !tt.HasText("近重复") || !tt.HasText("部署用 docker compose 跑在 VPS 上") {
-		t.Fatalf("hygiene groups: %q", tt.Texts())
-	}
-	if !tt.HasText("整理模型未就绪：还没有配置模型密钥") {
-		t.Fatalf("the sync panel says why it cannot run: %q", tt.Texts())
-	}
-	if err := tt.Click("生成瘦身提案"); err == nil {
-		uitest.Settle(tt)
-		if tt.HasText("正在请整理模型给出合并与退役建议…") {
-			t.Fatal("planning is disabled without a model")
+	waitFor(t, tt, "部署用 docker compose 跑在 VPS 主机上")
+	for _, s := range []string{"待处理", "后台整理", "瘦身提案", "逐条核对 1 · 可批量 0", "近似重复", "保留这条", "合并后", "1 / 1"} {
+		if !tt.HasText(s) {
+			t.Fatalf("missing %q in %q", s, tt.Texts())
 		}
 	}
-	clickOK(t, tt, "遗忘")
-	if tt.HasExactText("近重复") {
-		t.Fatalf("forgetting one of the pair clears the cluster: %q", tt.Texts())
+	tt.Key(0, ui.KeyA)
+	waitFor(t, tt, "已合并 2 条")
+	active, _ := f.Svc.Facts(app.FactFilter{Key: f.Beta.Key})
+	superseded, _ := f.Svc.Facts(app.FactFilter{Key: f.Beta.Key, Status: app.StatusSuperseded})
+	var kept bool
+	for _, fa := range active {
+		kept = kept || fa.Content == "部署用 docker compose 跑在 VPS 主机上"
 	}
-	if u := tt.Untracked(); len(u) > 0 {
-		t.Fatalf("untracked reads: %v", u)
+	if !kept || len(superseded) != 1 {
+		t.Fatalf("the longer one is kept, the other superseded: active=%+v superseded=%d", active, len(superseded))
 	}
+	waitFor(t, tt, "记忆很整洁")
+	checkReads(t, tt)
+}
+
+// D keeps both and ignores the finding; the toast's 撤销 brings it back.
+func TestDismissAndUndo(t *testing.T) {
+	f := uitest.New(t)
+	addDuplicates(t, f)
+	tt := mount(t, f)
+	waitFor(t, tt, "都保留")
+	clickOK(t, tt, "都保留")
+	waitFor(t, tt, "已忽略")
+	if r, _ := f.Svc.Inspect(app.TidyScope{IncludeGlobal: true}); len(r.NearDuplicates) != 0 {
+		t.Fatalf("the dismissed pair leaves the sweep: %+v", r.NearDuplicates)
+	}
+	clickOK(t, tt, "撤销")
+	waitFor(t, tt, "部署用 docker compose 跑在 VPS 主机上")
+	if r, _ := f.Svc.Inspect(app.TidyScope{IncludeGlobal: true}); len(r.NearDuplicates) != 1 {
+		t.Fatalf("undo brings it back: %+v", r.NearDuplicates)
+	}
+	checkReads(t, tt)
+}
+
+// An oversized fact is split at sentence ends; 拆分 writes the parts and supersedes the original.
+func TestSplitTooLong(t *testing.T) {
+	f := uitest.New(t)
+	long := strings.Repeat("发布流程先在预发环境验证全部接口再切流量。", 8) + strings.Repeat("回滚时保留最近三个镜像版本并记录原因。", 6)
+	orig, err := f.Svc.AddFact(f.Alpha.Key, "workflow", "", long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt := mount(t, f)
+	f.Model.Navigate(model.Target{Page: model.PageOrganize, View: "kind:" + app.FindingTooLong})
+	waitFor(t, tt, "拆分后")
+	clickOK(t, tt, "拆分")
+	waitFor(t, tt, "已拆成")
+	if got, _ := f.Svc.Fact(orig.ID); got.Status != app.StatusSuperseded && got.Status != app.StatusActive {
+		t.Fatalf("the original: %s", got.Status)
+	}
+	active, _ := f.Svc.Facts(app.FactFilter{Key: f.Alpha.Key})
+	n := 0
+	for _, fa := range active {
+		if len([]rune(fa.Content)) > app.MaxFactRunes {
+			t.Fatalf("a part is still too long: %d", len([]rune(fa.Content)))
+		}
+		if strings.Contains(fa.Content, "预发环境") || strings.Contains(fa.Content, "回滚") {
+			n++
+		}
+	}
+	if n < 2 {
+		t.Fatalf("split into parts: %+v", active)
+	}
+	checkReads(t, tt)
+}
+
+// A project whose directory is gone can be handled in a batch: 清理 opens the prune dialog.
+func TestRegistryFindingOpensPrune(t *testing.T) {
+	f := uitest.New(t)
+	if err := os.RemoveAll(f.Beta.Root); err != nil {
+		t.Fatal(err)
+	}
+	tt := mount(t, f)
+	f.Model.Navigate(model.Target{Page: model.PageOrganize, View: model.GroupBatch})
+	waitFor(t, tt, "目录已不存在")
+	clickOK(t, tt, "清理")
+	waitFor(t, tt, "清理失效项目")
+	checkReads(t, tt)
+}
+
+// With nothing found the desk says so, and why a run cannot happen without a model.
+func TestCleanOverview(t *testing.T) {
+	f := uitest.New(t)
+	tt := mount(t, f)
+	waitFor(t, tt, "记忆很整洁")
+	if !tt.HasText("没有待处理的问题") || !tt.HasText("未就绪") {
+		t.Fatalf("overview: %q", tt.Texts())
+	}
+	clickOK(t, tt, "瘦身提案")
+	waitFor(t, tt, "全部项目")
+	waitFor(t, tt, "整理模型还没准备好")
+	checkReads(t, tt)
 }
 
 // fakeModel answers chat completions as an OpenAI-compatible server, merging the two duplicates.
@@ -107,17 +210,15 @@ func TestProposalIsReviewedThenApplied(t *testing.T) {
 	}
 	f.Model.Reload()
 	tt := mount(t, f)
-	clickOK(t, tt, "生成瘦身提案")
-	for i := 0; i < 20 && !tt.HasText("合并 1 组"); i++ {
-		uitest.Settle(tt)
-	}
-	if !tt.HasText("合并 1 组") || !tt.HasText("＋ 部署：docker compose 运行在 VPS 上") {
+	f.Model.Navigate(model.Target{Page: model.PageOrganize, View: "slim", Project: f.Beta.Key})
+	uitest.Settle(tt)
+	clickOK(t, tt, "生成提案")
+	waitFor(t, tt, "合并 1 · 退役 0")
+	if !tt.HasText("＋ 部署：docker compose 运行在 VPS 上") {
 		t.Fatalf("the proposal is shown for review: %q", tt.Texts())
 	}
 	clickOK(t, tt, "应用提案")
-	if !tt.HasText("已应用瘦身提案") {
-		t.Fatalf("applying reports: %q", tt.Texts())
-	}
+	waitFor(t, tt, "已应用瘦身提案")
 	active, _ := f.Svc.Facts(app.FactFilter{Key: f.Beta.Key})
 	superseded, _ := f.Svc.Facts(app.FactFilter{Key: f.Beta.Key, Status: app.StatusSuperseded})
 	var merged bool
@@ -129,7 +230,7 @@ func TestProposalIsReviewedThenApplied(t *testing.T) {
 	}
 }
 
-func TestSyncPanelShowsTheLogAndReportsAMissingCLI(t *testing.T) {
+func TestLogAndAMissingCLI(t *testing.T) {
 	f := uitest.New(t)
 	for k, v := range map[string]string{"llm.provider": "openai", "llm.model": "fake"} {
 		if _, err := f.Svc.SetConfig(k, v); err != nil {
@@ -142,13 +243,11 @@ func TestSyncPanelShowsTheLogAndReportsAMissingCLI(t *testing.T) {
 	appendLog(t, f, `{"ts":"2026-12-16T10:00:00+08:00","level":"error","mode":"background","project":"beta","kind":"content_rejection","detail":"policy"}`)
 	f.Model.Reload()
 	tt := mount(t, f)
-	if !tt.HasText("内容审核拒绝") {
-		t.Fatalf("sync.log entries are listed: %q", tt.Texts())
-	}
+	f.Model.Navigate(model.Target{Page: model.PageOrganize, View: "log"})
+	waitFor(t, tt, "内容审核拒绝")
+	uitest.Settle(tt)
 	clickOK(t, tt, "立即整理")
-	for i := 0; i < 20 && !tt.HasText("整理没有完成"); i++ {
-		uitest.Settle(tt)
-	}
+	waitFor(t, tt, "整理没有完成")
 	if !tt.HasText("整理没有完成") || f.Model.SyncBusy.Peek() != "" {
 		t.Fatalf("a failed run is reported and the button frees up: %q", tt.Texts())
 	}
@@ -184,10 +283,10 @@ func TestApplyingUsesTheReportTheProposalWasMadeFor(t *testing.T) {
 	}
 	f.Model.Reload()
 	tt := mount(t, f)
-	clickOK(t, tt, "生成瘦身提案")
-	for i := 0; i < 20 && !tt.HasText("合并 1 组"); i++ {
-		uitest.Settle(tt)
-	}
+	f.Model.Navigate(model.Target{Page: model.PageOrganize, View: "slim", Project: f.Beta.Key})
+	uitest.Settle(tt)
+	clickOK(t, tt, "生成提案")
+	waitFor(t, tt, "合并 1 · 退役 0")
 	// While the proposal is under review, a background write drops the pair from the live report.
 	if _, err := f.Svc.ForgetFact(planned[1]); err != nil {
 		t.Fatal(err)

@@ -24,7 +24,7 @@ var tabIcons = []string{"Bot", "Plug", "Hourglass", "Activity"}
 var (
 	tabItem = s.Of(kit.Line, s.Justify(s.Start), s.Gap(10), s.Height(34), s.Padding(0, 10), s.Radius(theme.RadiusMD), s.TextColor(theme.InkSoft),
 		s.Cursor(s.CursorPointer), s.Hover(s.Background(theme.Hover), s.TextColor(theme.Ink)))
-	tabOn = s.Of(s.Background(theme.Selected), s.TextColor(theme.Ink), s.FontWeight(s.Semibold), s.Hover(s.Background(theme.Selected)))
+	tabOn = s.Of(s.Background(theme.Selected), s.TextColor(theme.OnSelected), s.FontWeight(s.Semibold), s.Hover(s.Background(theme.Selected), s.TextColor(theme.OnSelected)))
 	pane  = s.Of(kit.Fill, s.Padding(8, 28, 28, 28), s.Gap(18))
 	inner = s.Of(s.Width(s.Fill), s.MaxWidth(820), s.Gap(18))
 )

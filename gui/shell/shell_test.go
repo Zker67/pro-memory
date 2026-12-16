@@ -13,9 +13,9 @@ import (
 func TestShellSwitchesPagesThemesAndPalette(t *testing.T) {
 	f := uitest.New(t)
 	m := f.Model
-	tt := ui.NewTester(func() { View(m) }, 1160, 760)
+	tt := ui.NewTester(func() { View(m) }, 1440, 860)
 	tt.Advance(100 * time.Millisecond)
-	for _, want := range []string{"Pro Memory", "记忆", "体检与整理", "项目", "设置", "全局档案", "alpha", "beta"} {
+	for _, want := range []string{"Pro Memory", "记忆", "整理", "项目", "搜索或跳转", "设置", "全局档案", "alpha", "beta"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing %q in %q", want, tt.Texts())
 		}
@@ -47,15 +47,15 @@ func TestShellSwitchesPagesThemesAndPalette(t *testing.T) {
 	tt.Advance(50 * time.Millisecond)
 	tt.Key(ui.Cmd, ui.KeyK)
 	tt.Advance(200 * time.Millisecond)
-	if !tt.HasText("打开设置") || !tt.HasText("前往项目") {
+	if !tt.HasText("立即整理") || !tt.HasText("召回预演") {
 		t.Fatalf("palette shows commands: %q", tt.Texts())
 	}
 	tt.Type("beta")
 	tt.Advance(50 * time.Millisecond)
 	tt.Key(0, ui.KeyEnter)
 	tt.Advance(200 * time.Millisecond)
-	if m.Scope.Peek() != f.Beta.Key || m.Page.Peek() != model.PageMemories {
-		t.Fatalf("palette opens a project: scope=%s page=%d", m.Scope.Peek(), m.Page.Peek())
+	if m.Nav.Peek().Item != f.Beta.Key || m.Page.Peek() != model.PageProjects {
+		t.Fatalf("palette opens a project: nav=%+v page=%d", m.Nav.Peek(), m.Page.Peek())
 	}
 	clickFoot := func(label string, open *ui.Signal[bool], want string) {
 		t.Helper()
@@ -87,10 +87,10 @@ func TestShellSwitchesPagesThemesAndPalette(t *testing.T) {
 		tt.Key(0, ui.KeyEscape)
 		tt.Advance(200 * time.Millisecond)
 	}
-	tt.Resize(920, 600)
+	tt.Resize(1100, 720)
 	tt.Advance(100 * time.Millisecond)
-	if r, ok := tt.Find("体检与整理"); !ok || r.W > 60 {
-		t.Fatalf("the rail narrows to icons at the minimum width: %+v %v", r, ok)
+	if !tt.HasText("目录") {
+		t.Fatalf("narrow windows fold the navigation into a drawer: %q", tt.Texts())
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("signals read once in views: %v", u)

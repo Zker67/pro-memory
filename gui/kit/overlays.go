@@ -9,6 +9,10 @@ import (
 	"github.com/Zker67/pro-memory/gui/theme"
 )
 
+// PopoverPanel is the look of a popover's panel.
+var PopoverPanel = s.Of(s.Background(theme.Paper), s.BorderWidth(1), s.BorderColor(theme.Line), s.Radius(theme.RadiusLG),
+	s.Overflow(s.Clip), s.Shadow(s.BoxShadow{Y: 12, Blur: 36, Spread: -10, Color: theme.Shadow}))
+
 var (
 	raised = s.Of(s.Background(theme.Paper), s.TextColor(theme.Ink), s.BorderWidth(1), s.BorderColor(theme.Line),
 		s.Shadow(s.BoxShadow{Y: 12, Blur: 36, Spread: -10, Color: theme.Shadow}))

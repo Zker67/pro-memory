@@ -31,6 +31,22 @@
 | `<think>` 剥离与括号配平 JSON 解析 | 确定性剥离前置 `<think>` 块 + 字符串状态机括号配平提取首个合法 JSON 对象 | `apps/server/src/extraction/llmJson.ts`（`scanFirstJsonObject`、`extractLlmJsonObject`）<br>`apps/server/src/models/compatibilityCache.ts`（`LEADING_THINK_BLOCK_RE`、`isReasoningUnsupportedError`） | **直接移植算法（Phase 4）**：新增 `internal/llm/json_extract.go` 并在 `internal/llm/client.go` 补单次参数兼容降级 |
 | 出站查询剥离密钥（不插占位符） | 查询发往外部模型前，在 32KB 窗口内剥离密钥为空格而非 `[REDACTED]`，避免占位词污染语义匹配 | `apps/server/src/credential/secretScrubber.ts`（`prepareEmbeddingQuery`、`mergeRedactSpans`、`applyRedactSpans`） | **直接移植思路（Phase 4）**：在 `internal/redact/redact.go` 新增 `StripSecretsForQuery`，接入 `internal/recall/jev.go` 出站链路 |
 
+## 界面结构参考（2026-12-16 追加）
+
+第一轮只借鉴了后端机制。用户对照 Kioku 的界面后决定，桌面工作台的布局和信息结构也系统地向它学习，见计划 [2026-12-16 桌面工作台按 Kioku 布局重构](../../../plans/2026-12-16-kioku-style-workbench/00-overview.md)。**落地状态**：2026-12-16 下表各项已在代码中实现（待用户视觉验收），实际做法和计划不一样的地方见该计划的 [实施报告](../../../plans/2026-12-16-kioku-style-workbench/09-implementation-report.md) §3。只学结构和视觉令牌，不搬 Vue 代码（技术栈不同）。下表路径都相对上游 `apps/web/src/`。
+
+| 主题 | 上游路径 | 采纳方式 |
+| --- | --- | --- |
+| 外壳：顶栏页签、待处理数、后台任务、随手记 `⌘J`、搜索 `⌘K` | `layouts/ConsoleLayout.vue:407-704`、`components/BackgroundTasksIndicator.vue`、`routes.ts:112-160` | 采纳页签、待处理数、后台任务；**不采纳**随手记，搜索仍是原来顶栏居中的「搜索或跳转」；设置与使用说明仍放在左下角弹窗 |
+| 三栏骨架和分级收窄（216 / clamp(304,24vw,356) / 1fr；`<1280` 左栏改抽屉） | `components/WorkbenchShell.vue`、`assets/css/layout.css:9-27, 381-406` | 采纳，另外加上可拖动宽度并记住 |
+| 左栏树（全部 / 常驻 / 按需 / 回收站 + 项目 + 预算底部条） | `components/MemoryIndexRail.vue` | 按概念映射采纳（计划 00 §4） |
+| 筛选栏、meta 行、筛选 pill、列表行、批量条 | `components/ui/ListFilterBar.vue`、`MemoryList.vue`、`MemoryListRow.vue`、`MemoryFilterPopover.vue`、`memorySort.ts` | 采纳；不用左缘条纹，选中态去掉左竖线 |
+| 详情：状态 chip、元信息、小节目录、原位编辑、SaveBar、历史弹窗 | `MemoryEditor.vue`、`MemoryReadMeta.vue`、`MemoryCompactToc.vue`、`MemoryHistoryDrawer.vue` | 采纳；事实的历史改用取代链 |
+| 整理审校台：风险分组、决定栏、`A` / `E` / `D` | `pages/InboxPage.vue`、`OrganizeIndexRail.vue`、`DreamSuggestionCard.vue`、`HygieneSweepDrawer.vue` | 采纳，作用对象换成体检发现和瘦身提案 |
+| 纸墨令牌：零圆角、无阴影、1px 结构线、整行反色选中 | `assets/css/main.css:8-197`、`theme.ts:178-217`、`primitives.css`、`surfaces.css` | 实施后**撤回**（2026-12-16 用户验收）：只学布局，配色、圆角、阴影与选中态沿用 pro-memory 原有的纸墨色板 |
+
+上面这些调整了下面第 3 条「不采纳 Web 审校台」的范围：不采纳的是「把人工审校作为写入记忆的必经关口」；审校台的**界面结构**用于本地整理页。
+
 ## 明确不采纳的部分
 
 1. **C/S 服务端 + PostgreSQL/pgvector + pg-boss 后台队列**：违背 `pro-memory` Go 单二进制、零常驻、`<150ms` 本地 Hook 与 `.pro-memory/` Git 跨机的核心定位。

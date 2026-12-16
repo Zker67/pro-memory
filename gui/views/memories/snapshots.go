@@ -11,8 +11,10 @@ import (
 	"github.com/Zker67/pro-memory/gui/theme"
 )
 
-var snapRow = s.Of(s.Gap(2), s.Padding(8, 10), s.Radius(theme.RadiusMD), s.Width(s.Fill), s.Cursor(s.CursorPointer),
+var snapRow = s.Of(s.Gap(2), s.Padding(8, 10), s.Width(s.Fill), s.Cursor(s.CursorPointer), s.BorderWidth(0, 0, 1, 0), s.BorderColor(theme.LineMuted),
 	s.Hover(s.Background(theme.Hover)))
+
+var snapOn = s.Of(s.Background(theme.Selected), s.TextColor(theme.OnSelected), s.Hover(s.Background(theme.Selected)))
 
 // snapshotsDialog lists the rolling snapshots of the note and diffs the one chosen against the note
 // on disk; restoring snapshots the current version first.
@@ -22,7 +24,7 @@ func snapshotsDialog(p *notesPane, c *ui.Context) {
 	kit.Dialog(p.snapOpen, kit.DialogOptions{
 		Title:       "快照历史",
 		Description: "每次保存、还原或后台整理改写笔记前都会留一份快照，最多保留最近 5 份。",
-		Width:       1000, Height: 640, Dismissable: true,
+		Width:       1240, Height: 720, Dismissable: true,
 		Body: func() {
 			key := m.Scope.Peek()
 			snaps, err := m.Svc.Snapshots(key)
@@ -50,13 +52,13 @@ func snapshotsDialog(p *notesPane, c *ui.Context) {
 				return d
 			}
 			ui.Row().Style(kit.Fill, s.Align(s.Stretch), s.Gap(14)).Children(func() {
-				ui.ScrollView().Style(s.Width(220), s.NoShrink(true), s.Gap(2)).Children(func() {
+				ui.ScrollView().Style(s.Width(300), s.NoShrink(true), s.Gap(0), s.BorderWidth(0, 1, 0, 0), s.BorderColor(theme.Line)).Children(func() {
 					for _, sn := range snaps {
 						ui.ButtonBase().Label(sn.TakenAt.Format("2006-01-02 15:04:05")).FocusRing(false).
-							Style(snapRow, s.When(func() bool { return chosen.Get() == sn.Name }, s.Background(theme.Selected), s.Hover(s.Background(theme.Selected)))).
+							Style(snapRow, s.When(func() bool { return chosen.Get() == sn.Name }, snapOn)).
 							OnClick(func() { chosen.Set(sn.Name) }).Children(func() {
 							ui.Text(sn.TakenAt.Format("01-02 15:04:05")).Style(s.FontSize(theme.TextMD), s.FontWeight(s.Medium), s.FontFeatures("tnum"))
-							ui.Text(fmt.Sprintf("%s · %d 字节", kit.Ago(sn.TakenAt), sn.Size)).Style(kit.Faint)
+							ui.Text(fmt.Sprintf("%s · %d 字节", kit.Ago(sn.TakenAt), sn.Size)).Style(s.FontSize(theme.TextSM), kit.OnRow(func() bool { return chosen.Get() == sn.Name }, theme.InkFaint, theme.OnSelectedMuted))
 						})
 					}
 				})
