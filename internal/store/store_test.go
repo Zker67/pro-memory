@@ -463,3 +463,31 @@ func TestAtomicPromptAndSpawnWindowGates(t *testing.T) {
 		t.Fatalf("expected claim after 15s window to succeed, got claimed=%v err=%v", claimed, err)
 	}
 }
+
+func TestDataVersionMovesOnAnotherConnectionsCommit(t *testing.T) {
+	home := t.TempDir()
+	db := filepath.Join(home, "state.db")
+	gui, err := Open(home, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gui.Close()
+	cli, err := Open(home, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	before, err := gui.DataVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := gui.DataVersion(); again != before {
+		t.Fatalf("data_version is stable without writes: %d then %d", before, again)
+	}
+	if _, err := cli.AddFact(Fact{Scope: ScopeGlobal, Category: "fact", Content: "written by another process"}); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := gui.DataVersion(); after == before {
+		t.Fatal("a commit on another connection moves data_version")
+	}
+}

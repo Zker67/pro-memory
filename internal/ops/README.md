@@ -1,0 +1,10 @@
+# internal/ops
+
+CLI 子命令和图形界面门面（`pkg/app`）共用的操作。代码原先写在 `cmd/pro-memory/` 的命令函数里，原样搬到这里，CLI 改为调用这些函数，行为和输出不变。
+
+| 文件 | 作用 |
+| --- | --- |
+| `facts.go` | `AddFact`（写入手动记忆并刷新对应笔记）、`Forget`（打删除墓碑）、`Verify`（复核并续期过期计划）、`ExactSearch`（字面检索与分页） |
+| `projects.go` | `ResolveOrRegister`、`ApplyProjectEdit`（改角色 / 场域 / 状态 / 别名 / 简介 / 父项目，由 `store.UpsertProjectRecord` 落库）、`ScanProjects`（传 `nil` store 即干跑）、`BootstrapProject`、`RepoEnable` |
+
+调用方：`cmd/pro-memory/main.go`、`cmd/pro-memory/projects_cmd.go`、`pkg/app`。测试覆盖在 `cmd/pro-memory` 的命令测试和 `pkg/app/service_test.go`。

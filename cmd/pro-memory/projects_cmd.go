@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/Zker67/pro-memory/internal/config"
-	"github.com/Zker67/pro-memory/internal/llm"
+	"github.com/Zker67/pro-memory/internal/ops"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
 )
@@ -90,13 +90,6 @@ func cmdProjectsSet(homeDir string, args []string) error {
 	if err := fs.Parse(reorderFlagsBeforePositional(args, nil)); err != nil {
 		return err
 	}
-	if *role != "" && !project.IsValidRole(*role) {
-		return fmt.Errorf("invalid --role %q (expected project|hub|reference)", *role)
-	}
-	if *status != "" && !project.IsValidStatus(*status) {
-		return fmt.Errorf("invalid --status %q (expected active|archived)", *status)
-	}
-
 	target := strings.TrimSpace(fs.Arg(0))
 	if target == "" {
 		cwd, _ := os.Getwd()
@@ -109,60 +102,22 @@ func cmdProjectsSet(homeDir string, args []string) error {
 	}
 	defer st.Close()
 
-	rec, err := st.ResolveRegisteredProject(target)
+	rec, err := ops.ResolveOrRegister(st, target)
 	if err != nil {
-		// Register path on the fly if target is a valid directory path.
-		info, statErr := os.Stat(target)
-		if statErr != nil || !info.IsDir() {
-			return fmt.Errorf("project %q not found in registry and is not an existing directory", target)
+		return err
+	}
+	// An empty flag keeps the current value.
+	set := func(v *string) *string {
+		if *v == "" {
+			return nil
 		}
-		id := project.Resolve(target)
-		hints := project.Inspect(id.Root)
-		rec = store.ProjectRecord{
-			Key:     id.Key,
-			Name:    id.Name,
-			Root:    id.Root,
-			Role:    project.RoleProject,
-			Aliases: project.NormalizeAliases(hints.Aliases...),
-			Summary: hints.Summary,
-			Status:  project.StatusActive,
-		}
+		return v
 	}
-
-	if *role != "" {
-		rec.Role = project.NormalizeRole(*role)
+	edit := ops.ProjectEdit{
+		Role: set(role), Aliases: set(aliases), AddAlias: set(addAlias), Summary: set(summary),
+		Status: set(status), Realm: set(realm), Parent: set(parent),
 	}
-	if *aliases != "" {
-		rec.Aliases = project.NormalizeAliases(*aliases)
-	}
-	if *addAlias != "" {
-		rec.Aliases = project.NormalizeAliases(rec.Aliases, *addAlias)
-	}
-	if *summary != "" {
-		rec.Summary = strings.TrimSpace(*summary)
-	}
-	if *status != "" {
-		rec.Status = project.NormalizeStatus(*status)
-	}
-	if *realm != "" {
-		if strings.EqualFold(strings.TrimSpace(*realm), "none") {
-			rec.Realm = ""
-		} else if rec.Realm = store.NormalizeRealm(*realm); rec.Realm == "" {
-			return fmt.Errorf("invalid --realm %q (expected letters, digits, '-' or '_')", *realm)
-		}
-	}
-	if *parent != "" {
-		if strings.EqualFold(strings.TrimSpace(*parent), "none") {
-			rec.ParentKey = ""
-		} else if pRec, pErr := st.ResolveRegisteredProject(*parent); pErr == nil {
-			rec.ParentKey = pRec.Key
-		} else {
-			pID := project.Resolve(*parent)
-			rec.ParentKey = pID.Key
-		}
-	}
-
-	saved, err := st.UpsertProjectRecord(rec)
+	saved, err := ops.ApplyProjectEdit(st, rec, edit)
 	if err != nil {
 		return err
 	}
@@ -180,143 +135,26 @@ func cmdProjectsScan(homeDir string, args []string) error {
 	if err := fs.Parse(reorderFlagsBeforePositional(args, map[string]bool{"mark-hub": true, "dry-run": true})); err != nil {
 		return err
 	}
-	if *role != project.RoleProject && *role != project.RoleReference {
-		return fmt.Errorf("invalid --role %q for scan (expected project|reference)", *role)
-	}
-	realm := store.NormalizeRealm(*realmFlag)
-	if strings.TrimSpace(*realmFlag) != "" && realm == "" {
-		return fmt.Errorf("invalid --realm %q (expected letters, digits, '-' or '_')", *realmFlag)
-	}
-
 	target := strings.TrimSpace(fs.Arg(0))
 	if target == "" {
 		cwd, _ := os.Getwd()
 		target = cwd
 	}
-	discovered, err := project.ScanSubprojects(target, project.ScanOptions{
-		Role:     *role,
-		MaxDepth: *depth,
-	})
-	if err != nil {
-		return err
-	}
-
-	hubID := project.Resolve(target)
-	type scanReportItem struct {
-		Key     string   `json:"project_key"`
-		Name    string   `json:"name"`
-		Root    string   `json:"root"`
-		Role    string   `json:"role"`
-		Summary string   `json:"summary,omitempty"`
-		Aliases []string `json:"aliases,omitempty"`
-		Sources []string `json:"sources,omitempty"`
-	}
-
-	var report []scanReportItem
+	req := ops.ScanRequest{Root: target, Role: *role, Depth: *depth, MarkHub: *markHub, Realm: *realmFlag, DryRun: *dryRun}
+	var st *store.Store
 	if !*dryRun {
-		st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+		opened, err := store.Open(homeDir, config.StateDBPath(homeDir))
 		if err != nil {
 			return err
 		}
-		defer st.Close()
-
-		parentKey := ""
-		if *markHub {
-			hubHints := project.Inspect(hubID.Root)
-			existingHub, gErr := st.GetProjectByKey(hubID.Key)
-			hubSummary := hubHints.Summary
-			hubAliases := project.NormalizeAliases(hubHints.Aliases...)
-			hubRealm := realm
-			if gErr == nil {
-				if existingHub.Summary != "" {
-					hubSummary = existingHub.Summary
-				}
-				hubAliases = project.NormalizeAliases(existingHub.Aliases, hubAliases)
-				if hubRealm == "" {
-					hubRealm = existingHub.Realm
-				}
-			}
-			savedHub, err := st.UpsertProjectRecord(store.ProjectRecord{
-				Key:     hubID.Key,
-				Name:    hubID.Name,
-				Root:    hubID.Root,
-				Role:    project.RoleHub,
-				Aliases: hubAliases,
-				Summary: hubSummary,
-				Status:  project.StatusActive,
-				Realm:   hubRealm,
-			})
-			if err != nil {
-				return err
-			}
-			parentKey = savedHub.Key
-		} else if existingHub, gErr := st.GetProjectByKey(hubID.Key); gErr == nil && existingHub.Role == project.RoleHub {
-			parentKey = existingHub.Key
-		}
-
-		for _, item := range discovered {
-			existing, gErr := st.GetProjectByKey(item.Identity.Key)
-			rec := store.ProjectRecord{
-				Key:       item.Identity.Key,
-				Name:      item.Identity.Name,
-				Root:      item.Identity.Root,
-				Role:      item.Role,
-				Aliases:   project.NormalizeAliases(item.Hints.Aliases...),
-				Summary:   item.Hints.Summary,
-				ParentKey: parentKey,
-				Status:    project.StatusActive,
-				Realm:     realm,
-			}
-			if gErr == nil {
-				// Preserve user-curated summary/aliases/status/realm on re-scan; only fill blanks.
-				rec.Status = existing.Status
-				if rec.Realm == "" {
-					rec.Realm = existing.Realm
-				}
-				if existing.Summary != "" {
-					rec.Summary = existing.Summary
-				}
-				rec.Aliases = project.NormalizeAliases(existing.Aliases, rec.Aliases)
-				if existing.ParentKey != "" && parentKey == "" {
-					rec.ParentKey = existing.ParentKey
-				}
-			}
-			saved, err := st.UpsertProjectRecord(rec)
-			if err != nil {
-				return err
-			}
-			report = append(report, scanReportItem{
-				Key:     saved.Key,
-				Name:    saved.Name,
-				Root:    saved.Root,
-				Role:    saved.Role,
-				Summary: saved.Summary,
-				Aliases: item.Hints.Aliases,
-				Sources: item.Hints.Sources,
-			})
-		}
-	} else {
-		for _, item := range discovered {
-			report = append(report, scanReportItem{
-				Key:     item.Identity.Key,
-				Name:    item.Identity.Name,
-				Root:    item.Identity.Root,
-				Role:    item.Role,
-				Summary: item.Hints.Summary,
-				Aliases: item.Hints.Aliases,
-				Sources: item.Hints.Sources,
-			})
-		}
+		defer opened.Close()
+		st = opened
 	}
-
-	printJSON(map[string]any{
-		"dry_run":    *dryRun,
-		"scanned":    hubID.Root,
-		"mark_hub":   *markHub,
-		"role":       *role,
-		"count":      len(report),
-		"discovered": report,
-	})
+	report, err := ops.ScanProjects(st, req)
+	if err != nil {
+		return err
+	}
+	printJSON(report)
 	return nil
 }
 
@@ -337,43 +175,17 @@ func cmdProjectsBootstrap(homeDir string, cfg config.Config, args []string) erro
 		return errors.New("usage: pro-memory projects bootstrap [dir] [--no-llm] [--dry-run]")
 	}
 
-	proj := project.Resolve(target)
-	hints := project.Inspect(proj.Root)
-
 	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
-	if !*dryRun {
-		if err := st.UpsertProject(proj); err != nil {
-			return err
-		}
-		if hints.Summary != "" || len(hints.Aliases) > 0 {
-			_ = st.UpdateProjectProfile(proj.Key, hints.Summary, project.NormalizeAliases(hints.Aliases...))
-		}
+	report, err := ops.BootstrapProject(context.Background(), st, cfg, target, *noLLM, *dryRun)
+	if err != nil {
+		return err
 	}
-
-	cons := llm.NewConsolidator(cfg, st)
-	mode := "deterministic"
-	var sum llm.ApplySummary
-	if !*noLLM && cons.ClientReady() == nil && (hints.ContextSnippet != "" || hints.Summary != "") {
-		mode = "llm"
-		_, s, err := cons.BootstrapProjectFromDocs(context.Background(), proj, *dryRun)
-		if err != nil {
-			return fmt.Errorf("bootstrap project via LLM: %w", err)
-		}
-		sum = s
-	}
-
-	printJSON(map[string]any{
-		"dry_run": *dryRun,
-		"mode":    mode,
-		"project": proj,
-		"hints":   hints,
-		"summary": sum,
-	})
+	printJSON(report)
 	return nil
 }
 

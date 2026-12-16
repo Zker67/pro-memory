@@ -46,7 +46,16 @@ pro-memory/
 │   ├── hook/
 │   │   ├── runtime.go            # 毫秒级 Hook 执行器（硬超时熔断、四宿主协议适配、空闲防抖触发与 SessionStart 补扫）
 │   │   └── installer.go          # Claude Code / Codex / Antigravity / Gemini CLI hooks 安装与卸载（自动备份）
+│   ├── ops/                      # CLI 与 pkg/app 共用的操作（新增/遗忘/复核/精确检索、项目编辑/扫描/画像/随行），见目录内 README.md
 │   └── doctor/doctor.go          # 脱敏健康检查
+├── pkg/app/                      # 给 gui/ 用的引擎门面（笔记冲突检测与快照、事实、体检整理、项目、设置与 Hook 预览），见目录内 README.md
+├── gui/                          # 独立 Go 子模块：MyGo 原生 ui 桌面工作台（零 WebView / Node），见目录内 README.md
+│   ├── main.go                   # 单实例、建窗口
+│   ├── shell/                    # 标题栏、侧栏、命令面板、快捷键
+│   ├── model/                    # 全局状态、磁盘指纹轮询、界面偏好
+│   ├── views/                    # 记忆 / 体检与整理 / 项目 三个页面 + 设置、使用说明弹窗
+│   ├── kit/ theme/ icons/        # 共用控件、纸墨双主题、Lucide 图标
+│   └── uitest/                   # 页面测试夹具（临时数据目录）
 ├── skills/pro-memory/SKILL.md    # 随仓分发的显式交互 Skill
 └── install/
     ├── install.ps1               # Windows 编译安装脚本

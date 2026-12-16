@@ -17,6 +17,7 @@ import (
 	"github.com/Zker67/pro-memory/internal/doctor"
 	"github.com/Zker67/pro-memory/internal/hook"
 	"github.com/Zker67/pro-memory/internal/llm"
+	"github.com/Zker67/pro-memory/internal/ops"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/recall"
 	"github.com/Zker67/pro-memory/internal/store"
@@ -305,35 +306,17 @@ func cmdAdd(homeDir string, cfg config.Config, args []string) error {
 	}
 	defer st.Close()
 
-	scope := store.ScopeProject
 	var proj project.Identity
-	if *isGlobal {
-		scope = store.ScopeGlobal
-	} else {
+	if !*isGlobal {
 		cwd := *projDir
 		if cwd == "" {
 			cwd, _ = os.Getwd()
 		}
 		proj = project.Resolve(cwd)
-		if err := st.UpsertProject(proj); err != nil {
-			return err
-		}
 	}
 
-	added, err := st.AddFact(store.Fact{
-		Scope:      scope,
-		ProjectKey: proj.Key,
-		Category:   *category,
-		Content:    content,
-		Tags:       *tags,
-		Source:     store.SourceManual,
-		Confidence: 1.0,
-		ExpiresAt:  store.PlannedExpiry(*category, cfg.Sync.PlannedTTLDays, time.Now().Unix()),
-	})
+	added, err := ops.AddFact(st, cfg, proj, *category, *tags, content)
 	if err != nil {
-		return err
-	}
-	if err := st.SyncMarkdownFromFacts(proj, cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines); err != nil {
 		return err
 	}
 	if *asJSON {
@@ -360,27 +343,12 @@ func cmdForget(homeDir string, cfg config.Config, args []string) error {
 	}
 	defer st.Close()
 
-	forgotten, err := st.ForgetMatchingFacts(fs.Arg(0))
+	forgotten, err := ops.Forget(st, cfg, fs.Arg(0))
 	if err != nil {
 		return err
 	}
 	if len(forgotten) == 0 {
 		return fmt.Errorf("no active memory matching %q", fs.Arg(0))
-	}
-	// A prefix may match facts of any project: refresh each fact's own notes/repo export, not the CWD project's.
-	refreshed := make(map[string]bool)
-	for _, f := range forgotten {
-		if f.Scope != store.ScopeProject || f.ProjectKey == "" || refreshed[f.ProjectKey] {
-			continue
-		}
-		refreshed[f.ProjectKey] = true
-		if rec, err := st.GetProjectByKey(f.ProjectKey); err == nil {
-			_ = st.SyncMarkdownFromFacts(rec.Identity(), cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines)
-		}
-	}
-	if len(refreshed) == 0 {
-		// Only global facts were forgotten: refresh the global profile alone.
-		_ = st.SyncMarkdownFromFacts(project.Identity{}, cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines)
 	}
 	fmt.Printf("Marked %d memory entry as deleted.\n", len(forgotten))
 	return nil
@@ -404,23 +372,12 @@ func cmdVerify(homeDir string, cfg config.Config, args []string) error {
 	}
 	defer st.Close()
 
-	verified, err := st.VerifyFact(fs.Arg(0), *extendDays)
+	verified, err := ops.Verify(st, cfg, fs.Arg(0), *extendDays)
 	if err != nil {
 		return err
 	}
 	if len(verified) == 0 {
 		return fmt.Errorf("no active memory matching %q", fs.Arg(0))
-	}
-	// A prefix may match facts of any project: refresh each fact's own repo export, not the CWD project's.
-	exported := make(map[string]bool)
-	for _, f := range verified {
-		if f.Scope != store.ScopeProject || f.ProjectKey == "" || exported[f.ProjectKey] {
-			continue
-		}
-		exported[f.ProjectKey] = true
-		if rec, err := st.GetProjectByKey(f.ProjectKey); err == nil && store.IsRepoSynced(rec.Identity()) {
-			_, _ = st.ExportProjectToRepo(rec.Identity(), cfg.Limits.ProjectNotesMaxLines)
-		}
 	}
 	for _, f := range verified {
 		if f.ExpiresAt > 0 {
@@ -556,30 +513,7 @@ func flagWasSet(fs *flag.FlagSet, name string) bool {
 }
 
 func runExactSearch(st *store.Store, cfg config.Config, proj project.Identity, query string, limit, offset int, allProjects, asJSON bool) error {
-	opts := store.ExactSearchOptions{Query: query, IncludeGlobal: true, Limit: limit, Offset: offset}
-	if allProjects {
-		if !cfg.Recall.EnforceRealm {
-			opts.AllProjects = true
-		} else {
-			curRealm := ""
-			if rec, err := st.GetProjectByKey(proj.Key); err == nil {
-				curRealm = rec.Realm
-			}
-			records, err := st.ListProjectRecords("", "all")
-			if err != nil {
-				return err
-			}
-			opts.ProjectKeys = append(opts.ProjectKeys, proj.Key)
-			for _, rec := range records {
-				if store.AllowsCrossProjectRealm(curRealm, rec.Realm) {
-					opts.ProjectKeys = append(opts.ProjectKeys, rec.Key)
-				}
-			}
-		}
-	} else {
-		opts.ProjectKeys = []string{proj.Key}
-	}
-	res, err := st.ExactSearch(context.Background(), opts)
+	res, err := ops.ExactSearch(context.Background(), st, cfg, proj.Key, query, limit, offset, allProjects)
 	if err != nil {
 		return err
 	}
@@ -779,15 +713,7 @@ func cmdRepo(homeDir string, cfg config.Config, args []string) error {
 
 	case "enable":
 		// Pull first if .pro-memory/ already exists from another machine, then export.
-		if store.IsRepoSynced(proj) {
-			res, err := st.SyncRepoBidirectional(proj, cfg.Limits.ProjectNotesMaxLines)
-			if err != nil {
-				return err
-			}
-			printJSON(res)
-			return nil
-		}
-		res, err := st.ExportProjectToRepo(proj, cfg.Limits.ProjectNotesMaxLines)
+		res, err := ops.RepoEnable(st, cfg, proj)
 		if err != nil {
 			return err
 		}

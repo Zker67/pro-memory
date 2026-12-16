@@ -75,6 +75,47 @@ func SnapshotFile(homeDir, label, srcPath string, maxKeep int) error {
 	return nil
 }
 
+// SnapshotInfo is one rolling snapshot kept by SnapshotFile.
+type SnapshotInfo struct {
+	Name    string    `json:"name"`
+	Path    string    `json:"path"`
+	Size    int64     `json:"size"`
+	TakenAt time.Time `json:"taken_at"`
+}
+
+// ListSnapshots returns the snapshots SnapshotFile kept for label, newest first.
+func ListSnapshots(homeDir, label string) ([]SnapshotInfo, error) {
+	dir := SnapshotsDir(homeDir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	prefix := sanitizeSnapshotLabel(label) + "-"
+	var out []SnapshotInfo
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".md") {
+			continue
+		}
+		stamp := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".md")
+		// The label of another project may extend this one ("project-a" and "project-a-b"): only a bare timestamp belongs here.
+		taken, err := time.ParseInLocation("20060102-150405.000000000", stamp, time.Local)
+		if err != nil {
+			continue
+		}
+		info := SnapshotInfo{Name: name, Path: filepath.Join(dir, name), TakenAt: taken}
+		if fi, err := e.Info(); err == nil {
+			info.Size = fi.Size()
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name > out[j].Name })
+	return out, nil
+}
+
 func sanitizeSnapshotLabel(label string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(strings.TrimSpace(label)) {
@@ -111,24 +152,9 @@ func WriteBoundedMarkdown(path, content string, maxLines int) (int, error) {
 // WriteBoundedMarkdownWithBytes enforces both a line cap and a UTF-8 byte budget so static session headers
 // stay compact even when individual bullets are verbose.
 func WriteBoundedMarkdownWithBytes(path, content string, maxLines, maxBytes int) (int, error) {
-	if maxLines <= 0 {
-		maxLines = config.DefaultProjectMaxLines
-	}
-	if maxBytes <= 0 {
-		maxBytes = config.DefaultProjectMaxBytes
-	}
-	clean := redact.Sanitize(content)
-	lines := normalizeLines(clean)
-	if len(lines) > maxLines {
-		lines = lines[:maxLines]
-	}
-	lines = trimLinesToByteBudget(lines, maxBytes)
+	final, n := BoundMarkdown(content, maxLines, maxBytes)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return 0, fmt.Errorf("create markdown dir: %w", err)
-	}
-	final := ""
-	if len(lines) > 0 {
-		final = strings.Join(lines, "\n") + "\n"
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(final), 0o600); err != nil {
@@ -138,7 +164,37 @@ func WriteBoundedMarkdownWithBytes(path, content string, maxLines, maxBytes int)
 		_ = os.Remove(tmp)
 		return 0, fmt.Errorf("commit markdown %s: %w", path, err)
 	}
-	return len(lines), nil
+	return n, nil
+}
+
+// BoundMarkdown returns exactly what WriteBoundedMarkdownWithBytes writes for content (sanitized, blank
+// runs collapsed, capped at maxLines and maxBytes) and its line count, without writing anything.
+func BoundMarkdown(content string, maxLines, maxBytes int) (string, int) {
+	if maxLines <= 0 {
+		maxLines = config.DefaultProjectMaxLines
+	}
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultProjectMaxBytes
+	}
+	lines := normalizeLines(redact.Sanitize(content))
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+	}
+	lines = trimLinesToByteBudget(lines, maxBytes)
+	if len(lines) == 0 {
+		return "", 0
+	}
+	return strings.Join(lines, "\n") + "\n", len(lines)
+}
+
+// MeasureMarkdown counts the lines and UTF-8 bytes content takes once normalized the way the bounded
+// writer normalizes it (sanitized, trailing spaces trimmed, blank runs collapsed), before any cap.
+func MeasureMarkdown(content string) (lines, bytes int) {
+	norm := normalizeLines(redact.Sanitize(content))
+	if len(norm) == 0 {
+		return 0, 0
+	}
+	return len(norm), len(strings.Join(norm, "\n")) + 1
 }
 
 func trimLinesToByteBudget(lines []string, maxBytes int) []string {

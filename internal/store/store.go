@@ -128,6 +128,15 @@ func Open(homeDir, dbPath string) (*Store, error) {
 	return s, nil
 }
 
+// DataVersion is SQLite's data_version of the store's connection: it changes whenever another
+// connection (another process, such as the CLI or a hook) commits to the database. The store keeps a
+// single connection, so successive values are comparable.
+func (s *Store) DataVersion() (int64, error) {
+	var v int64
+	err := s.db.QueryRow("PRAGMA data_version").Scan(&v)
+	return v, err
+}
+
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil

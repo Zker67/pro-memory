@@ -133,9 +133,18 @@ func Install(host, binPath string, dryRun bool) (string, error) {
 }
 
 func InstallAtHome(home, host, binPath string, dryRun bool) (string, error) {
+	p, root, err := planInstall(home, host, binPath)
+	if err != nil || dryRun {
+		return p, err
+	}
+	return p, saveJSONObjectWithBackup(p, root)
+}
+
+// planInstall returns the host config path and the config object with pro-memory hooks upserted.
+func planInstall(home, host, binPath string) (string, map[string]any, error) {
 	p, err := hostConfigPathForHome(home, host)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	cmdBin := quoteCommand(binPath)
 
@@ -147,14 +156,14 @@ func InstallAtHome(home, host, binPath string, dryRun bool) (string, error) {
 		if fileHasNonEmptyContent(legacyPath) {
 			root, err = loadJSONObject(legacyPath)
 			if err != nil {
-				return p, fmt.Errorf("read legacy factory hooks %s: %w", legacyPath, err)
+				return p, nil, fmt.Errorf("read legacy factory hooks %s: %w", legacyPath, err)
 			}
 		}
 	}
 	if root == nil {
 		root, err = loadJSONObject(p)
 		if err != nil {
-			return p, err
+			return p, nil, err
 		}
 	}
 
@@ -280,13 +289,9 @@ func InstallAtHome(home, host, binPath string, dryRun bool) (string, error) {
 		})
 
 	default:
-		return p, fmt.Errorf("unsupported host %q", host)
+		return p, nil, fmt.Errorf("unsupported host %q", host)
 	}
-
-	if dryRun {
-		return p, nil
-	}
-	return p, saveJSONObjectWithBackup(p, root)
+	return p, root, nil
 }
 
 func Uninstall(host string, dryRun bool) (string, error) {
@@ -298,16 +303,26 @@ func Uninstall(host string, dryRun bool) (string, error) {
 }
 
 func UninstallAtHome(home, host string, dryRun bool) (string, error) {
+	p, root, err := planUninstall(home, host)
+	if err != nil || dryRun || root == nil {
+		return p, err
+	}
+	return p, saveJSONObjectWithBackup(p, root)
+}
+
+// planUninstall returns the host config path and the config object without pro-memory hooks;
+// root is nil when the config file does not exist.
+func planUninstall(home, host string) (string, map[string]any, error) {
 	p, err := hostConfigPathForHome(home, host)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
-		return p, nil
+		return p, nil, nil
 	}
 	root, err := loadJSONObject(p)
 	if err != nil {
-		return p, err
+		return p, nil, err
 	}
 
 	switch host {
@@ -326,13 +341,56 @@ func UninstallAtHome(home, host string, dryRun bool) (string, error) {
 			removeProMemoryEntries(root)
 		}
 	default:
-		return p, fmt.Errorf("unsupported host %q", host)
+		return p, nil, fmt.Errorf("unsupported host %q", host)
 	}
+	return p, root, nil
+}
 
-	if dryRun {
-		return p, nil
+// Preview is a host config file before and after a pro-memory hook change. After is byte-identical to
+// what Install/Uninstall would write; both are "" for a file that does not exist.
+type Preview struct {
+	Host    string `json:"host"`
+	Path    string `json:"path"`
+	Before  string `json:"before"`
+	After   string `json:"after"`
+	Changed bool   `json:"changed"`
+}
+
+// PreviewInstallAtHome shows what InstallAtHome would write, without writing.
+func PreviewInstallAtHome(home, host, binPath string) (Preview, error) {
+	p, root, err := planInstall(home, host, binPath)
+	if err != nil {
+		return Preview{Host: host, Path: p}, err
 	}
-	return p, saveJSONObjectWithBackup(p, root)
+	return newPreview(host, p, root)
+}
+
+// PreviewUninstallAtHome shows what UninstallAtHome would write, without writing.
+func PreviewUninstallAtHome(home, host string) (Preview, error) {
+	p, root, err := planUninstall(home, host)
+	if err != nil {
+		return Preview{Host: host, Path: p}, err
+	}
+	return newPreview(host, p, root)
+}
+
+func newPreview(host, path string, root map[string]any) (Preview, error) {
+	pv := Preview{Host: host, Path: path}
+	if raw, err := os.ReadFile(path); err == nil {
+		pv.Before = string(raw)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return pv, err
+	}
+	pv.After = pv.Before
+	if root != nil {
+		data, err := encodeJSONObject(root)
+		if err != nil {
+			return pv, err
+		}
+		pv.After = string(data)
+	}
+	pv.Changed = pv.After != pv.Before
+	return pv, nil
 }
 
 func expectedEventsForHost(host string) []string {
@@ -530,11 +588,10 @@ func saveJSONObjectWithBackup(path string, obj map[string]any) error {
 		bak := fmt.Sprintf("%s.pro-memory-%s.bak", path, time.Now().Format("20060102-150405"))
 		_ = os.WriteFile(bak, orig, 0o600)
 	}
-	data, err := json.MarshalIndent(obj, "", "  ")
+	data, err := encodeJSONObject(obj)
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
@@ -544,6 +601,14 @@ func saveJSONObjectWithBackup(path string, obj map[string]any) error {
 		return err
 	}
 	return nil
+}
+
+func encodeJSONObject(obj map[string]any) ([]byte, error) {
+	data, err := json.MarshalIndent(obj, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
 }
 
 // quoteCommand normalizes Windows backslashes to forward slashes so hook commands execute
