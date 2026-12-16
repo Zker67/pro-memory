@@ -72,6 +72,12 @@ Windows（PowerShell）：
 .\install\install.ps1
 ```
 
+一条命令装好三样东西：
+
+- **命令行**：`pro-memory.exe` 装到 `~/.local/bin`。正在运行的旧版（后台整理、Hook）不影响替换，旧文件等进程退出后，下次安装时删掉。
+- **桌面版 Pro Memory**：装到 `%LOCALAPPDATA%\Programs\Pro Memory`，开始菜单里有快捷方式，再装会覆盖旧版。不要桌面版加 `-SkipGui`。
+- **Skill**：装到 `~/.codex/skills`。如果那里已经是指向共享 skill 库的链接，就跳过，到链接指向的地方更新；不要 skill 加 `-SkipSkill`。
+
 macOS / Linux：
 ```bash
 bash install/install.sh
@@ -166,8 +172,10 @@ pro-memory import-legacy /path/to/workspace --recursive --dry-run
 - **顶栏**：页签（整理页签显示待处理数）、居中的「搜索或跳转」（`Ctrl+K`，可搜记忆全文）、后台整理进度与取消。
 - **设置 / 使用说明**（每页左下角，`Ctrl+,` / `F1`）：模型与召回、密钥（只显示来源）、6 个宿主 Hook 先看 Diff 再写入、预算策略与健康诊断。
 
+`install\install.ps1` 会一起装好桌面版；只想本地打包看看时：
+
 ```bash
-go -C gui tool mygo build    # 产物：gui/build/windows-amd64/Pro Memory.exe
+go -C gui tool mygo build    # 产物：gui/build/windows-amd64/Pro Memory.exe 与安装包 pro-memory-setup-*.exe
 ```
 
 「立即整理」和 Hook 安装会调用 `pro-memory` CLI（exe 同目录或 `PATH` 上）。
