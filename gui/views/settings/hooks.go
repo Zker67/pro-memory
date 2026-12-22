@@ -2,6 +2,7 @@ package settings
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -59,6 +60,7 @@ func hooks(m *model.Model) {
 	statuses := ui.NewSignalFunc(m.Svc.HookStatus(), nil)
 	cli := ui.NewSignal("")
 	cliErr := ui.NewSignal("")
+	svcBusy := ui.NewSignal(false)
 	refresh := func() {
 		statuses.Set(m.Svc.HookStatus())
 		if p, err := m.Svc.CLIPath(); err != nil {
@@ -85,8 +87,116 @@ func hooks(m *model.Model) {
 		open.Set(true)
 	}
 
+	toggleService := func(enable bool) {
+		if svcBusy.Peek() {
+			return
+		}
+		svcBusy.Set(true)
+		kit.Async(c, func() (app.ServiceStatus, error) {
+			return m.Svc.SetServiceEnabled(enable)
+		}, func(_ app.ServiceStatus, err error) {
+			svcBusy.Set(false)
+			if err != nil {
+				kit.Fail(c, "切换服务状态失败", err)
+				return
+			}
+			m.Reload()
+			if enable {
+				kit.Done(c, "记忆服务已启动")
+			} else {
+				kit.Done(c, "记忆服务已关闭", "已暂停全部宿主注入与后台整理")
+			}
+		})
+	}
+
+	toggleHost := func(host string, enable bool) {
+		if _, err := m.Svc.SetHostDisabled(host, !enable); err != nil {
+			kit.Fail(c, "切换 "+HostNames[host]+" 状态失败", err)
+			return
+		}
+		m.Reload()
+		if enable {
+			kit.Done(c, "已启用 "+HostNames[host])
+		} else {
+			kit.Done(c, "已停用 "+HostNames[host], "保留原配置，随时可重新开启")
+		}
+	}
+
+	loginOn := ui.NewSignal(m.OpenAtLogin.Peek())
+	ui.Watch(m.OpenAtLogin.Get, func(v, _ bool) {
+		if loginOn.Peek() != v {
+			loginOn.Set(v)
+		}
+	})
+
 	scroll(func() {
-		card("宿主 Hook", func() {
+		card("记忆服务", func() {
+			ui.Row().Style(rowStyle).Children(func() {
+				ui.Column().Style(labelCol).Children(func() {
+					ui.Row().Style(kit.Line, s.Gap(8)).Children(func() {
+						ui.Text("服务状态").Style(s.FontSize(14), s.FontWeight(s.Medium)).
+							Tooltip("关闭后会暂停全部宿主的记忆注入与采集，并停止正在运行的后台整理进程")
+						ui.Dynamic(func() {
+							st := m.ServiceStatus.Get()
+							if st.Enabled {
+								kit.Chip("运行中", theme.Success)
+							} else {
+								kit.Chip("已关闭", theme.InkSoft)
+							}
+						})
+					})
+					ui.Text(func() string {
+						st := m.ServiceStatus.Get()
+						if !st.Enabled {
+							return "已暂停所有宿主注入与后台整理"
+						}
+						if st.BackgroundRunning {
+							phase := "正在整理"
+							if st.BackgroundState == "waiting" {
+								phase = "等待空闲"
+							}
+							return fmt.Sprintf("后台整理进程运行中（PID %d · %s）", st.BackgroundPID, phase)
+						}
+						return "Hook 注入与后台整理按需待命"
+					}).Style(kit.Meta, kit.OneLine)
+				})
+				ui.Dynamic(func() {
+					enabled := m.ServiceStatus.Get().Enabled
+					if enabled {
+						kit.Button("关闭服务", func() { toggleService(false) }, kit.ButtonOptions{Small: true, Icon: "Power", Variant: kit.Ghost}).Disabled(svcBusy)
+					} else {
+						kit.Button("启动服务", func() { toggleService(true) }, kit.ButtonOptions{Small: true, Icon: "Power", Variant: kit.Primary}).Disabled(svcBusy)
+					}
+				})
+			})
+			ui.Row().Style(rowStyle).Children(func() {
+				ui.Column().Style(labelCol).Children(func() {
+					ui.Row().Style(kit.Line, s.Gap(8)).Children(func() {
+						ui.Text("开机自动启动").Style(s.FontSize(14), s.FontWeight(s.Medium)).
+							Tooltip("登录系统时自动启动 Pro Memory 并驻留在系统托盘；关闭主窗口也会收到托盘")
+						if !m.CanOpenAtLogin() {
+							kit.Chip("仅安装版可用", theme.InkFaint)
+						}
+					})
+				})
+				ui.Switch(loginOn, "").Label("开机自动启动").Disabled(func() bool { return !m.CanOpenAtLogin() }).
+					OnChange(func() {
+						v := loginOn.Peek()
+						if err := m.SetOpenAtLogin(v); err != nil {
+							loginOn.Set(!v)
+							kit.Fail(c, "设置开机自动启动失败", err)
+							return
+						}
+						if v {
+							kit.Done(c, "已开启开机自动启动", "登录系统时将静默启动到系统托盘")
+						} else {
+							kit.Done(c, "已关闭开机自动启动")
+						}
+					})
+			})
+		})
+
+		card("宿主接入", func() {
 			ui.Row().Style(kit.Line, kit.Well, s.Margin(4, 0, 8, 0)).Children(func() {
 				kit.Icon("Command", 14).Style(kit.Soft)
 				ui.Text(func() string {
@@ -96,8 +206,10 @@ func hooks(m *model.Model) {
 					return "Hook 将调用：" + cli.Get()
 				}).Style(kit.Small, kit.Fill, kit.OneLine)
 			})
-			ui.For(func() []app.HostStatus { return statuses.Get() }, func(h app.HostStatus) string { return h.Host + h.Detail + boolStr(h.Installed) + boolStr(h.Exists) }, func(h app.HostStatus) {
-				hostRow(h, cliErr, preview)
+			ui.For(func() []app.HostStatus { return statuses.Get() }, func(h app.HostStatus) string {
+				return h.Host + h.Detail + boolStr(h.Installed) + boolStr(h.Exists) + boolStr(h.Disabled)
+			}, func(h app.HostStatus) {
+				hostRow(h, cliErr, preview, toggleHost)
 			})
 		})
 	})
@@ -155,32 +267,42 @@ func boolStr(b bool) string {
 	return "0"
 }
 
-func hostRow(h app.HostStatus, cliErr *ui.Signal[string], preview func(string, bool)) {
+func hostRow(h app.HostStatus, cliErr *ui.Signal[string], preview func(string, bool), toggleHost func(string, bool)) {
 	st := stateOf(h)
+	enabledSig := ui.NewSignal(!h.Disabled)
 	ui.Row().Style(rowStyle).Children(func() {
 		ui.Column().Style(labelCol).Children(func() {
 			ui.Row().Style(kit.Line, s.Gap(8)).Children(func() {
 				ui.Text(HostNames[h.Host]).Style(s.FontSize(14), s.FontWeight(s.Medium))
-				switch st {
-				case hostInstalled:
-					kit.Chip("已安装", theme.Success)
-				case hostNeedsReview:
-					kit.Chip("需检查信任设置", theme.Warning)
-				case hostPartial:
-					kit.Chip("配置需更新", theme.Warning)
-				case hostBroken:
-					kit.Chip("配置无法解析", theme.Danger)
-				case hostNotInstalled:
-					kit.Chip("未安装", theme.InkSoft)
-				default:
-					kit.Chip("未检测到配置", theme.InkFaint)
+				if h.Disabled {
+					kit.Chip("已停用", theme.Warning)
+				} else {
+					switch st {
+					case hostInstalled:
+						kit.Chip("已安装", theme.Success)
+					case hostNeedsReview:
+						kit.Chip("需检查信任设置", theme.Warning)
+					case hostPartial:
+						kit.Chip("配置需更新", theme.Warning)
+					case hostBroken:
+						kit.Chip("配置无法解析", theme.Danger)
+					case hostNotInstalled:
+						kit.Chip("未安装", theme.InkSoft)
+					default:
+						kit.Chip("未检测到配置", theme.InkFaint)
+					}
 				}
 			})
 			ui.Text(h.ConfigPath).Style(kit.Meta, kit.OneLine)
-			if st == hostBroken || st == hostPartial || st == hostNeedsReview {
+			if !h.Disabled && (st == hostBroken || st == hostPartial || st == hostNeedsReview) {
 				ui.Text(h.Detail).Style(kit.Small, s.TextColor(theme.Warning), s.MaxLines(2))
 			}
 		})
+		ui.Switch(enabledSig, "").Label("启用 " + HostNames[h.Host]).
+			Tooltip("关闭后该 Agent 立即停止记忆注入与采集，无需卸载 Hook").
+			OnChange(func() {
+				toggleHost(h.Host, enabledSig.Peek())
+			})
 		if h.Installed {
 			kit.Button("预览卸载", func() { preview(h.Host, false) }, kit.ButtonOptions{Small: true, Variant: kit.Ghost})
 		}

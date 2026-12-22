@@ -42,12 +42,44 @@ const (
 // Secrets should be provided via environment variables referenced by APIKeyEnv.
 type Config struct {
 	Version   int             `json:"version"`
+	Service   ServiceConfig   `json:"service"`
+	Hosts     HostsConfig     `json:"hosts"`
 	Collector CollectorConfig `json:"collector"`
 	LLM       LLMConfig       `json:"llm"`
 	Recall    RecallConfig    `json:"recall"`
 	Limits    LimitsConfig    `json:"limits"`
 	Injection InjectionConfig `json:"injection"`
 	Sync      SyncConfig      `json:"sync"`
+}
+
+// ServiceConfig controls whether pro-memory runs hooks and background sync at all.
+type ServiceConfig struct {
+	Enabled bool `json:"enabled"`
+}
+
+// HostsConfig controls per-host activation without removing installed hook entries.
+type HostsConfig struct {
+	Disabled []string `json:"disabled,omitempty"`
+}
+
+var validHosts = []string{"claude", "codex", "antigravity", "gemini", "cursor", "factory"}
+
+// ValidHosts returns the supported agent host identifiers in canonical order.
+func ValidHosts() []string {
+	out := make([]string, len(validHosts))
+	copy(out, validHosts)
+	return out
+}
+
+// NormalizeHost canonicalizes a host name and reports whether it is supported.
+func NormalizeHost(host string) (string, bool) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	for _, v := range validHosts {
+		if h == v {
+			return h, true
+		}
+	}
+	return "", false
 }
 
 type CollectorConfig struct {
@@ -128,6 +160,9 @@ type SyncConfig struct {
 func Default() Config {
 	return Config{
 		Version: 1,
+		Service: ServiceConfig{
+			Enabled: true,
+		},
 		Collector: CollectorConfig{
 			Mode:               "auto",
 			WakeDBPath:         DetectDefaultWakeDB(),
@@ -283,6 +318,7 @@ func (c *Config) Normalize() {
 	if c.Version <= 0 {
 		c.Version = 1
 	}
+	c.Hosts.Disabled = normalizeHostList(c.Hosts.Disabled)
 	if c.Collector.Mode == "" {
 		c.Collector.Mode = "auto"
 	}
@@ -773,10 +809,91 @@ func (c *Config) SetKey(key, value string) error {
 			return fmt.Errorf("invalid sync.tombstone_days %q (expected integer 0..3650, 0 disables)", value)
 		}
 		c.Sync.TombstoneDays = n
+	case "service.enabled":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid service.enabled %q (expected true|false)", value)
+		}
+		c.Service.Enabled = b
+	case "hosts.disabled":
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			c.Hosts.Disabled = nil
+			return nil
+		}
+		parts := strings.Split(trimmed, ",")
+		parsed := make([]string, 0, len(parts))
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			norm, ok := NormalizeHost(p)
+			if !ok {
+				return fmt.Errorf("invalid hosts.disabled entry %q (expected %s)", p, strings.Join(validHosts, "|"))
+			}
+			parsed = append(parsed, norm)
+		}
+		c.Hosts.Disabled = normalizeHostList(parsed)
 	default:
 		return fmt.Errorf("unknown config key %q", key)
 	}
 	return nil
+}
+
+// IsHostDisabled reports whether host is explicitly disabled in config.
+func (c Config) IsHostDisabled(host string) bool {
+	norm, ok := NormalizeHost(host)
+	if !ok {
+		return false
+	}
+	for _, h := range c.Hosts.Disabled {
+		if strings.EqualFold(h, norm) {
+			return true
+		}
+	}
+	return false
+}
+
+// SetHostDisabled toggles a single host in c.Hosts.Disabled.
+func (c *Config) SetHostDisabled(host string, disabled bool) error {
+	norm, ok := NormalizeHost(host)
+	if !ok {
+		return fmt.Errorf("unsupported host %q (expected %s)", host, strings.Join(validHosts, "|"))
+	}
+	filtered := make([]string, 0, len(c.Hosts.Disabled)+1)
+	for _, h := range c.Hosts.Disabled {
+		if hn, ok := NormalizeHost(h); ok && hn != norm {
+			filtered = append(filtered, hn)
+		}
+	}
+	if disabled {
+		filtered = append(filtered, norm)
+	}
+	c.Hosts.Disabled = normalizeHostList(filtered)
+	return nil
+}
+
+func normalizeHostList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	for _, raw := range in {
+		if h, ok := NormalizeHost(raw); ok {
+			seen[h] = true
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, h := range validHosts {
+		if seen[h] {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // SanitizedMap returns a secret-safe view of configuration for printing.
@@ -801,6 +918,8 @@ func (c Config) SanitizedMap(homeDir string) map[string]any {
 	}
 	return map[string]any{
 		"version": c.Version,
+		"service": c.Service,
+		"hosts":   c.Hosts,
 		"collector": map[string]any{
 			"mode":                 c.Collector.Mode,
 			"wake_db_path":         c.Collector.WakeDBPath,

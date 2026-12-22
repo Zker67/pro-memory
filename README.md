@@ -204,7 +204,8 @@ go -C gui tool mygo build    # 产物：gui/build/windows-amd64/Pro Memory.exe �
 | `pro-memory show` | 查看当前的全局 `profile.md` 和项目 `notes.md` |
 | `pro-memory repo enable \| sync \| status \| disable` | 管理项目级跨机随行 `.pro-memory/` |
 | `pro-memory import-legacy [path] [--recursive]` | 提炼迁移旧 `.ai_memory/` 目录 |
-| `pro-memory hooks status \| install \| uninstall` | 管理 Claude Code / Codex / Antigravity / Gemini CLI Hooks |
+| `pro-memory service status \| start \| stop` | 查看、启动或关闭全局记忆服务（关闭时自动停止后台整理进程） |
+| `pro-memory hooks status \| install \| uninstall \| enable \| disable` | 管理 6 个宿主的 Hook 安装与按宿主单独启停 |
 | `pro-memory status` / `pro-memory doctor` | 查看记忆统计与健康自检 |
 
 ---

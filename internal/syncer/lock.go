@@ -115,8 +115,62 @@ func (i LockInfo) stale() bool {
 
 // IsLocked performs a fast read-only check whether an active sync lock exists.
 func IsLocked(homeDir string) bool {
+	_, ok := ActiveLockInfo(homeDir)
+	return ok
+}
+
+// ActiveLockInfo returns the live (non-stale) sync lock holder, if any.
+func ActiveLockInfo(homeDir string) (LockInfo, bool) {
 	info, ok := ReadLockInfo(homeDir)
-	return ok && !info.stale()
+	if !ok || info.stale() {
+		return LockInfo{}, false
+	}
+	return info, true
+}
+
+// StopBackground asks a waiting background sync to yield and, if needed,
+// terminates a verified pro-memory worker holding sync.lock.
+func StopBackground(homeDir string, grace time.Duration) (bool, error) {
+	info, ok := ReadLockInfo(homeDir)
+	if !ok {
+		return false, nil
+	}
+	if info.stale() {
+		_ = os.Remove(LockPath(homeDir))
+		return false, nil
+	}
+	if grace <= 0 {
+		grace = 1500 * time.Millisecond
+	}
+	if info.State == LockStateWaiting {
+		_ = RequestPreempt(homeDir)
+		defer ClearPreempt(homeDir)
+		deadline := time.Now().Add(grace)
+		for time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+			cur, exists := ReadLockInfo(homeDir)
+			if !exists || cur.PID != info.PID || cur.stale() {
+				return true, nil
+			}
+		}
+	}
+	if info.PID <= 0 || info.PID == os.Getpid() {
+		return false, nil
+	}
+	stopped, err := terminateProMemoryProcess(info.PID)
+	if err != nil {
+		return false, err
+	}
+	if stopped {
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) && isProcessAlive(info.PID) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if cur, exists := ReadLockInfo(homeDir); exists && cur.PID == info.PID && !isProcessAlive(info.PID) {
+			_ = os.Remove(LockPath(homeDir))
+		}
+	}
+	return stopped, nil
 }
 
 func writeLockContent(f *os.File, pid int, state string) error {

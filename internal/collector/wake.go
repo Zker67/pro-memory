@@ -27,6 +27,7 @@ type WakeAdapter struct {
 	DBPath        string
 	SkipSubagents bool
 	MaxAgeDays    int
+	DisabledHosts []string
 }
 
 // NewWakeAdapter constructs a WakeAdapter wired to CollectorConfig (all filtering thresholds configurable).
@@ -36,6 +37,31 @@ func NewWakeAdapter(cfg config.CollectorConfig) WakeAdapter {
 		SkipSubagents: cfg.SkipSubagents,
 		MaxAgeDays:    cfg.MaxMessageAgeDays,
 	}
+}
+
+// WithDisabledHosts returns a copy that skips conversations belonging to disabled agent hosts.
+func (w WakeAdapter) WithDisabledHosts(hosts []string) WakeAdapter {
+	if len(hosts) == 0 {
+		w.DisabledHosts = nil
+		return w
+	}
+	w.DisabledHosts = append([]string(nil), hosts...)
+	return w
+}
+
+func (w WakeAdapter) isAgentDisabled(agentID string) bool {
+	if len(w.DisabledHosts) == 0 {
+		return false
+	}
+	raw := strings.ToLower(strings.TrimSpace(agentID))
+	mapped := wakeHookHosts[raw]
+	for _, h := range w.DisabledHosts {
+		nh := strings.ToLower(strings.TrimSpace(h))
+		if nh != "" && (nh == raw || (mapped != "" && nh == mapped)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w WakeAdapter) Available() bool {
@@ -200,6 +226,10 @@ func (w WakeAdapter) FetchSinceWithGrace(cursor string, limit int, idleGraceSec 
 		}
 		// Skip ancient re-indexed transcripts while advancing watermark so stale history is not replayed.
 		if maxAgeSec > 0 && msgSec > 0 && nowSec-msgSec > maxAgeSec {
+			continue
+		}
+		// Skip conversations from explicitly disabled hosts while advancing watermark.
+		if w.isAgentDisabled(agentID) {
 			continue
 		}
 		// Skip ephemeral scratch/chat-session directories while advancing watermark so they never pollute the registry.

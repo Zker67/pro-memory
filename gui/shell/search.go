@@ -14,6 +14,7 @@ import (
 	"github.com/Zker67/pro-memory/gui/model"
 	"github.com/Zker67/pro-memory/gui/theme"
 	"github.com/Zker67/pro-memory/gui/views/memories"
+	"github.com/Zker67/pro-memory/gui/views/settings"
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
@@ -57,8 +58,15 @@ func search(m *model.Model, pal *command.State) {
 		q := strings.TrimSpace(pal.Query.Get())
 		var out []command.Item
 		busy := m.SyncBusy.Get() != ""
+		svcEnabled := m.ServiceStatus.Get().Enabled
+		svcTitle := "关闭记忆服务"
+		if !svcEnabled {
+			svcTitle = "启动记忆服务"
+		}
 		actions := []command.Item{
 			{ID: "add", Title: "新建记忆", Detail: "操作", Keywords: "add new fact 新建 记下"},
+			{ID: "toggle-service", Title: svcTitle, Detail: "服务 · 全局启停宿主注入与后台整理", Keywords: "service stop start toggle 关闭 启动 服务"},
+			{ID: "service-settings", Title: "服务与宿主设置", Detail: "设置 · 开机自启与按 Agent 开关", Keywords: "service host claude codex autostart 开机 自启 宿主"},
 			{ID: "sync", Title: "立即整理", Detail: "操作 · 把新对话提炼进记忆", Keywords: "sync consolidate", Disabled: busy},
 			{ID: "retry", Title: "恢复挂起批次", Detail: "操作", Keywords: "retry failed paused", Disabled: busy},
 			{ID: "sweep", Title: "重新体检", Detail: "操作", Keywords: "hygiene inspect sweep"},
@@ -138,6 +146,24 @@ func search(m *model.Model, pal *command.State) {
 		case id == "scan":
 			go2(m, model.PageProjects)
 			m.ScanOpen.Set(true)
+		case id == "toggle-service":
+			next := !m.ServiceStatus.Peek().Enabled
+			kit.Async(c, func() (app.ServiceStatus, error) {
+				return m.Svc.SetServiceEnabled(next)
+			}, func(_ app.ServiceStatus, err error) {
+				if err != nil {
+					kit.Fail(c, "切换服务状态失败", err)
+					return
+				}
+				m.Reload()
+				if next {
+					kit.Done(c, "记忆服务已启动")
+				} else {
+					kit.Done(c, "记忆服务已关闭")
+				}
+			})
+		case id == "service-settings":
+			m.OpenSettings(settings.TabServiceHooks)
 		case id == "settings":
 			m.SettingsOpen.Set(true)
 		case id == "help":

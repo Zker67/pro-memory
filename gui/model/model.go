@@ -70,10 +70,12 @@ type Model struct {
 
 	Projects *ui.Signal[[]app.ProjectInfo]
 	// Icons holds each project's own icon by key (WatchIcons keeps it).
-	Icons        *ui.Signal[map[string]ui.ImageSource]
-	GlobalActive *ui.Signal[int64]
-	Config       *ui.Signal[app.Config]
-	SyncStatus   *ui.Signal[app.SyncStatus]
+	Icons         *ui.Signal[map[string]ui.ImageSource]
+	GlobalActive  *ui.Signal[int64]
+	Config        *ui.Signal[app.Config]
+	SyncStatus    *ui.Signal[app.SyncStatus]
+	ServiceStatus *ui.Signal[app.ServiceStatus]
+	OpenAtLogin   *ui.Signal[bool]
 	// Revision moves whenever memory changed on disk; pages reload what they show as it does.
 	Revision *ui.Signal[int]
 	LoadErr  *ui.Signal[string]
@@ -95,7 +97,13 @@ type Model struct {
 	Pending *ui.Signal[Pending]
 	// The settings and usage guide dialogs, opened from the foot of the rail.
 	SettingsOpen *ui.Signal[bool]
+	SettingsTab  *ui.Signal[int]
 	HelpOpen     *ui.Signal[bool]
+
+	// Platform hooks for open-at-login; main wires them to MyGo, tests can override them.
+	CanOpenAtLoginFn func() bool
+	GetOpenAtLoginFn func() bool
+	SetOpenAtLoginFn func(bool) error
 
 	prefsPath   string
 	fingerprint string
@@ -118,26 +126,29 @@ type prefs struct {
 // New makes the model for svc, with preferences kept in prefsDir ("" keeps none).
 func New(svc *app.Service, prefsDir string) *Model {
 	m := &Model{
-		Svc:          svc,
-		Page:         ui.NewSignal(PageMemories),
-		Scope:        ui.NewSignal(app.GlobalKey),
-		Mode:         ui.NewSignal(theme.ModeSystem),
-		Projects:     ui.NewSignalFunc[[]app.ProjectInfo](nil, nil),
-		Icons:        ui.NewSignalFunc[map[string]ui.ImageSource](nil, nil),
-		GlobalActive: ui.NewSignal(int64(0)),
-		Config:       ui.NewSignalFunc(svc.Config(), nil),
-		SyncStatus:   ui.NewSignalFunc(app.SyncStatus{}, nil),
-		Revision:     ui.NewSignal(0),
-		LoadErr:      ui.NewSignal(""),
-		NotesDirty:   ui.NewSignal(false),
-		SyncBusy:     ui.NewSignal(""),
-		AddFactOpen:  ui.NewSignal(false),
-		ScanOpen:     ui.NewSignal(false),
-		SettingsOpen: ui.NewSignal(false),
-		HelpOpen:     ui.NewSignal(false),
-		Nav:          ui.NewSignalFunc(Target{}, nil),
-		RecallOpen:   ui.NewSignal(false),
-		Pending:      ui.NewSignalFunc(Pending{}, nil),
+		Svc:           svc,
+		Page:          ui.NewSignal(PageMemories),
+		Scope:         ui.NewSignal(app.GlobalKey),
+		Mode:          ui.NewSignal(theme.ModeSystem),
+		Projects:      ui.NewSignalFunc[[]app.ProjectInfo](nil, nil),
+		Icons:         ui.NewSignalFunc[map[string]ui.ImageSource](nil, nil),
+		GlobalActive:  ui.NewSignal(int64(0)),
+		Config:        ui.NewSignalFunc(svc.Config(), nil),
+		SyncStatus:    ui.NewSignalFunc(app.SyncStatus{}, nil),
+		ServiceStatus: ui.NewSignalFunc(svc.ServiceStatus(), nil),
+		OpenAtLogin:   ui.NewSignal(false),
+		Revision:      ui.NewSignal(0),
+		LoadErr:       ui.NewSignal(""),
+		NotesDirty:    ui.NewSignal(false),
+		SyncBusy:      ui.NewSignal(""),
+		AddFactOpen:   ui.NewSignal(false),
+		ScanOpen:      ui.NewSignal(false),
+		SettingsOpen:  ui.NewSignal(false),
+		SettingsTab:   ui.NewSignal(0),
+		HelpOpen:      ui.NewSignal(false),
+		Nav:           ui.NewSignalFunc(Target{}, nil),
+		RecallOpen:    ui.NewSignal(false),
+		Pending:       ui.NewSignalFunc(Pending{}, nil),
 	}
 	if prefsDir != "" {
 		m.prefsPath = filepath.Join(prefsDir, "gui.json")
@@ -195,8 +206,48 @@ func (m *Model) Reload() {
 	if ss, err := m.Svc.SyncStatus(); err == nil {
 		m.SyncStatus.Set(ss)
 	}
+	m.ServiceStatus.Set(m.Svc.ServiceStatus())
+	m.RefreshOpenAtLogin()
 	m.fingerprint = m.stamp()
 	m.Revision.Update(func(n int) int { return n + 1 })
+}
+
+// CanOpenAtLogin reports whether this build can toggle login autostart.
+func (m *Model) CanOpenAtLogin() bool {
+	if m.CanOpenAtLoginFn != nil {
+		return m.CanOpenAtLoginFn()
+	}
+	return false
+}
+
+// RefreshOpenAtLogin syncs the OpenAtLogin signal from the platform.
+func (m *Model) RefreshOpenAtLogin() {
+	if !m.CanOpenAtLogin() || m.GetOpenAtLoginFn == nil {
+		m.OpenAtLogin.Set(false)
+		return
+	}
+	m.OpenAtLogin.Set(m.GetOpenAtLoginFn())
+}
+
+// SetOpenAtLogin updates the platform login item and refreshes OpenAtLogin.
+func (m *Model) SetOpenAtLogin(on bool) error {
+	if !m.CanOpenAtLogin() || m.SetOpenAtLoginFn == nil {
+		return os.ErrPermission
+	}
+	if err := m.SetOpenAtLoginFn(on); err != nil {
+		m.RefreshOpenAtLogin()
+		return err
+	}
+	m.RefreshOpenAtLogin()
+	return nil
+}
+
+// OpenSettings opens the settings dialog on a specific tab index (0..3).
+func (m *Model) OpenSettings(tab int) {
+	if tab >= 0 {
+		m.SettingsTab.Set(tab)
+	}
+	m.SettingsOpen.Set(true)
 }
 
 func (m *Model) stamp() string {

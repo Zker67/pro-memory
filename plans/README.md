@@ -46,6 +46,7 @@ plans/
 
 | 计划 | 状态 | 说明 |
 | --- | --- | --- |
+| [2026-12-22 全局服务启停、开机自启与按宿主禁用开关](./2026-12-22-service-control-and-host-toggle/00-overview.md) | `[done]` | 新增 `service.enabled` 与 `hosts.disabled` 全链路控制、CLI `service` / `hooks enable\|disable`、桌面端系统托盘、开机自启、服务启停与逐宿主开关 |
 | [2026-12-16 Codex Hook 0 覆盖率排查修复与 `doctor` 覆盖率审计](./2026-12-16-codex-hook-and-coverage-audit/00-overview.md) | `[done]` | 排查并修复近 7 天 Codex 0/110 未触发 Hook 的根因；在 `doctor` 新增只读 `host_coverage` 检查项对照 `wake.db` 与 `state.db` 消除假绿灯（2 阶段） |
 | [2026-12-16 Hub 轻静态头与首轮子项目挂载 + 提炼写入收紧](./2026-12-16-hub-light-header-and-distill-tightening/00-overview.md) | `[done]` | `role=hub` 开场改轻静态头、首轮命中子项目后按需挂载核心笔记；收紧提炼 Prompt 拒写短命进度快照并将默认 `planned` TTL 压至 7 天（2 阶段） |
 | [2026-12-16 同步管道健壮性修复](./2026-12-16-sync-pipeline-resilience/00-overview.md) | `[done]` | 同步锁 PID 存活校验与空闲等待礼貌让锁；CLI/GUI 补齐挂起批次查看与丢弃出口；`filter.go` 补全 Wake 无前导空格及尾部工具调用壳剥离（3 阶段） |

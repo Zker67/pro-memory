@@ -134,6 +134,14 @@ func TestDoctorAppendsHostCoverageWithoutChangingOtherChecks(t *testing.T) {
 			t.Fatalf("missing or duplicated %s: %+v", name, rep.Checks)
 		}
 	}
+
+	// Disabled hosts must not trigger a host_coverage warning.
+	cfg.Hosts.Disabled = []string{"codex"}
+	repDisabled := RunWithHooks(home, cfg, hosts)
+	lastDisabled := repDisabled.Checks[len(repDisabled.Checks)-1]
+	if lastDisabled.Name != "host_coverage" || lastDisabled.Status != "ok" || strings.Contains(lastDisabled.Detail, "codex=") {
+		t.Fatalf("disabled codex should be excluded from host_coverage warning, got %+v", lastDisabled)
+	}
 }
 
 func TestCoverageSkipsBusyMissingAndIncompatibleDatabases(t *testing.T) {

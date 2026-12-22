@@ -445,3 +445,38 @@ func TestSetConfigsIsAllOrNone(t *testing.T) {
 		t.Fatalf("a valid batch is saved together: %+v", c.LLM)
 	}
 }
+
+func TestServiceAndHostDisableFacade(t *testing.T) {
+	svc, _ := openTest(t)
+	if st := svc.ServiceStatus(); !st.Enabled {
+		t.Fatalf("expected service enabled by default: %+v", st)
+	}
+	if st, err := svc.SetServiceEnabled(false); err != nil || st.Enabled {
+		t.Fatalf("SetServiceEnabled(false): st=%+v err=%v", st, err)
+	}
+	if st, err := svc.SetServiceEnabled(true); err != nil || !st.Enabled {
+		t.Fatalf("SetServiceEnabled(true): st=%+v err=%v", st, err)
+	}
+	if _, err := svc.SetHostDisabled("claude", true); err != nil {
+		t.Fatalf("SetHostDisabled(claude, true): %v", err)
+	}
+	foundDisabled := false
+	for _, h := range svc.HookStatus() {
+		if h.Host == "claude" {
+			foundDisabled = h.Disabled
+		} else if h.Disabled {
+			t.Fatalf("unexpected disabled host: %+v", h)
+		}
+	}
+	if !foundDisabled {
+		t.Fatal("expected claude to be marked Disabled in HookStatus")
+	}
+	if _, err := svc.SetHostDisabled("claude", false); err != nil {
+		t.Fatalf("SetHostDisabled(claude, false): %v", err)
+	}
+	for _, h := range svc.HookStatus() {
+		if h.Disabled {
+			t.Fatalf("expected all hosts enabled again: %+v", h)
+		}
+	}
+}

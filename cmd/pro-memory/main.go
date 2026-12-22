@@ -86,7 +86,9 @@ func run(args []string) error {
 	case "hook":
 		return cmdHook(homeDir, cfg, rest)
 	case "hooks":
-		return cmdHooks(rest)
+		return cmdHooks(homeDir, cfg, rest)
+	case "service":
+		return cmdService(homeDir, cfg, rest)
 	case "status":
 		return cmdStatus(homeDir, rest)
 	case "doctor":
@@ -120,7 +122,8 @@ Core commands:
   show            Display bounded global/profile.md and project notes.md
   projects        Manage project registry, hub/reference roles, scan & cold-start bootstrap
   repo            Manage cross-machine Git-tracked .pro-memory/ (enable | sync | status | disable)
-  hooks           Manage host hooks (status | install | uninstall)
+  service         Manage pro-memory service state (status | start | stop)
+  hooks           Manage host hooks (status | install | uninstall | enable | disable)
   hook            Internal hook runner invoked by agent hosts
   status          Show memory counts, watermarks, and current project scope
   doctor          Run secret-safe health diagnostics
@@ -216,7 +219,7 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 	defer st.Close()
 
 	if *bootstrapWake {
-		wake := collector.NewWakeAdapter(cfg.Collector)
+		wake := collector.NewWakeAdapter(cfg.Collector).WithDisabledHosts(cfg.Hosts.Disabled)
 		if wake.Available() {
 			latest, err := wake.LatestCursor()
 			if err != nil {
@@ -780,6 +783,9 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		}
 		return cmdSyncPaused(homeDir, *dropPaused)
 	}
+	if *background && !cfg.Service.Enabled {
+		return nil
+	}
 	var lock *syncer.Lock
 	if !*dryRun && !*bootstrap {
 		acquire := syncer.AcquireLock
@@ -805,7 +811,7 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	}
 	defer st.Close()
 
-	wake := collector.NewWakeAdapter(cfg.Collector)
+	wake := collector.NewWakeAdapter(cfg.Collector).WithDisabledHosts(cfg.Hosts.Disabled)
 	if *bootstrap {
 		if !wake.Available() {
 			return fmt.Errorf("wake db not available at %s", cfg.Collector.WakeDBPath)
@@ -904,7 +910,15 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 			if lock != nil && *background {
 				// Only a background idle waiter yields; nothing is in flight until the state flips back to running.
 				_ = lock.SetState(syncer.LockStateWaiting)
-				wait.ShouldYield = func() bool { return syncer.PreemptRequested(homeDir) }
+				wait.ShouldYield = func() bool {
+					if syncer.PreemptRequested(homeDir) {
+						return true
+					}
+					if latest, err := config.Load(homeDir); err == nil && !latest.Service.Enabled {
+						return true
+					}
+					return false
+				}
 			}
 			if *waitIdle {
 				wait.IdleGrace = time.Duration(graceSec) * time.Second
@@ -1186,9 +1200,9 @@ func cmdHook(homeDir string, cfg config.Config, args []string) error {
 	return nil
 }
 
-func cmdHooks(args []string) error {
+func cmdHooks(homeDir string, cfg config.Config, args []string) error {
 	if len(args) == 0 || args[0] == "status" {
-		printJSON(hook.StatusAll())
+		printJSON(hook.ApplyDisabledHosts(hook.StatusAll(), cfg.Hosts.Disabled))
 		return nil
 	}
 	sub := args[0]
@@ -1236,8 +1250,75 @@ func cmdHooks(args []string) error {
 			fmt.Printf("[dry_run=%v] uninstalled %s hooks <- %s\n", *dryRun, h, p)
 		}
 		return nil
+	case "disable", "enable":
+		disable := sub == "disable"
+		for _, h := range targets {
+			if err := cfg.SetHostDisabled(h, disable); err != nil {
+				return err
+			}
+		}
+		if !*dryRun {
+			if err := config.Save(homeDir, cfg); err != nil {
+				return err
+			}
+		}
+		printJSON(map[string]any{
+			"action":         sub,
+			"hosts":          targets,
+			"disabled_hosts": cfg.Hosts.Disabled,
+			"dry_run":        *dryRun,
+		})
+		return nil
 	default:
-		return fmt.Errorf("unknown hooks subcommand %q (expected status|install|uninstall)", sub)
+		return fmt.Errorf("unknown hooks subcommand %q (expected status|install|uninstall|enable|disable)", sub)
+	}
+}
+
+func cmdService(homeDir string, cfg config.Config, args []string) error {
+	sub := "status"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	printState := func(stopped bool) {
+		info, active := syncer.ActiveLockInfo(homeDir)
+		out := map[string]any{
+			"enabled":            cfg.Service.Enabled,
+			"background_running": active,
+			"disabled_hosts":     cfg.Hosts.Disabled,
+		}
+		if active {
+			out["background_state"] = info.State
+			out["background_pid"] = info.PID
+		}
+		if stopped {
+			out["stopped_background"] = true
+		}
+		printJSON(out)
+	}
+	switch sub {
+	case "status":
+		printState(false)
+		return nil
+	case "start":
+		cfg.Service.Enabled = true
+		if err := config.Save(homeDir, cfg); err != nil {
+			return err
+		}
+		printState(false)
+		return nil
+	case "stop":
+		cfg.Service.Enabled = false
+		if err := config.Save(homeDir, cfg); err != nil {
+			return err
+		}
+		stopped, err := syncer.StopBackground(homeDir, 1500*time.Millisecond)
+		if err != nil {
+			return err
+		}
+		printState(stopped)
+		return nil
+	default:
+		return fmt.Errorf("unknown service subcommand %q (expected status|start|stop)", sub)
 	}
 }
 

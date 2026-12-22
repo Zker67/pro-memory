@@ -36,12 +36,20 @@ func buildHostCoverageCheck(wake collector.WakeAdapter, st *store.Store, hosts [
 		return skip("Wake sessions unavailable (locked, timed out or incompatible schema)")
 	}
 	var active []string
+	var disabled []string
 	for _, h := range hosts {
+		if h.Disabled {
+			disabled = append(disabled, h.Host)
+			continue
+		}
 		if h.Installed && len(sessions[h.Host]) > 0 {
 			active = append(active, h.Host)
 		}
 	}
 	if len(active) == 0 {
+		if len(disabled) > 0 {
+			return skip(fmt.Sprintf("no active main sessions for enabled hooks in the last %dd (disabled: %s)", coverageDays, strings.Join(disabled, ", ")))
+		}
 		return skip(fmt.Sprintf("no active main sessions for installed hooks in the last %dd", coverageDays))
 	}
 	evidence, err := st.HookActivitySince(ctx, since)

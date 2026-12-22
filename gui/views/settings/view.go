@@ -18,8 +18,16 @@ import (
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
-var tabNames = []string{"模型与召回", "宿主 Hook", "预算与策略", "健康诊断"}
-var tabIcons = []string{"Bot", "Plug", "Hourglass", "Activity"}
+var tabNames = []string{"模型与召回", "服务与宿主", "预算与策略", "健康诊断"}
+var tabIcons = []string{"Bot", "Power", "Hourglass", "Activity"}
+
+// Tab indices exposed for direct navigation into a specific settings tab.
+const (
+	TabModels = iota
+	TabServiceHooks
+	TabPolicy
+	TabDoctor
+)
 
 var (
 	tabItem = s.Of(kit.Line, s.Justify(s.Start), s.Gap(10), s.Height(34), s.Padding(0, 10), s.Radius(theme.RadiusMD), s.TextColor(theme.InkSoft),
@@ -36,7 +44,7 @@ func Dialog(m *model.Model) {
 
 // View is the content of the settings dialog: its tabs and their panels.
 func View(m *model.Model) {
-	tab := ui.NewSignal(0)
+	tab := m.SettingsTab
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch)).Children(func() {
 		ui.Column().Style(s.Width(190), s.NoShrink(true), s.Gap(2), s.Padding(16, 10), s.Background(theme.Muted), s.BorderWidth(0, 1, 0, 0), s.BorderColor(theme.Line)).Children(func() {
 			ui.Text("设置").Style(kit.PageHead, s.Padding(0, 10, 10, 10))

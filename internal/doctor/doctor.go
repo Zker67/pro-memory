@@ -29,11 +29,12 @@ type Report struct {
 }
 
 func Run(homeDir string, cfg config.Config) Report {
-	return RunWithHooks(homeDir, cfg, hook.StatusAll())
+	return RunWithHooks(homeDir, cfg, hook.ApplyDisabledHosts(hook.StatusAll(), cfg.Hosts.Disabled))
 }
 
 // RunWithHooks uses the same host inventory as the caller's hook management view.
 func RunWithHooks(homeDir string, cfg config.Config, hosts []hook.HostStatus) Report {
+	hosts = hook.ApplyDisabledHosts(hosts, cfg.Hosts.Disabled)
 	rep := Report{
 		HomeDir: homeDir,
 		Hooks:   hosts,
@@ -42,7 +43,11 @@ func RunWithHooks(homeDir string, cfg config.Config, hosts []hook.HostStatus) Re
 	// 1. Config file check
 	cfgPath := config.ConfigPath(homeDir)
 	if _, err := os.Stat(cfgPath); err == nil {
-		rep.Checks = append(rep.Checks, Check{Name: "config", Status: "ok", Detail: cfgPath})
+		detail := cfgPath
+		if !cfg.Service.Enabled {
+			detail += " (service disabled)"
+		}
+		rep.Checks = append(rep.Checks, Check{Name: "config", Status: "ok", Detail: detail})
 	} else {
 		rep.Checks = append(rep.Checks, Check{Name: "config", Status: "warn", Detail: "not initialized yet (run `pro-memory setup`)"})
 	}

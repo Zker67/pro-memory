@@ -18,7 +18,25 @@ type HostStatus struct {
 	ConfigPath string `json:"config_path"`
 	Exists     bool   `json:"exists"`
 	Installed  bool   `json:"installed"`
+	Disabled   bool   `json:"disabled,omitempty"`
 	Detail     string `json:"detail,omitempty"`
+}
+
+// ApplyDisabledHosts annotates a slice of HostStatus with per-host disabled flags.
+func ApplyDisabledHosts(statuses []HostStatus, disabled []string) []HostStatus {
+	if len(statuses) == 0 || len(disabled) == 0 {
+		return statuses
+	}
+	set := make(map[string]bool, len(disabled))
+	for _, h := range disabled {
+		set[strings.ToLower(strings.TrimSpace(h))] = true
+	}
+	out := make([]HostStatus, len(statuses))
+	for i, st := range statuses {
+		st.Disabled = set[strings.ToLower(strings.TrimSpace(st.Host))]
+		out[i] = st
+	}
+	return out
 }
 
 func AllHosts() []string {

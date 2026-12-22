@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/Zker67/pro-memory/internal/hook"
 	"github.com/Zker67/pro-memory/internal/llm"
 	"github.com/Zker67/pro-memory/internal/recall"
+	"github.com/Zker67/pro-memory/internal/syncer"
 )
 
 // KeyStatus tells where an API key comes from, never the key itself.
@@ -130,11 +132,64 @@ func (s *Service) Doctor() DoctorReport {
 	return doctor.RunWithHooks(s.home, s.Config(), s.HookStatus())
 }
 
+// ServiceStatus describes whether the pro-memory service is enabled and whether a background sync
+// worker currently holds sync.lock.
+type ServiceStatus struct {
+	Enabled           bool   `json:"enabled"`
+	BackgroundRunning bool   `json:"background_running"`
+	BackgroundState   string `json:"background_state,omitempty"` // "" | "waiting" | "running"
+	BackgroundPID     int    `json:"background_pid,omitempty"`
+}
+
+// ServiceStatus reads the persistent service toggle and live background worker lock.
+func (s *Service) ServiceStatus() ServiceStatus {
+	out := ServiceStatus{Enabled: s.Config().Service.Enabled}
+	if info, ok := syncer.ActiveLockInfo(s.home); ok {
+		out.BackgroundRunning = true
+		out.BackgroundState = info.State
+		out.BackgroundPID = info.PID
+	}
+	return out
+}
+
+// SetServiceEnabled persists service.enabled and, when turning off, stops any running background
+// sync worker holding sync.lock.
+func (s *Service) SetServiceEnabled(enabled bool) (ServiceStatus, error) {
+	if _, err := s.SetConfig("service.enabled", strconv.FormatBool(enabled)); err != nil {
+		return s.ServiceStatus(), err
+	}
+	if !enabled {
+		if _, err := syncer.StopBackground(s.home, 1500*time.Millisecond); err != nil {
+			return s.ServiceStatus(), err
+		}
+	}
+	return s.ServiceStatus(), nil
+}
+
+// SetHostDisabled toggles a single host in hosts.disabled without modifying host hook files.
+func (s *Service) SetHostDisabled(host string, disabled bool) (Config, error) {
+	s.cfgWrite.Lock()
+	defer s.cfgWrite.Unlock()
+	cfg, err := config.Load(s.home)
+	if err != nil {
+		return s.Config(), err
+	}
+	if err := cfg.SetHostDisabled(host, disabled); err != nil {
+		return s.Config(), err
+	}
+	if err := config.Save(s.home, cfg); err != nil {
+		return s.Config(), err
+	}
+	return s.ReloadConfig()
+}
+
 // Hosts lists the agent hosts pro-memory can hook into.
 func Hosts() []string { return hook.AllHosts() }
 
-// HookStatus reads each host's config and whether pro-memory's hooks are in it.
-func (s *Service) HookStatus() []HostStatus { return hook.StatusAllAtHome(s.hooksHome) }
+// HookStatus reads each host's config, whether pro-memory's hooks are in it, and whether it is disabled.
+func (s *Service) HookStatus() []HostStatus {
+	return hook.ApplyDisabledHosts(hook.StatusAllAtHome(s.hooksHome), s.Config().Hosts.Disabled)
+}
 
 // PreviewHook shows a host's config before and after installing (or removing) pro-memory's hooks,
 // exactly as ApplyHook would write it.

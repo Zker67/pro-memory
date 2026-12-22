@@ -9,6 +9,8 @@ import (
 	"github.com/Zker67/pro-memory/gui/kit"
 	"github.com/Zker67/pro-memory/gui/model"
 	"github.com/Zker67/pro-memory/gui/theme"
+	"github.com/Zker67/pro-memory/gui/views/settings"
+	"github.com/Zker67/pro-memory/pkg/app"
 )
 
 // spin is the icon name of the running state, drawn as a turning spinner.
@@ -30,6 +32,9 @@ type taskState struct {
 }
 
 func taskLook(m *model.Model) taskState {
+	if !m.ServiceStatus.Get().Enabled {
+		return taskState{"Power", "服务已关闭", theme.Warning, 0}
+	}
 	ss := m.SyncStatus.Get()
 	queued := ss.PendingJobs + ss.PendingCaptures
 	switch {
@@ -50,7 +55,29 @@ func taskLook(m *model.Model) taskState {
 func tasks(m *model.Model) {
 	c := ui.Current()
 	open := ui.NewSignal(false)
+	svcBusy := ui.NewSignal(false)
 	look := ui.NewMemoFunc(func() taskState { return taskLook(m) }, nil)
+	toggleService := func(enable bool) {
+		if svcBusy.Peek() {
+			return
+		}
+		svcBusy.Set(true)
+		kit.Async(c, func() (app.ServiceStatus, error) {
+			return m.Svc.SetServiceEnabled(enable)
+		}, func(_ app.ServiceStatus, err error) {
+			svcBusy.Set(false)
+			if err != nil {
+				kit.Fail(c, "切换服务状态失败", err)
+				return
+			}
+			m.Reload()
+			if enable {
+				kit.Done(c, "记忆服务已启动")
+			} else {
+				kit.Done(c, "记忆服务已关闭")
+			}
+		})
+	}
 	var anchor ui.Element
 	anchor = ui.ButtonBase().Label(func() string { return look.Get().text }).FocusRing(false).
 		Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(5), s.Height(28), s.Padding(0, 8), s.Cursor(s.CursorPointer),
@@ -63,11 +90,49 @@ func tasks(m *model.Model) {
 		})
 	})
 	ui.PopoverBase(anchor, open, func(panel ui.Element) {
-		panel.Style(kit.PopoverPanel, s.Width(380), s.Padding(0), s.Gap(0))
+		panel.Style(kit.PopoverPanel, s.Width(420), s.Padding(0), s.Gap(0))
 		ui.Row().Style(kit.Line, s.Padding(12, 14), s.BorderWidth(0, 0, 1, 0), s.BorderColor(theme.Line)).Children(func() {
 			ui.Dynamic(func() { stateIcon(look.Get(), 15) })
 			ui.Text(func() string { return look.Get().text }).Style(kit.Heading, kit.Fill)
 			ui.Text(func() string { return "上次整理 " + kit.Ago(m.SyncStatus.Get().LastSyncAt) }).Style(kit.Faint, kit.NoWrap)
+		})
+		ui.Row().Style(kit.Line, s.Gap(8), s.Padding(10, 14), s.BorderWidth(0, 0, 1, 0), s.BorderColor(theme.Line)).Children(func() {
+			ui.Column().Style(kit.Fill, s.Gap(2)).Children(func() {
+				ui.Row().Style(kit.Line, s.Gap(6)).Children(func() {
+					ui.Text("记忆服务").Style(s.FontSize(theme.TextMD), s.FontWeight(s.Medium))
+					ui.Dynamic(func() {
+						if m.ServiceStatus.Get().Enabled {
+							kit.Chip("运行中", theme.Success)
+						} else {
+							kit.Chip("已关闭", theme.InkSoft)
+						}
+					})
+				})
+				ui.Text(func() string {
+					st := m.ServiceStatus.Get()
+					if !st.Enabled {
+						return "已暂停全部宿主注入与后台整理"
+					}
+					if st.BackgroundRunning {
+						phase := "正在整理"
+						if st.BackgroundState == "waiting" {
+							phase = "等待空闲"
+						}
+						return fmt.Sprintf("后台进程 PID %d · %s", st.BackgroundPID, phase)
+					}
+					if n := len(m.Config.Get().Hosts.Disabled); n > 0 {
+						return fmt.Sprintf("已单独停用 %d 个宿主", n)
+					}
+					return "全部已装宿主正常工作"
+				}).Style(kit.Meta, kit.OneLine)
+			})
+			ui.Dynamic(func() {
+				if m.ServiceStatus.Get().Enabled {
+					kit.Button("关闭服务", func() { toggleService(false) }, kit.ButtonOptions{Small: true, Icon: "Power", Variant: kit.Ghost}).Disabled(svcBusy)
+				} else {
+					kit.Button("启动服务", func() { toggleService(true) }, kit.ButtonOptions{Small: true, Icon: "Power", Variant: kit.Primary}).Disabled(svcBusy)
+				}
+			})
 		})
 		ui.Column().Style(s.Padding(10, 14), s.Gap(6)).Children(func() {
 			line := func(label string, v func() int64) {
@@ -119,6 +184,10 @@ func tasks(m *model.Model) {
 				}, kit.ButtonOptions{Small: true, Variant: kit.Ghost})
 			})
 			ui.Box().Style(s.Grow(1))
+			kit.Button("服务与宿主", func() {
+				open.Set(false)
+				m.OpenSettings(settings.TabServiceHooks)
+			}, kit.ButtonOptions{Small: true, Variant: kit.Ghost})
 			kit.Button("查看日志", func() {
 				open.Set(false)
 				m.Navigate(model.Target{Page: model.PageOrganize, View: "log"})

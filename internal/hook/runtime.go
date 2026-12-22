@@ -144,6 +144,11 @@ func failOpenOutput(host, event string) []byte {
 // On timeout or error it always fails open so it never stalls or blocks the user's session.
 func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string, stdin io.Reader) ([]byte, error) {
 	startedAt := time.Now()
+	if !cfg.Service.Enabled || cfg.IsHostDisabled(host) {
+		out := failOpenOutput(host, event)
+		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, nil, 0, IncomingPayload{}, out)
+		return out, nil
+	}
 	needPromptCapture := event == EventPrompt && cfg.Collector.Mode != "wake"
 	if !cfg.Injection.Enabled && event != EventStop && !needPromptCapture {
 		out := failOpenOutput(host, event)

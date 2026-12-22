@@ -96,7 +96,7 @@ func TestHookChangesArePreviewedBeforeTheyAreWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt := mount(t, f)
-	clickOK(t, tt, "宿主 Hook")
+	clickOK(t, tt, "服务与宿主")
 	if !tt.HasText("Claude Code") || !tt.HasText("Hook 将调用：") {
 		t.Fatalf("hosts listed: %q", tt.Texts())
 	}
@@ -131,7 +131,7 @@ func TestCodexHookNeedsReviewAfterInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt := mount(t, f)
-	clickOK(t, tt, "宿主 Hook")
+	clickOK(t, tt, "服务与宿主")
 	if !tt.HasText("需检查信任设置") || !tt.HasText("预览卸载") {
 		t.Fatalf("installed Codex hooks without trust must show a warning: %q", tt.Texts())
 	}
@@ -152,5 +152,65 @@ func TestDoctorAndPolicyTabsRender(t *testing.T) {
 		if !tt.HasText(want) {
 			t.Fatalf("policy field %q: %q", want, tt.Texts())
 		}
+	}
+}
+
+func TestServiceToggleAutostartAndHostDisable(t *testing.T) {
+	f := uitest.New(t)
+	loginState := false
+	f.Model.CanOpenAtLoginFn = func() bool { return true }
+	f.Model.GetOpenAtLoginFn = func() bool { return loginState }
+	f.Model.SetOpenAtLoginFn = func(on bool) error {
+		loginState = on
+		return nil
+	}
+	f.Model.RefreshOpenAtLogin()
+
+	tt := mount(t, f)
+	clickOK(t, tt, "服务与宿主")
+	if !tt.HasText("运行中") || !tt.HasText("关闭服务") {
+		t.Fatalf("service running controls expected: %q", tt.Texts())
+	}
+
+	// Stop service
+	clickOK(t, tt, "关闭服务")
+	for i := 0; i < 10 && !tt.HasText("启动服务"); i++ {
+		uitest.Settle(tt)
+	}
+	if f.Svc.Config().Service.Enabled {
+		t.Fatal("expected service.enabled to become false")
+	}
+	if !tt.HasText("已关闭") || !tt.HasText("启动服务") {
+		t.Fatalf("expected stopped UI state: %q", tt.Texts())
+	}
+
+	// Start service back
+	clickOK(t, tt, "启动服务")
+	for i := 0; i < 10 && !tt.HasText("关闭服务"); i++ {
+		uitest.Settle(tt)
+	}
+	if !f.Svc.Config().Service.Enabled {
+		t.Fatal("expected service.enabled to become true")
+	}
+
+	// Toggle autostart
+	clickOK(t, tt, "开机自动启动")
+	if !loginState || !f.Model.OpenAtLogin.Peek() {
+		t.Fatalf("expected autostart enabled, loginState=%v signal=%v", loginState, f.Model.OpenAtLogin.Peek())
+	}
+
+	// Disable Claude Code specifically
+	clickOK(t, tt, "启用 Claude Code")
+	if !f.Svc.Config().IsHostDisabled("claude") {
+		t.Fatal("expected claude to be disabled")
+	}
+	if !tt.HasText("已停用") {
+		t.Fatalf("expected disabled chip for Claude Code: %q", tt.Texts())
+	}
+
+	// Re-enable Claude Code
+	clickOK(t, tt, "启用 Claude Code")
+	if f.Svc.Config().IsHostDisabled("claude") {
+		t.Fatal("expected claude to be re-enabled")
 	}
 }

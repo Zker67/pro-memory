@@ -158,7 +158,7 @@ func (s *Service) Fingerprint() string {
 		fmt.Fprintf(&b, "v%d;", v)
 	}
 	db := config.StateDBPath(s.home)
-	for _, p := range []string{db, db + "-wal", filepath.Join(s.home, "sync.log"), config.ConfigPath(s.home), store.GlobalProfilePath(s.home)} {
+	for _, p := range []string{db, db + "-wal", filepath.Join(s.home, "sync.log"), syncer.LockPath(s.home), config.ConfigPath(s.home), store.GlobalProfilePath(s.home)} {
 		if fi, err := os.Stat(p); err == nil {
 			fmt.Fprintf(&b, "%d:%d;", fi.ModTime().UnixNano(), fi.Size())
 		} else {
