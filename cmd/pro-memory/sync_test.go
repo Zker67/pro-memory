@@ -189,6 +189,60 @@ func TestPolicySplitResumesOnlyUnfinishedChildren(t *testing.T) {
 	}
 }
 
+func TestSyncSplitsOnlySizeBoundInputs(t *testing.T) {
+	for _, failure := range []string{"context_length", "output_truncated", "quota"} {
+		t.Run(failure, func(t *testing.T) {
+			var calls, first, second atomic.Int32
+			home, cfg, st := syncFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				raw, _ := io.ReadAll(r.Body)
+				a := strings.Contains(string(raw), "size-fixture-first")
+				b := strings.Contains(string(raw), "size-fixture-second")
+				switch {
+				case a && b:
+					switch failure {
+					case "context_length":
+						http.Error(w, `{"error":{"code":"context_length_exceeded"}}`, 400)
+					case "output_truncated":
+						fmt.Fprint(w, `{"choices":[{"message":{"content":"{"},"finish_reason":"length"}]}`)
+					case "quota":
+						http.Error(w, `{"error":{"code":"insufficient_quota","message":"maximum context length"}}`, 400)
+					}
+					return
+				case a:
+					first.Add(1)
+				case b:
+					second.Add(1)
+				default:
+					t.Error("lost normalized message content")
+				}
+				respondOK(w)
+			})
+			for _, id := range []string{"first", "second"} {
+				if err := st.EnqueueCapture(store.QueuedEvent{
+					ProjectKey: "demo", ProjectName: "demo", ProjectRoot: filepath.Join(home, "demo"),
+					SessionID: id, Host: "test", Text: "Remember this complete message size-fixture-" + id,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := captureStdout(t, func() error { return cmdSync(home, cfg, nil) })
+			if failure == "quota" {
+				if err == nil || calls.Load() != 1 {
+					t.Fatalf("quota failure should stop the batch: calls=%d err=%v", calls.Load(), err)
+				}
+				checkQueue(t, st, 0, 1, 0)
+				return
+			}
+			if err != nil || calls.Load() != 3 || first.Load() != 1 || second.Load() != 1 ||
+				!strings.Contains(out, `"size_splits": 1`) || !strings.Contains(out, `"policy_splits": 0`) {
+				t.Fatalf("calls=%d first=%d second=%d err=%v output=%q", calls.Load(), first.Load(), second.Load(), err, out)
+			}
+			checkQueue(t, st, 0, 0, 0)
+		})
+	}
+}
+
 func TestSyncRecoversOnlyUnfinishedJobs(t *testing.T) {
 	var calls atomic.Int32
 	home, cfg, st := syncFixture(t, func(w http.ResponseWriter, r *http.Request) {
@@ -236,6 +290,17 @@ func TestSyncDrainsPastRoundLimit(t *testing.T) {
 	}
 }
 
+func TestListPausedDoesNotInitializeStore(t *testing.T) {
+	home := t.TempDir()
+	out, err := captureStdout(t, func() error { return cmdSync(home, config.Default(), []string{"--list-paused"}) })
+	if err != nil || !strings.Contains(out, "No paused sync jobs.") {
+		t.Fatalf("uninitialized list: %q %v", out, err)
+	}
+	if _, err := os.Stat(config.StateDBPath(home)); !os.IsNotExist(err) {
+		t.Fatalf("listing a missing store must not initialize it: %v", err)
+	}
+}
+
 func TestListAndDropPausedJobs(t *testing.T) {
 	home, cfg, st := syncFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -265,7 +330,8 @@ func TestListAndDropPausedJobs(t *testing.T) {
 
 	out, err = captureStdout(t, func() error { return cmdSync(home, cfg, []string{"--list-paused"}) })
 	if err != nil || !strings.Contains(out, fmt.Sprintf(`"id": %d`, id)) || !strings.Contains(out, "reject-fixture") ||
-		!strings.Contains(out, `"cursor_id"`) || strings.Contains(out, "sk-abcdefghijklmnop") {
+		!strings.Contains(out, `"cursor_id"`) || !strings.Contains(out, `"failure_kind": "content_rejection"`) ||
+		strings.Contains(out, "sk-abcdefghijklmnop") {
 		t.Fatalf("list output: %q %v", out, err)
 	}
 

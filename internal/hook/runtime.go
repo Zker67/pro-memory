@@ -43,7 +43,7 @@ const (
 	LastSpawnWatermarkKey = "last_spawn_at"
 
 	spawnGuardSeconds     = 15
-	catchupBudget         = 250 * time.Millisecond
+	catchupBudget         = 50 * time.Millisecond
 	catchupSpawnFinishCap = 1000 * time.Millisecond
 	pendingDeliveryTTL    = 30 * time.Minute
 )
@@ -146,13 +146,13 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 	startedAt := time.Now()
 	if !cfg.Service.Enabled || cfg.IsHostDisabled(host) {
 		out := failOpenOutput(host, event)
-		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, nil, 0, IncomingPayload{}, out)
+		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, nil, 0, IncomingPayload{}, out, nil)
 		return out, nil
 	}
 	needPromptCapture := event == EventPrompt && cfg.Collector.Mode != "wake"
 	if !cfg.Injection.Enabled && event != EventStop && !needPromptCapture {
 		out := failOpenOutput(host, event)
-		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, nil, 0, IncomingPayload{}, out)
+		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, nil, 0, IncomingPayload{}, out, nil)
 		return out, nil
 	}
 
@@ -162,7 +162,7 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 	if host == HostCodex && (readErr != nil || parseErr != nil || strings.TrimSpace(string(raw)) == "null") {
 		// Never inject a fallback project's notes or act on a partially decoded prompt.
 		out := failOpenOutput(host, event)
-		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, fmt.Errorf("invalid Codex hook input"), len(raw), IncomingPayload{}, out)
+		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, fmt.Errorf("invalid Codex hook input"), len(raw), IncomingPayload{}, out, nil)
 		return out, nil
 	}
 
@@ -191,21 +191,40 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 	defer cancel()
 
 	type result struct {
-		out []byte
-		err error
+		stats        recallStats
+		sessionStore *store.Store
+		out          []byte
+		err          error
 	}
-	ch := make(chan result, 1)
+	ch := make(chan result)
 	go func() {
-		out, err := executeInner(ctx, homeDir, cfg, host, event, fallbackCWD, payload)
-		ch <- result{out: out, err: err}
+		var r result
+		if event == EventSessionStart {
+			proj := project.Resolve(payload.ResolveCWDForHost(host, fallbackCWD))
+			var header string
+			header, r.sessionStore = prepareSessionStart(homeDir, cfg, proj)
+			r.out, r.err = formatOutput(host, event, header)
+		} else {
+			r.out, r.err = executeInner(ctx, homeDir, cfg, host, event, fallbackCWD, payload, &r.stats)
+		}
+		select {
+		case ch <- r:
+		case <-ctx.Done():
+			_ = r.sessionStore.Close()
+		}
 	}()
 
 	var out []byte
 	var innerErr error
+	var stats recallStats
 	timedOut := false
 	select {
 	case r := <-ch:
 		innerErr = r.err
+		stats = r.stats
+		if event == EventSessionStart {
+			runCatchupWithStore(homeDir, cfg, catchupBudget, r.sessionStore)
+		}
 		if r.err != nil || len(r.out) == 0 {
 			out = failOpenOutput(host, event)
 		} else {
@@ -215,17 +234,26 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 		// Hard circuit breaker: fail open immediately.
 		timedOut = true
 		out = failOpenOutput(host, event)
-		maybeWriteHookTrace(homeDir, host, event, timeout, startedAt, timedOut, ctx.Err(), len(raw), payload, out)
+		maybeWriteHookTrace(homeDir, host, event, timeout, startedAt, timedOut, ctx.Err(), len(raw), payload, out, nil)
 		return out, nil
 	}
-	if event == EventSessionStart {
-		runBoundedCatchup(homeDir, cfg, catchupBudget)
-	}
-	maybeWriteHookTrace(homeDir, host, event, timeout, startedAt, timedOut, innerErr, len(raw), payload, out)
+	maybeWriteHookTrace(homeDir, host, event, timeout, startedAt, timedOut, innerErr, len(raw), payload, out, &stats)
 	return out, nil
 }
 
-func maybeWriteHookTrace(homeDir, host, event string, timeout time.Duration, startedAt time.Time, timedOut bool, err error, stdinLen int, payload IncomingPayload, out []byte) {
+// Copy only counters out of the worker after it finishes. A timed-out
+// invocation must never read the live worker or log prompts / candidate text.
+type recallStats struct {
+	Strategy        string `json:"strategy"`
+	Mode            string `json:"mode"`
+	ElapsedMS       int64  `json:"elapsed_ms"`
+	RouteMS         int64  `json:"route_ms"`
+	SharedRoutePass bool   `json:"shared_route_pass"`
+	Passes          int    `json:"selection_passes"`
+	Selected        int    `json:"selected"`
+}
+
+func maybeWriteHookTrace(homeDir, host, event string, timeout time.Duration, startedAt time.Time, timedOut bool, err error, stdinLen int, payload IncomingPayload, out []byte, stats *recallStats) {
 	if homeDir == "" {
 		return
 	}
@@ -254,6 +282,9 @@ func maybeWriteHookTrace(homeDir, host, event string, timeout time.Duration, sta
 		"out_len":                len(out),
 		"has_additional_context": strings.Contains(string(out), "additional_context") || strings.Contains(string(out), "additionalContext"),
 	}
+	if stats != nil && stats.Strategy != "" {
+		entry["recall"] = stats
+	}
 	if err != nil {
 		entry["error"] = err.Error()
 	}
@@ -281,18 +312,11 @@ func shouldCapturePrompt(ctx context.Context, cfg config.CollectorConfig, sessio
 	return !scheduled.Matches(sessionID, "user", clean)
 }
 
-func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, event, fallbackCWD string, payload IncomingPayload) ([]byte, error) {
+func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, event, fallbackCWD string, payload IncomingPayload, stats *recallStats) ([]byte, error) {
 	cwd := payload.ResolveCWDForHost(host, fallbackCWD)
 	proj := project.Resolve(cwd)
 
 	switch event {
-	case EventSessionStart:
-		contextText := buildSessionStartContext(homeDir, cfg, proj)
-		if contextText == "" {
-			return failOpenOutput(host, event), nil
-		}
-		return formatOutput(host, event, contextText)
-
 	case EventPrompt:
 		if cfg.Sync.AutoTrigger && llm.NewClient(homeDir, cfg).Ready() == nil {
 			_ = syncer.TouchActivity(homeDir)
@@ -375,6 +399,9 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 
 		engine := recall.NewEngine(homeDir, cfg, st)
 		res, err := engine.Recall(ctx, proj.Key, promptText, cfg.Injection.RecallLimit, alreadyInjected, staticCache, "")
+		if tr := res.Trace; tr != nil {
+			*stats = recallStats{Strategy: tr.Strategy, Mode: res.ModeUsed, ElapsedMS: tr.ElapsedMS, RouteMS: tr.RouteElapsedMS, SharedRoutePass: tr.SharedRoutePass, Passes: tr.Passes, Selected: len(res.Facts)}
+		}
 		if err != nil {
 			return failOpenOutput(host, event), nil
 		}
@@ -635,17 +662,26 @@ func withinWindow(st *store.Store, key string, now int64, windowSec int) bool {
 // (CreateProcessW on Windows) has started, the parent waits for cmd.Start() to finish before exiting so no suspended
 // zombie child process can ever be leaked.
 func runBoundedCatchup(homeDir string, cfg config.Config, budget time.Duration) {
-	if !cfg.Sync.AutoTrigger || syncer.IsLocked(homeDir) {
-		return
-	}
-	if err := llm.NewClient(homeDir, cfg).Ready(); err != nil {
+	runCatchupWithStore(homeDir, cfg, budget, nil)
+}
+
+// Takes ownership of the header's open store. A slow check may still be
+// unwinding after the deadline, so only its worker may close the connection.
+func runCatchupWithStore(homeDir string, cfg config.Config, budget time.Duration, st *store.Store) {
+	if !cfg.Sync.AutoTrigger || syncer.IsLocked(homeDir) || llm.NewClient(homeDir, cfg).Ready() != nil {
+		_ = st.Close()
 		return
 	}
 	var state atomic.Int32
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		maybeSpawnCatchupSync(homeDir, cfg, &state)
+		if st == nil {
+			maybeSpawnCatchupSync(homeDir, cfg, &state)
+			return
+		}
+		defer st.Close()
+		checkCatchupStore(homeDir, cfg, &state, st)
 	}()
 	if budget <= 0 {
 		<-done
@@ -679,6 +715,10 @@ func maybeSpawnCatchupSync(homeDir string, cfg config.Config, state *atomic.Int3
 	}
 	defer st.Close()
 
+	checkCatchupStore(homeDir, cfg, state, st)
+}
+
+func checkCatchupStore(homeDir string, cfg config.Config, state *atomic.Int32, st *store.Store) {
 	now := time.Now().Unix()
 	if withinWindow(st, LastSpawnWatermarkKey, now, spawnGuardSeconds) {
 		return
@@ -744,20 +784,24 @@ func wrapContext(header, body string) string {
 }
 
 func buildSessionStartContext(homeDir string, cfg config.Config, proj project.Identity) string {
+	header, st := prepareSessionStart(homeDir, cfg, proj)
+	_ = st.Close()
+	return header
+}
+
+func prepareSessionStart(homeDir string, cfg config.Config, proj project.Identity) (string, *store.Store) {
 	projNotesPath, mode := store.ResolveProjectNotesPath(homeDir, proj)
 	needIndex := mode == "repo" || cfg.Limits.ProjectIndexMaxLines > 0
 	var st *store.Store
 	if needIndex || cfg.Injection.HubLightHeader {
-		if opened, err := store.Open(homeDir, config.StateDBPath(homeDir)); err == nil {
-			st = opened
-			defer st.Close()
-		}
+		st, _ = store.Open(homeDir, config.StateDBPath(homeDir))
 	}
 	globalMD, _ := store.ReadMarkdown(store.GlobalProfilePath(homeDir))
+	globalMD = uniqueNoteBullets(globalMD)
 	// role=hub roots get a light header; sub-project notes are mounted on demand at prompt time.
 	if cfg.Injection.HubLightHeader {
 		if hub, ok := lookupHub(st, proj); ok {
-			return buildHubLightContext(globalMD, mode, hub)
+			return buildHubLightContext(globalMD, mode, hub), st
 		}
 	}
 
@@ -772,6 +816,7 @@ func buildSessionStartContext(homeDir string, cfg config.Config, proj project.Id
 		indexSection = st.BuildBootIndexSection(proj, projectMD, cfg.Limits.ProjectIndexMaxLines, cfg.Limits.ProjectIndexMaxBytes, time.Now().Unix())
 	}
 
+	projectMD = uniqueNoteBullets(projectMD)
 	// Static header only: read bounded global profile + project notes (+ bounded index slot after notes).
 	var sections []string
 	if globalMD != "" {
@@ -781,7 +826,7 @@ func buildSessionStartContext(homeDir string, cfg config.Config, proj project.Id
 		sections = append(sections, fmt.Sprintf("[Project Notes: %s]\n%s", proj.Name, projectMD))
 	}
 	if len(sections) == 0 {
-		return ""
+		return "", st
 	}
 	// The index slot only extends an existing header; it never creates one on its own.
 	if indexSection != "" {
@@ -791,7 +836,7 @@ func buildSessionStartContext(homeDir string, cfg config.Config, proj project.Id
 	if indexSection != "" {
 		digestInput += "\n" + indexSection
 	}
-	return assembleStaticHeader(mode, sections, digestInput)
+	return assembleStaticHeader(mode, sections, digestInput), st
 }
 
 // assembleStaticHeader wraps SessionStart sections with the shared precedence/anti-reread header and digest footer.
@@ -821,6 +866,7 @@ func shouldSkipCursorToolDelivery(toolName string) bool {
 
 var (
 	attachmentPlaceholderRe = regexp.MustCompile(`(?i)\[(?:image|img|file|attachment|screenshot|audio|video)(?:\s*#?\d+)?\]`)
+	continuationRe          = regexp.MustCompile(`^(?:好的?|行|可以|嗯|那|你|麻烦你)?(?:你|请)?(?:就|再|直接)?(?:继续|接着|接下来|赶紧)(?:往下|帮我|把它|全部|都)?(?:做|改|推进|处理|执行|完成|弄|跑|看看|检查|加油|搞)?(?:下去|一下|完|好|吧|就行|就好|即可)?$`)
 	shortChoiceReplyRe      = regexp.MustCompile(`^(?:(?:好的|可以|行|ok|okay|嗯))?(?:(?:按|选|照)(?:第?[1-9一二三四五](?:种|个|条|项)|方案[1-9a-d一二三四五]|(?:你|您)的?(?:建议|方案|思路|说的)|这(?:个|套)?(?:方案|建议)?)|就这么|直接)(?:直接)?(?:动手|开始)?(?:改|做|来|办|干|执行|实施|推进|落地)?(?:吧|就行|就好|即可)?$`)
 )
 
@@ -836,6 +882,7 @@ var lowSignalShortPrompts = map[string]bool{
 	"sure": true, "done": true, "lgtm": true, "nice": true, "good": true,
 	"thanks": true, "thankyou": true, "continue": true, "goon": true,
 	"goahead": true, "proceed": true, "looks good": true, "looksgood": true,
+	"keepgoing": true, "pleasecontinue": true, "pleaseproceed": true, "letsgowiththat": true, "继续继续": true, "那就这样吧": true, "现在怎么样了": true, "进度怎么样了": true,
 	"tryagain": true, "hello": true, "hi": true,
 }
 
@@ -850,7 +897,7 @@ func shouldSkipPromptRecall(prompt string) bool {
 		return true
 	}
 	if len([]rune(norm)) <= 16 {
-		if lowSignalShortPrompts[norm] || shortChoiceReplyRe.MatchString(norm) {
+		if lowSignalShortPrompts[norm] || shortChoiceReplyRe.MatchString(norm) || continuationRe.MatchString(norm) {
 			return true
 		}
 	}

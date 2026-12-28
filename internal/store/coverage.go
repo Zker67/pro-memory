@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -43,6 +44,48 @@ func OpenReadOnly(homeDir, dbPath string) (*Store, error) {
 type HookActivity struct {
 	SessionIDs map[string]bool
 	Captures   map[string]int
+}
+
+// SessionAdoption counts retained (session, fact) pairs assessed by the
+// consolidator. Pending injections and static headers have no attribution.
+type SessionAdoption struct {
+	Attributed int
+	Used       int
+}
+
+// RecallAdoption reads only ledger columns for the requested sessions. Missing
+// schema or a timeout must not invalidate the separate coverage diagnostic.
+func (s *Store) RecallAdoption(ctx context.Context, sessionIDs []string) (SessionAdoption, error) {
+	var counts SessionAdoption
+	for ids := range slices.Chunk(mergeUniqueIDs(sessionIDs), 500) {
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT attributed_fact_ids, used_fact_ids FROM inject_state
+			WHERE session_id IN (`+placeholders(len(args))+`) AND attributed_fact_ids <> ''`, args...)
+		if err != nil {
+			return SessionAdoption{}, err
+		}
+		for rows.Next() {
+			var attributedCSV, usedCSV string
+			if err := rows.Scan(&attributedCSV, &usedCSV); err != nil {
+				rows.Close()
+				return SessionAdoption{}, err
+			}
+			used := splitIDSet(usedCSV)
+			for id := range splitIDSet(attributedCSV) {
+				counts.Attributed++
+				if used[id] {
+					counts.Used++
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return SessionAdoption{}, err
+		}
+	}
+	return counts, nil
 }
 
 // HookActivitySince reads both signals from one snapshot. A prompt dedup row

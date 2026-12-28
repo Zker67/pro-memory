@@ -59,6 +59,10 @@ type SyncJobInfo struct {
 	// Preview is the redacted, whitespace-collapsed first message; CursorID locates it in its source.
 	Preview  string `json:"preview,omitempty"`
 	CursorID int64  `json:"cursor_id,omitempty"`
+	// The first message identifies its own stream, including within mixed-source jobs.
+	CursorSource  string `json:"-"`
+	CursorProject string `json:"-"`
+	FailureKind   string `json:"failure_kind,omitempty"`
 }
 
 // ListSyncJobs lists the staged batches, paused ones first, without touching them.
@@ -97,6 +101,7 @@ func scanSyncJobInfo(row interface{ Scan(...any) error }) (SyncJobInfo, error) {
 		} `json:"project"`
 		Text     string `json:"text"`
 		CursorID int64  `json:"cursor_id"`
+		Source   string `json:"source"`
 	}
 	if json.Unmarshal(blob, &msgs) == nil {
 		j.Messages = len(msgs)
@@ -114,6 +119,8 @@ func scanSyncJobInfo(row interface{ Scan(...any) error }) (SyncJobInfo, error) {
 		if len(msgs) > 0 {
 			j.Preview = syncJobPreview(msgs[0].Text)
 			j.CursorID = msgs[0].CursorID
+			j.CursorSource = msgs[0].Source
+			j.CursorProject = msgs[0].Project.Key
 		}
 	}
 	return j, nil

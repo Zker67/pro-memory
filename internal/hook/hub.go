@@ -136,11 +136,17 @@ func buildMountBody(homeDir string, target store.ProjectRecord, recalled []store
 	if md == "" {
 		return ""
 	}
+	var sameProject []store.Fact
+	for _, f := range recalled {
+		if f.Scope == store.ScopeProject && f.ProjectKey == target.Key {
+			sameProject = append(sameProject, f)
+		}
+	}
 	var out []string
 	size := 0
-	for _, raw := range strings.Split(md, "\n") {
+	for _, raw := range strings.Split(uniqueNoteBullets(md), "\n") {
 		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "<!--") || repeatsRecalledCard(line, recalled) {
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "<!--") || repeatsRecalledCard(line, sameProject) {
 			continue
 		}
 		if len(out) >= hubMountMaxLines || size+len(line)+1 > hubMountMaxBytes {
@@ -152,32 +158,35 @@ func buildMountBody(homeDir string, target store.ProjectRecord, recalled []store
 	return strings.Join(out, "\n")
 }
 
-// repeatsRecalledCard matches a notes bullet against recalled cards after stripping the "- [category] " prefix
-// and a trailing ellipsis, since notes.md bullets are often truncated copies of the full fact text.
+// A shorter card cannot cover a note that adds a caveat or a conflicting value.
+// Accept a complete leading sentence or an explicitly clipped prefix.
 func repeatsRecalledCard(line string, recalled []store.Fact) bool {
-	core := notesLineCore(line)
+	if len(recalled) == 0 {
+		return false
+	}
+	core := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "-"))
+	category := "fact"
+	if strings.HasPrefix(core, "[") {
+		if end := strings.Index(core, "]"); end > 0 {
+			category = core[1:end]
+			core = strings.TrimSpace(core[end+1:])
+		}
+	}
+	clipped := strings.HasSuffix(core, "…") || strings.HasSuffix(core, "...")
+	core = comparableBullet(strings.TrimSuffix(strings.TrimSuffix(core, "…"), "..."))
 	if len([]rune(core)) < 8 {
 		return false
 	}
 	for _, f := range recalled {
-		c := strings.TrimSpace(f.Content)
-		if c != "" && (strings.Contains(c, core) || strings.Contains(core, c)) {
+		if f.Category != "" && f.Category != category {
+			continue
+		}
+		c := comparableBullet(f.Content)
+		if c == core || strings.HasPrefix(c, core+"。") || strings.HasPrefix(c, core+". ") || (clipped && strings.HasPrefix(c, core)) {
 			return true
 		}
 	}
 	return false
-}
-
-func notesLineCore(line string) string {
-	core := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "-"))
-	if strings.HasPrefix(core, "[") {
-		if end := strings.Index(core, "]"); end > 0 {
-			core = strings.TrimSpace(core[end+1:])
-		}
-	}
-	core = strings.TrimSuffix(core, "…")
-	core = strings.TrimSuffix(core, "...")
-	return strings.TrimSpace(core)
 }
 
 func formatMountBlock(m hubMount) string {

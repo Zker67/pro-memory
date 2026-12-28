@@ -1019,6 +1019,7 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		"messages_read":             worker.messages,
 		"filtered_scheduled_inputs": worker.filtered,
 		"policy_splits":             worker.splits,
+		"size_splits":               worker.sizeSplits,
 		"wake_watermark":            lastWakeMax,
 		"queue_drained":             totalQueueDrained,
 		"projects":                  worker.summaries,
@@ -1034,7 +1035,15 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 // takes the sync lock: listing is read only and the drop deletes only a row
 // that is still paused, so it cannot race a running batch.
 func cmdSyncPaused(homeDir string, dropID int64) error {
-	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	open := store.OpenReadOnly
+	if dropID > 0 {
+		open = store.Open
+	}
+	st, err := open(homeDir, config.StateDBPath(homeDir))
+	if dropID == 0 && os.IsNotExist(err) {
+		fmt.Println("No paused sync jobs.")
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -1060,6 +1069,12 @@ func cmdSyncPaused(homeDir string, dropID int64) error {
 	if len(paused) == 0 {
 		fmt.Println("No paused sync jobs.")
 		return nil
+	}
+	kinds := syncer.RecentFailureKinds(homeDir)
+	for i, job := range paused {
+		paused[i].FailureKind = kinds[syncer.FailureTarget{
+			Source: job.CursorSource, ProjectKey: job.CursorProject, CursorID: job.CursorID, Messages: job.Messages,
+		}]
 	}
 	printJSON(map[string]any{"paused": paused})
 	return nil

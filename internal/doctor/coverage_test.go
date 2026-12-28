@@ -182,3 +182,44 @@ func TestCoverageSkipsBusyMissingAndIncompatibleDatabases(t *testing.T) {
 		t.Fatal("doctor created an uninitialized home")
 	}
 }
+
+func TestHostAdoptionUsesActiveSessionLedgers(t *testing.T) {
+	home, st, wake, db := coverageFixture(t)
+	now := time.Now().Unix()
+	hosts := []hook.HostStatus{{Host: "codex", Installed: true}, {Host: "cursor", Installed: true}, {Host: "gemini", Installed: true}}
+	if _, err := db.Exec(`INSERT INTO sessions VALUES
+		('codex','private-a',?1,'',0),('codex','private-b',?1,'',0),('codex','private-a',?1,'',0),
+		('cursor','private-c',?1,'',0),('gemini','pending',?1,'',0),
+		('codex','shared',?1,'',0),('claude-code','shared',?1,'',0),
+		('codex','child',?1,'',1),('codex','expired',?2,'',0)`, now, now-8*86400); err != nil {
+		t.Fatal(err)
+	}
+	for _, sid := range []string{"private-a", "private-b", "private-c", "pending", "shared", "child", "expired"} {
+		if err := st.RecordInjectedFactIDs(sid, []string{"mem_a", "mem_b", "mounted:repo"}); err != nil {
+			t.Fatal(err)
+		}
+		if sid == "pending" {
+			continue
+		}
+		used := []string{"mem_a"}
+		if sid == "private-c" {
+			used = nil
+		}
+		if _, _, err := st.RecordSessionRecallAttribution([]string{sid}, []string{"mem_a", "mem_b"}, used); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := st.RecordSessionRecallAttribution([]string{"private-a"}, []string{"mem_a", "mem_b"}, []string{"mem_a", "mem_b"}); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := store.OpenReadOnly(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	got := buildHostCoverageCheck(wake, ro, hosts)
+	if got.Status != "ok" || !strings.Contains(got.Detail, "codex=3/4 (75.0%), cursor=0/2 (0.0%), gemini=n/a") ||
+		strings.Contains(got.Detail, "private") || strings.Contains(got.Detail, "mem_") {
+		t.Fatalf("unexpected adoption details: %+v", got)
+	}
+}

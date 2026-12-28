@@ -31,6 +31,10 @@ type RouteResult struct {
 // Ambiguous short-term local hits in decision mode are passed as hints to Jev instead of blind short-circuiting.
 // Semantic path: Jev decision-model routing over the active project registry (always enabled in hub dirs when decision mode is active).
 func (e *Engine) RouteProjects(ctx context.Context, currentProjectKey, query, modeOverride string) RouteResult {
+	return e.routeProjects(ctx, currentProjectKey, query, modeOverride, nil)
+}
+
+func (e *Engine) routeProjects(ctx context.Context, currentProjectKey, query, modeOverride string, batch *routeBatch) RouteResult {
 	if !e.cfg.Recall.CrossProject {
 		return RouteResult{Source: "none"}
 	}
@@ -114,7 +118,7 @@ func (e *Engine) RouteProjects(ctx context.Context, currentProjectKey, query, mo
 		return RouteResult{Source: "none", CurrentIsHub: isHub}
 	}
 
-	targets, noul, err := e.routeProjectsWithJev(ctx, curRec, hasCur, currentProjectKey, query, limit, weakHintKeys, !fullSemanticRoute)
+	targets, noul, err := e.routeProjectsWithJev(ctx, curRec, hasCur, currentProjectKey, query, limit, weakHintKeys, !fullSemanticRoute, batch)
 	targets = e.filterRealm(curRec.Realm, targets)
 	if err != nil || len(targets) == 0 {
 		return RouteResult{Source: "none", CurrentIsHub: isHub, RouteNoul: noul}
@@ -157,7 +161,7 @@ type projectCandidateEntry struct {
 	Hint    bool
 }
 
-func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectRecord, hasCur bool, currentProjectKey, query string, limit int, weakHintKeys map[string]bool, hintsOnly bool) ([]store.ProjectRecord, float64, error) {
+func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectRecord, hasCur bool, currentProjectKey, query string, limit int, weakHintKeys map[string]bool, hintsOnly bool, batch *routeBatch) ([]store.ProjectRecord, float64, error) {
 	apiKey, _ := e.cfg.ResolveRecallAPIKey(e.homeDir)
 	if apiKey == "" {
 		return nil, 0, errors.New("missing recall API key")
@@ -261,7 +265,7 @@ func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectR
 			},
 		},
 	}
-	resp1, err := e.callSystemOne(ctx, apiKey, payload1)
+	resp1, err := e.routeFirstPass(ctx, apiKey, currentProjectKey, query, payload1, batch)
 	if err != nil {
 		return nil, 0, err
 	}

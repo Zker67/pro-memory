@@ -56,13 +56,25 @@ func buildHostCoverageCheck(wake collector.WakeAdapter, st *store.Store, hosts [
 	if err != nil {
 		return skip("hook history unavailable (locked, timed out or incompatible schema)")
 	}
-	var parts []string
+	// inject_state is keyed only by native session id. Do not attribute
+	// collisions between hosts, including disabled hosts, to either one.
+	hostCount := make(map[string]int)
+	for _, ids := range sessions {
+		for _, id := range ids {
+			hostCount[id]++
+		}
+	}
+	var parts, adoption []string
 	for _, host := range active {
 		ids := sessions[host]
 		matched := 0
+		var unambiguous []string
 		for _, id := range ids {
 			if evidence.SessionIDs[id] {
 				matched++
+				if hostCount[id] == 1 {
+					unambiguous = append(unambiguous, id)
+				}
 			}
 		}
 		part := fmt.Sprintf("%s=%d/%d", host, matched, len(ids))
@@ -78,8 +90,18 @@ func buildHostCoverageCheck(wake collector.WakeAdapter, st *store.Store, hosts [
 			}
 		}
 		parts = append(parts, part)
+		counts, err := st.RecallAdoption(ctx, unambiguous)
+		switch {
+		case err != nil:
+			adoption = append(adoption, host+"=unavailable")
+		case counts.Attributed == 0:
+			adoption = append(adoption, host+"=n/a")
+		default:
+			adoption = append(adoption, fmt.Sprintf("%s=%d/%d (%.1f%%)", host, counts.Used, counts.Attributed, 100*float64(counts.Used)/float64(counts.Attributed)))
+		}
 	}
 	check.Detail = fmt.Sprintf("last %dd: %s", coverageDays, strings.Join(parts, ", "))
+	check.Detail += "; active session ledger (used/attributed): " + strings.Join(adoption, ", ")
 	if check.Status == "warn" {
 		check.Detail += "; check host settings and trust in /hooks (Codex), or enable PRO_MEMORY_HOOK_TRACE=1"
 	}

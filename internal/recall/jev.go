@@ -50,6 +50,7 @@ type DecisionTrace struct {
 	Passes            int              `json:"passes"`
 	ElapsedMS         int64            `json:"elapsed_ms"`
 	RouteElapsedMS    int64            `json:"route_elapsed_ms,omitempty"`
+	SharedRoutePass   bool             `json:"shared_route_pass,omitempty"`
 	RouteNoul         float64          `json:"route_noul,omitempty"`
 	Candidates        []CandidateTrace `json:"candidates,omitempty"`
 }
@@ -57,8 +58,8 @@ type DecisionTrace struct {
 // Result describes recalled facts along with which engine produced them.
 type Result struct {
 	Facts          []store.Fact          `json:"facts"`
-	ModeUsed       string                `json:"mode_used"`                 // local | decision | local (fallback)
-	DecisionNoul   float64               `json:"decision_noul,omitempty"`   // 0..1 when decision model evaluated
+	ModeUsed       string                `json:"mode_used"`               // local | decision | local (fallback)
+	DecisionNoul   float64               `json:"decision_noul,omitempty"` // 0..1 when decision model evaluated
 	FallbackErr    string                `json:"fallback_err,omitempty"`
 	RoutedProjects []store.ProjectRecord `json:"routed_projects,omitempty"` // external projects routed for cross-project recall
 	RouteSource    string                `json:"route_source,omitempty"`    // none | local | jev
@@ -106,8 +107,22 @@ func (e *Engine) Recall(ctx context.Context, projectKey, query string, limit int
 		mode = modeOverride
 	}
 
+	if mode == "decision" && (modeOverride == "" || modeOverride == "auto") {
+		if f, ok := e.lookupIdentifier(ctx, projectKey, query, excludeIDs, staticContext); ok {
+			return Result{ModeUsed: "local", Facts: []store.Fact{f}, Trace: &DecisionTrace{Strategy: "exact_identifier", PoolSize: 1, ElapsedMS: time.Since(started).Milliseconds()}}, nil
+		}
+	}
+	// Leave enough time for the existing local fallback and delivery before
+	// the host hard deadline. Unbounded CLI and explicit local searches are unchanged.
+	decisionCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok && mode == "decision" && time.Until(deadline) > 300*time.Millisecond {
+		var cancel context.CancelFunc
+		decisionCtx, cancel = context.WithDeadline(ctx, deadline.Add(-100*time.Millisecond))
+		defer cancel()
+	}
 	routeStarted := time.Now()
-	route := e.RouteProjects(ctx, projectKey, query, modeOverride)
+	batch := &routeBatch{query: query, exclude: excludeIDs, static: staticContext}
+	route := e.routeProjects(decisionCtx, projectKey, query, modeOverride, batch)
 	routeElapsedMS := time.Since(routeStarted).Milliseconds()
 
 	var extraKeys []string
@@ -122,7 +137,13 @@ func (e *Engine) Recall(ctx context.Context, projectKey, query string, limit int
 	var res Result
 	var err error
 	if mode == "decision" {
-		res, err = e.recallWithJev(ctx, projectKey, extraKeys, projectNames, query, limit, excludeIDs, staticContext)
+		if len(extraKeys) > 0 {
+			batch = nil
+		}
+		res, err = e.recallWithJev(decisionCtx, projectKey, extraKeys, projectNames, query, limit, excludeIDs, staticContext, batch)
+		if res.Trace != nil && batch != nil && batch.response != nil {
+			res.Trace.SharedRoutePass = true
+		}
 		if err != nil {
 			if !e.cfg.Recall.FallbackLocal {
 				return Result{
@@ -180,7 +201,6 @@ func (e *Engine) Recall(ctx context.Context, projectKey, query string, limit int
 		}
 	}
 
-	res.Facts = collapseNearDuplicates(res.Facts)
 	if res.Trace != nil {
 		res.Trace.ElapsedMS = time.Since(started).Milliseconds()
 		res.Trace.RouteElapsedMS = routeElapsedMS
@@ -238,7 +258,7 @@ func (e *Engine) recallLocal(ctx context.Context, projectKey string, extraKeys [
 	}
 	staticLines := tokenizeStaticLines(staticContext)
 	var out []store.Fact
-	var keptTokens []map[string]bool
+	var seen cardSet
 	for _, f := range raw {
 		// Gate strictly on pure lexical relevance (excluding project locality & recency bonuses)
 		// so generic words do not bypass min_score and pollute the prompt context.
@@ -252,18 +272,9 @@ func (e *Engine) recallLocal(ctx context.Context, projectKey string, extraKeys [
 			continue
 		}
 		// A paraphrase of an already selected card adds no information; leave the slot for a distinct fact.
-		toks := store.DedupTokens(f.Content)
-		nearDup := false
-		for _, k := range keptTokens {
-			if store.IsNearDuplicate(toks, k) {
-				nearDup = true
-				break
-			}
-		}
-		if nearDup {
+		if !seen.accept(f) {
 			continue
 		}
-		keptTokens = append(keptTokens, toks)
 		out = append(out, f)
 		if len(out) >= limit {
 			break
@@ -404,7 +415,7 @@ func (e *Engine) buildCandidatePool(ctx context.Context, projectKey string, extr
 //   - Pool > 24:  Pass 1 `needs_memory` + `rank` (Choice with null criteria) -> Pass 2 parallel
 //                 `fit::Mxx` Noul over Top-K shortlist (gracefully falls back to Pass 1 probability
 //                 cutoff if remaining ctx budget is tight).
-func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys []string, projectNames map[string]string, query string, limit int, excludeIDs map[string]bool, staticContext string) (Result, error) {
+func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys []string, projectNames map[string]string, query string, limit int, excludeIDs map[string]bool, staticContext string, batch *routeBatch) (Result, error) {
 	apiKey, _ := e.cfg.ResolveRecallAPIKey(e.homeDir)
 	if apiKey == "" {
 		return Result{}, fmt.Errorf("missing recall API key (set env %s or `pro-memory config set recall.api_key <key>`)", e.cfg.Recall.APIKeyEnv)
@@ -415,14 +426,15 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 		return Result{}, err
 	}
 
-	poolCap := e.cfg.Recall.MaxCandidates
-	if poolCap <= 0 || poolCap > 255 {
-		poolCap = config.DefaultMaxCandidates
-	}
-
-	candidates, lexicalHits, err := e.buildCandidatePool(ctx, projectKey, extraKeys, query, poolCap, excludeIDs, staticContext)
-	if err != nil {
-		return Result{}, err
+	var candidates []store.Fact
+	var lexicalHits int
+	if batch != nil && batch.response != nil {
+		candidates, lexicalHits = batch.pool, batch.lexicalHits
+	} else {
+		candidates, lexicalHits, err = e.buildCandidatePool(ctx, projectKey, extraKeys, query, e.poolCap(), excludeIDs, staticContext)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 	if len(candidates) == 0 {
 		return Result{
@@ -437,15 +449,7 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 
 	ws := e.resolveWorkspaceContext(projectKey)
 	now := time.Now()
-	entries := make([]candidateEntry, 0, len(candidates))
-	for i, f := range candidates {
-		entries = append(entries, candidateEntry{
-			ShortID: formatShortID("M", i+1),
-			Scope:   formatFactScope(f, projectKey, projectNames),
-			Fact:    f,
-		})
-	}
-
+	entries := factEntries(candidates, projectKey, projectNames)
 	minNoul := e.cfg.Recall.MinNoul
 	if minNoul <= 0 || minNoul >= 1 {
 		minNoul = config.DefaultMinNoul
@@ -497,6 +501,7 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 
 		selectedIDs := make(map[string]bool)
 		var selected []store.Fact
+		var seen cardSet
 		if needsAns.Noul >= minNoul {
 			for _, item := range ranked {
 				if item.fitNoul < minNoul {
@@ -504,6 +509,9 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 				}
 				f := item.ent.Fact
 				f.Score = item.fitNoul
+				if !seen.accept(f) {
+					continue
+				}
 				selected = append(selected, f)
 				selectedIDs[f.ID] = true
 				if len(selected) >= limit {
@@ -541,24 +549,14 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 
 	// Strategy B: Large pool (> 24) -> Pass 1 Choice coarse ranking (null criteria, zero text duplication)
 	// followed by Pass 2 parallel Noul verification on the Top-K shortlist.
-	statePass1 := buildFactRecallState(ws, outbound, entries, now)
-	choiceCriteria := make(map[string]any, len(entries))
-	for _, ent := range entries {
-		choiceCriteria[ent.ShortID] = nil
+	var resp1 systemOneResponse
+	if batch != nil && batch.response != nil {
+		resp1 = *batch.response
+	} else {
+		resp1, err = e.callSystemOne(ctx, apiKey, map[string]any{
+			"model": e.cfg.Recall.Model, "state": buildFactRecallState(ws, outbound, entries, now), "questions": rankingQuestions(entries),
+		})
 	}
-	payload1 := map[string]any{
-		"model": e.cfg.Recall.Model,
-		"state": statePass1,
-		"questions": map[string]any{
-			"needs_memory": buildNeedsMemoryQuestion(),
-			"rank": map[string]any{
-				"type":         "choice",
-				"instructions": "Which candidate in `candidates` is most directly relevant and helpful for answering `user_prompt` in `workspace`?",
-				"criteria":     choiceCriteria,
-			},
-		},
-	}
-	resp1, err := e.callSystemOne(ctx, apiKey, payload1)
 	if err != nil {
 		return Result{}, err
 	}
@@ -661,12 +659,16 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 
 			selectedIDs := make(map[string]bool)
 			var selected []store.Fact
+			var seen cardSet
 			for _, v := range ver {
 				if v.fitNoul < minNoul {
 					break
 				}
 				f := v.ent.Fact
 				f.Score = v.fitNoul
+				if !seen.accept(f) {
+					continue
+				}
 				selected = append(selected, f)
 				selectedIDs[f.ID] = true
 				if len(selected) >= limit {
@@ -706,6 +708,7 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 	// use calibrated relative Choice probability cutoff instead of blind top-K fill.
 	selectedIDs := make(map[string]bool)
 	var selected []store.Fact
+	var seen cardSet
 	if len(coarse) > 0 {
 		topProb := coarse[0].prob
 		minProb := topProb * 0.25
@@ -724,6 +727,9 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 			}
 			f := coarse[i].ent.Fact
 			f.Score = coarse[i].prob
+			if !seen.accept(f) {
+				continue
+			}
 			selected = append(selected, f)
 			selectedIDs[f.ID] = true
 		}
@@ -902,79 +908,6 @@ func minInt(a, b int) int {
 	return b
 }
 
-// tokenizeStaticLines prepares per-line token sets for fuzzy static-context deduplication
-// so paraphrased facts already present in global/profile.md or project notes.md are not re-injected.
-func tokenizeStaticLines(staticContext string) []map[string]bool {
-	if strings.TrimSpace(staticContext) == "" {
-		return nil
-	}
-	rawLines := strings.Split(staticContext, "\n")
-	out := make([]map[string]bool, 0, len(rawLines))
-	for _, line := range rawLines {
-		toks := extractDedupTokens(line)
-		if len(toks) >= 3 {
-			out = append(out, toks)
-		}
-	}
-	return out
-}
-
-func isCoveredByStaticContext(staticContext string, staticLines []map[string]bool, content string) bool {
-	trimmed := strings.TrimSpace(content)
-	if trimmed == "" || strings.TrimSpace(staticContext) == "" {
-		return false
-	}
-	if strings.Contains(staticContext, trimmed) {
-		return true
-	}
-	factTokens := extractDedupTokens(trimmed)
-	if len(factTokens) < 4 {
-		return false
-	}
-	for _, lineToks := range staticLines {
-		matched := 0
-		for tok := range factTokens {
-			if lineToks[tok] {
-				matched++
-			}
-		}
-		if float64(matched)/float64(len(factTokens)) >= 0.85 {
-			return true
-		}
-	}
-	return false
-}
-
-func extractDedupTokens(s string) map[string]bool {
-	return store.DedupTokens(s)
-}
-
-// collapseNearDuplicates keeps the first (highest-ranked) fact of every paraphrase cluster so
-// near-identical memories cannot occupy several of the few injection slots.
-func collapseNearDuplicates(facts []store.Fact) []store.Fact {
-	if len(facts) < 2 {
-		return facts
-	}
-	out := make([]store.Fact, 0, len(facts))
-	var kept []map[string]bool
-	for _, f := range facts {
-		toks := store.DedupTokens(f.Content)
-		dup := false
-		for _, k := range kept {
-			if store.IsNearDuplicate(toks, k) {
-				dup = true
-				break
-			}
-		}
-		if dup {
-			continue
-		}
-		kept = append(kept, toks)
-		out = append(out, f)
-	}
-	return out
-}
-
 type systemOneResponse struct {
 	Model   string                     `json:"model"`
 	Answers map[string]systemOneAnswer `json:"answers"`
@@ -1002,6 +935,13 @@ func resolveSystemOneEndpoint(baseURL string) string {
 	}
 	return base + "/v1/systemone"
 }
+
+type decisionHTTPError struct {
+	code int
+	msg  string
+}
+
+func (e *decisionHTTPError) Error() string { return fmt.Sprintf("jev HTTP %d: %s", e.code, e.msg) }
 
 func (e *Engine) callSystemOne(ctx context.Context, apiKey string, payload map[string]any) (systemOneResponse, error) {
 	endpoint := resolveSystemOneEndpoint(e.cfg.Recall.BaseURL)
@@ -1031,7 +971,7 @@ func (e *Engine) callSystemOne(ctx context.Context, apiKey string, payload map[s
 		if len(msg) > 300 {
 			msg = msg[:300] + "…"
 		}
-		return systemOneResponse{}, fmt.Errorf("jev HTTP %d: %s", resp.StatusCode, msg)
+		return systemOneResponse{}, &decisionHTTPError{code: resp.StatusCode, msg: msg}
 	}
 	var out systemOneResponse
 	if err := json.Unmarshal(body, &out); err != nil {

@@ -32,6 +32,7 @@ type syncWorker struct {
 	cooldown           int
 	messages           int
 	splits             int
+	sizeSplits         int
 	scheduled          collector.ScheduledPrompts
 	filtered           int
 	summaries          []llm.ApplySummary
@@ -52,14 +53,10 @@ func (w *syncWorker) recordFailure(group []collector.Message, err error) {
 		kind = "context_length"
 	}
 	detail := redact.Sanitize(err.Error())
-	var source string
-	var cursorID int64
+	source, cursorID := group[0].Source, group[0].CursorID
 	if llm.IsContentRejection(err) {
 		kind = "content_rejection"
 		detail = "provider rejected consolidation input"
-		if len(group) == 1 {
-			source, cursorID = group[0].Source, group[0].CursorID
-		}
 	}
 	mode := "background"
 	if !w.background {
@@ -118,8 +115,16 @@ func (w *syncWorker) processGroup(job store.SyncJob, group []collector.Message) 
 		_ = w.lock.Touch()
 	}
 	if err != nil {
-		if !w.dryRun && len(group) > 1 && llm.IsContentRejection(err) {
-			return w.splitRejectedGroup(job, group)
+		if !w.dryRun && len(group) > 1 && llm.IsInputError(err) && !llm.IsQuotaError(err) {
+			switch {
+			case llm.IsContentRejection(err):
+				w.splits++
+				return w.splitRejectedGroup(job, group)
+			case llm.IsContextLengthError(err), llm.IsTruncated(err):
+				// Retrying the same oversized group consumes the same budget.
+				w.sizeSplits++
+				return w.splitRejectedGroup(job, group)
+			}
 		}
 		w.recordFailure(group, err)
 		if !llm.IsInputError(err) {
@@ -162,7 +167,6 @@ func (w *syncWorker) splitRejectedGroup(parent store.SyncJob, group []collector.
 	if err := w.st.SplitSyncJob(parent, children); err != nil {
 		return err
 	}
-	w.splits++
 	for i, child := range children {
 		if err := w.processGroup(child, halves[i]); err != nil {
 			return err

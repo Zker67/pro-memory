@@ -42,8 +42,14 @@ go -C gui tool mygo build       # 打包：gui/build/windows-amd64/Pro Memory.ex
 3. 如需排查 Hook 输出，可将样例 JSON 管道喂给 `pro-memory hook --host claude --event session-start` 观察 stdout 与耗时。
 4. 若后台整理模型误改 `profile.md` 或 `notes.md`，可从 `~/.pro-memory/snapshots/` 找到覆写前自动保留的最近 5 份滚动快照手工恢复。
 5. 所有宿主 Hook 安装都会在同目录生成 `*.pro-memory-<timestamp>.bak` 备份文件，随时可回滚或运行 `pro-memory hooks uninstall --host all`。
-6. `doctor` 的 `sync_pipeline` 报挂起批次时：先 `pro-memory sync --list-paused` 看脱敏预览与游标，能重试的用 `pro-memory sync --retry-failed`，确定不值得保留（如固定触发内容审核）的用 `pro-memory sync --drop-paused <id>` 丢弃，丢弃记录在 `sync.log`（`kind=job_dropped`）。
+6. `doctor` 报告挂起批次时，先用 `pro-memory sync --list-paused` 查看 `failure_kind`、脱敏预览和游标。无法匹配日志时会省略分类。`content_rejection` 表示输入已被拒绝，保留隔离即可。确认原因已消除后再用 `pro-memory sync --retry-failed` 重置当前来源全部延迟和挂起任务。仅在确定要丢弃某批时使用 `pro-memory sync --drop-paused <id>`，操作会记入 `sync.log`。
 7. 前台 `pro-memory sync` 报 `sync is actively running (pid=..., state=running)` 时，说明另一个进程正在整理，等它结束再试；后台空闲等待中的进程会自动让锁，不会拦住前台。异常退出留下的 `sync.lock` 会按 PID 存活检查立即回收，无需手动删除。
 8. Hub 根目录（如 `IndieArk`、`Zker67`）开场只看到全局档案和一句 Hub 说明属于预期：子项目笔记会在提问点名具体子项目时以 `[Mounted Project Context: ...]` 挂载。需要旧版整块 Hub 笔记时执行 `pro-memory config set injection.hub_light_header false`（或在桌面工作台设置页关闭「工作区根目录按需带入子项目」），无需重启。
 9. `planned` 默认 7 天到期（`sync.planned_ttl_days`，`0` 不过期）；配置文件里显式写过旧值的不会被改写，如需立即用 7 天执行 `pro-memory config set sync.planned_ttl_days 7`，想恢复 30 天执行 `pro-memory config set sync.planned_ttl_days 30`。已过期的旧 `planned` 由 `tidy --hygiene` 检出、`tidy --apply` 审校退役，不会被静默删除。
 10. 桌面工作台里「立即整理」和宿主 Hook 提示找不到 CLI 时：把 `pro-memory.exe` 放到 `Pro Memory.exe` 同目录，或确认它在 `PATH` 上。
+
+## 召回延迟与缓存核验
+
+- `pro-memory doctor` 的 `host_coverage` 同时显示最近 7 天活跃主会话的 Hook 活动和现存归因账本中的使用数 / 已归因数。同一会话的同一记忆只算一次，排除未归因与跨宿主同名会话。采纳由整理模型估计，不能直接代表准确率。
+- 已开启 Hook 跟踪时，`hook-trace.log` 中的 `recall` 记录选卡策略、模式、耗时、路由耗时、是否共用首轮、选卡轮数和选中数。路由耗时包含在总耗时中。跟踪默认关闭，新增指标不会进入模型上下文。原日志含路径及会话 ID，分享前需脱敏。
+- 在仓库根目录用 Python 3.10 或更高版本运行 `python -B scripts/codex_cache_report.py --days 7`。脚本只读扫描 Codex Desktop 使用 OpenAI 的主会话，只计入 `token_usage_record`，按首次、追问、压缩后等场景汇总实际输入 token。短间隔追问只统计 5 分钟内输入未缩短且未压缩的样本。报告包含缺失开场记忆的会话 ID，不输出聊天正文。两组追问不是随机分组，缓存差异不能单独归因于召回。

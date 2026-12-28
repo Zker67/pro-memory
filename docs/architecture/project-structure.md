@@ -37,7 +37,10 @@ pro-memory/
 │   │   ├── json_extract.go       # <think> 剥离 + 字符串状态机括号配平 JSON 提取
 │   │   └── consolidator.go       # 后台提炼 Prompt 信号护栏、整理前相关旧事实召回合并、召回归因与删除墓碑、纠错 supersede 与滚动快照写入
 │   ├── recall/
-│   │   ├── jev.go                # 双模式翻卡片引擎（local 程序化 vs TypeSafe Jev 决策模型 + 自动降级、近重复折叠）
+│   │   ├── jev.go                # 本地和 Jev 召回、候选复核与回退
+│   │   ├── batch.go              # 本轮路由与候选粗排共用请求
+│   │   ├── identifier.go         # 唯一技术标识符的本地查询
+│   │   ├── dedup.go              # 按来源与关键约束过滤重复候选
 │   │   ├── router.go             # 跨项目路由与写归属复核（受 realm 边界约束）
 │   │   └── outbound.go           # 发往决策模型前的出站脱敏入口
 │   ├── tidy/                     # 记忆治理：零模型体检（hygiene.go）与模型合并/退役提案（tidy.go），见目录内 README.md
@@ -50,11 +53,12 @@ pro-memory/
 │   │   ├── spawn_windows.go      # Windows 无黑框脱离终端后台派生（CREATE_NO_WINDOW | DETACHED_PROCESS）
 │   │   └── spawn_unix.go         # macOS / Linux 脱离会话后台派生（Setsid）
 │   ├── hook/
-│   │   ├── runtime.go            # 毫秒级 Hook 执行器（硬超时熔断、四宿主协议适配、空闲防抖触发与 SessionStart 补扫）
+│   │   ├── runtime.go            # Hook 事件处理、超时、召回计时与开场补扫
+│   │   ├── injection_dedup.go    # 静态笔记列表去重及挂载内容比较
 │   │   ├── hub.go                # role=hub 轻静态头与提问时子项目按需挂载（会话去重、realm 硬边界、有界预算）
-│   │   └── installer.go          # Claude Code / Codex / Antigravity / Gemini CLI hooks 安装与卸载（自动备份）
+│   │   └── installer.go          # 多宿主 Hook 安装与卸载（自动备份）
 │   ├── ops/                      # CLI 与 pkg/app 共用的操作（新增/编辑/遗忘/恢复/复核及其批量版、精确检索、项目编辑/扫描/画像/随行），见目录内 README.md
-│   └── doctor/doctor.go          # 脱敏健康检查
+│   └── doctor/                   # 脱敏健康检查、宿主覆盖与采纳估计
 ├── pkg/app/                      # 给 gui/ 用的引擎门面（笔记冲突检测与快照、事实、体检整理、项目、设置与 Hook 预览），见目录内 README.md
 ├── gui/                          # 独立 Go 子模块：MyGo 原生 ui 桌面工作台（零 WebView / Node），见目录内 README.md
 │   ├── main.go                   # 单实例、建窗口
@@ -63,6 +67,7 @@ pro-memory/
 │   ├── views/                    # 记忆 / 体检与整理 / 项目 三个页面 + 设置、使用说明弹窗
 │   ├── kit/ theme/ icons/        # 共用控件、纸墨双主题、Lucide 图标
 │   └── uitest/                   # 页面测试夹具（临时数据目录）
+├── scripts/codex_cache_report.py # 只读统计 Codex Desktop 主会话注入与缓存用量
 ├── skills/pro-memory/SKILL.md    # 随仓分发的显式交互 Skill
 └── install/
     ├── install.ps1               # Windows 编译安装脚本
