@@ -159,6 +159,50 @@ func TestTidyPlanDryRunAndApply(t *testing.T) {
 	}
 }
 
+func TestTidyPreservesCuratedGlobalProfile(t *testing.T) {
+	fx := newFixture(t)
+	add := func(text string) FactRef {
+		t.Helper()
+		f, err := fx.st.AddFact(store.Fact{Scope: store.ScopeGlobal, Category: "preference", Content: text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref(f)
+	}
+	a, b := add("old wording A"), add("old wording B")
+	kept, dup := add("keep original"), add("duplicate")
+	retired, stale := add("old rule with a qualifier"), add("unchanged since planning")
+	if err := fx.st.SupersedeFact(stale.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	const want = "# Global Profile\n- custom first\n- keep original\n- unchanged since planning\n- custom last"
+	path := store.GlobalProfilePath(fx.home)
+	initial := strings.Replace(want, "- keep original", "- old wording A\n- old wording B\n- keep original\n- duplicate\n- [preference] old rule with a qualifier", 1)
+	if _, err := store.WriteBoundedMarkdown(path, initial, 24); err != nil {
+		t.Fatal(err)
+	}
+	retired.Content = "old rule…"
+	rep := Report{IncludeGlobal: true, NearDuplicates: []DuplicateCluster{{Facts: []FactRef{a, b}}, {Facts: []FactRef{kept, dup}}}, LowAdoption: []FactRef{retired, stale}}
+	p := Proposal{
+		Merges: []MergeProposal{{IDs: []string{a.ID, b.ID}, Replacement: "new wording"}, {IDs: []string{kept.ID, dup.ID}, Replacement: kept.Content}},
+		Retire: []RetireProposal{{ID: retired.ID}, {ID: stale.ID}},
+	}
+	res, err := Apply(fx.st, config.Default(), rep, p, Target{})
+	if err != nil || res.Superseded != 3 || res.Retired != 1 {
+		t.Fatalf("apply: %+v err=%v", res, err)
+	}
+	if got, err := store.ReadMarkdown(path); err != nil || got != want {
+		t.Fatalf("profile=%q err=%v", got, err)
+	}
+	if snaps, err := store.ListSnapshots(fx.home, "global-profile"); err != nil || len(snaps) != 1 {
+		t.Fatalf("snapshots=%v err=%v", snaps, err)
+	}
+	active, err := fx.st.ListFacts(store.ScopeGlobal, "", store.StatusActive, 10)
+	if err != nil || len(active) != 2 || (active[0].Content != "new wording" && active[1].Content != "new wording") {
+		t.Fatalf("dynamic facts=%v err=%v", active, err)
+	}
+}
+
 func TestTidyRejectsHallucinatedIDsWithoutWriting(t *testing.T) {
 	fx := newFixture(t)
 	srv := newTidyServer(t, func() string {

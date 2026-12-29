@@ -141,6 +141,10 @@ func (s *Store) PullRepoIntoStore(proj project.Identity) (RepoSyncResult, error)
 		// Always bind imported project facts to the resolved local project key so repo moves/clones still match.
 		f.Scope = ScopeProject
 		f.ProjectKey = proj.Key
+		// A cloned repository is not another independent user statement.
+		if f.Source == SourceUserPreference {
+			f.Source = "repo_sync"
+		}
 		merged, err := s.UpsertFactFromSync(f)
 		if err == nil && merged {
 			imported++

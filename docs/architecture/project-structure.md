@@ -24,6 +24,8 @@ pro-memory/
 │   │   ├── dedup.go              # 近重复判定（token 集合 + Jaccard），召回折叠与体检共用
 │   │   ├── projects.go           # 项目注册表、realm 归一化与跨项目边界判定
 │   │   ├── markdown.go           # 双层硬上限 Markdown（global/profile.md & project notes.md）原子写入、滚动快照、确定性渲染与开场索引槽
+│   │   ├── profile_remove.go     # 全局档案按条目增删与原位更正，预览和实际写入共用预算
+│   │   ├── preference_evidence.go # 只返回跨项目沟通偏好是否重复，隔离场域和项目角色
 │   │   └── reposync.go           # 跨机随行模式（.pro-memory/notes.md + facts.jsonl）、SHA-256 指纹增量同步
 │   ├── collector/
 │   │   ├── collector.go          # 统一 Message 模型、按会话折叠连续 assistant 与按项目分组
@@ -35,7 +37,8 @@ pro-memory/
 │   │   ├── client.go             # 零外部 SDK 多厂商客户端（OpenAI-compatible / Anthropic / Gemini / Ollama），参数不兼容单次降级与截断识别
 │   │   ├── compat.go             # 网关兼容正则与错误分类（配额 / 上下文超长 / 输出截断）
 │   │   ├── json_extract.go       # <think> 剥离 + 字符串状态机括号配平 JSON 提取
-│   │   └── consolidator.go       # 后台提炼 Prompt 信号护栏、整理前相关旧事实召回合并、召回归因与删除墓碑、纠错 supersede 与滚动快照写入
+│   │   ├── scope_guard.go        # 后台核对用户证据、作用域、临时安排和跨范围纠错
+│   │   └── consolidator.go       # 后台提炼、相关旧事实召回、召回归因、纠错与写入
 │   ├── recall/
 │   │   ├── jev.go                # 本地和 Jev 召回、候选复核与回退
 │   │   ├── batch.go              # 本轮路由与候选粗排共用请求

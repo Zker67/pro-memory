@@ -59,8 +59,7 @@ func MergeFacts(st *store.Store, cfg config.Config, keepID, content string, othe
 			return result, err
 		}
 	}
-	refreshOwners(st, cfg, append(gone, keep, result)...)
-	return result, nil
+	return result, refreshOwners(st, cfg, gone, []store.Fact{result})
 }
 
 // SplitFact replaces an over-long fact by several: the first part becomes its new version (keeping

@@ -243,6 +243,13 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 
 const deterministicBulletMaxRunes = 110
 
+func boundedBulletText(oneLine string) string {
+	if runes := []rune(oneLine); len(runes) > deterministicBulletMaxRunes {
+		return strings.TrimRight(string(runes[:deterministicBulletMaxRunes]), " \t，。；,;:") + "…"
+	}
+	return oneLine
+}
+
 // RenderDeterministicNotes builds a clean bounded Markdown note directly from active facts
 // (used when LLM consolidation is disabled, as hub-route fallback, or after manual add/forget/import).
 func RenderDeterministicNotes(title string, facts []Fact, maxLines int) string {
@@ -271,9 +278,7 @@ func RenderDeterministicNotesWithBytes(title string, facts []Fact, maxLines, max
 		if oneLine == "" {
 			continue
 		}
-		if runes := []rune(oneLine); len(runes) > deterministicBulletMaxRunes {
-			oneLine = strings.TrimRight(string(runes[:deterministicBulletMaxRunes]), " \t，。；,;:") + "…"
-		}
+		oneLine = boundedBulletText(oneLine)
 		prefix := "- "
 		if f.Category != "" && f.Category != "fact" {
 			prefix = "- [" + f.Category + "] "
@@ -288,8 +293,11 @@ func RenderDeterministicNotesWithBytes(title string, facts []Fact, maxLines, max
 	return strings.Join(lines, "\n")
 }
 
-// SyncMarkdownFromFacts deterministically refreshes global/project Markdown files from active facts.
+// SyncMarkdownFromFacts deterministically refreshes only the requested scope.
 func (s *Store) SyncMarkdownFromFacts(id project.Identity, globalMax, projectMax int) error {
+	if id.Key != "" && id.Key != ScopeGlobal {
+		return s.SyncProjectMarkdownFromFacts(id, projectMax, config.DefaultProjectMaxBytes)
+	}
 	gFacts, err := s.ListFacts(ScopeGlobal, "", StatusActive, globalMax)
 	if err != nil {
 		return err
@@ -300,24 +308,27 @@ func (s *Store) SyncMarkdownFromFacts(id project.Identity, globalMax, projectMax
 			return err
 		}
 	}
-	if id.Key != "" && id.Key != ScopeGlobal {
-		pFacts, err := s.ListFacts(ScopeProject, id.Key, StatusActive, projectMax)
-		if err != nil {
-			return err
-		}
-		if len(pFacts) > 0 {
-			body := RenderDeterministicNotes("Project Notes: "+id.Name, pFacts, projectMax)
-			if _, _, err := s.WriteProjectNotes(id, body, projectMax); err != nil {
-				return err
-			}
-		}
-		if IsRepoSynced(id) {
-			if _, err := s.ExportProjectToRepo(id, projectMax); err != nil {
-				return err
-			}
-		}
-	}
 	return nil
+}
+
+// SyncProjectMarkdownFromFacts refreshes the affected project's notes and
+// export only. Even the last removal must clear its old generated bullet.
+func (s *Store) SyncProjectMarkdownFromFacts(id project.Identity, maxLines, maxBytes int) error {
+	if id.Key == "" || id.Key == ScopeGlobal {
+		return errors.New("project key required")
+	}
+	facts, err := s.ListFacts(ScopeProject, id.Key, StatusActive, maxLines)
+	if err != nil {
+		return err
+	}
+	body := RenderDeterministicNotesWithBytes("Project Notes: "+id.Name, facts, maxLines, maxBytes)
+	if _, _, err := s.WriteProjectNotesWithBytes(id, body, maxLines, maxBytes); err != nil {
+		return err
+	}
+	if IsRepoSynced(id) {
+		_, err = s.ExportProjectToRepo(id, maxLines)
+	}
+	return err
 }
 
 func normalizeLines(text string) []string {

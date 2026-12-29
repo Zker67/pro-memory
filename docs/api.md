@@ -122,7 +122,9 @@
 - 删除墓碑：增量整理提示词附 `[Recently Deleted Facts]`（近 `sync.tombstone_days` 天、最多 20 条）要求不要写回；落库前再按归一化指纹拦截，命中计入 `blocked_tombstones`。导入旧笔记与冷启动不受拦截。
 - 模型回复解析：先剥离开头的 `<think>…</think>` 块（未闭合视为无答案），再依次尝试直接 JSON 对象、```` ```json ```` 围栏、全文扫描；扫描用字符串状态机配平花括号，跳过字符串内的 `{}` 与前置说明里的 `{{template}}`。
 - 网关兼容：OpenAI-compatible / Anthropic 返回 HTTP 400 且错误明确指向已发送的 `thinking` / `temperature` / `response_format` 不支持时，去掉该字段后重试，每个字段最多去掉一次（单次调用最多 3 次降级重试），多个字段同时不支持时也能收敛；同一进程后续请求沿用（并发安全），并在 `sync.log` 记一条 `llm_param_downgrade`；内容审核拒绝、配额不足、上下文超长永不触发降级。`finish_reason=length`（Anthropic `stop_reason=max_tokens`）且内容不是完整 JSON 时返回 `TruncatedError`，按输入类错误单独退避；`sync.log` 错误类型细分为 `parse_error` / `output_truncated` / `quota_error` / `context_length` / `content_rejection` / `llm_error`。
-- 整理器期望返回 JSON：`{"add_facts":[...],"supersede":[...],"global_profile_md":"...","project_notes_md":"...","used_fact_ids":[...]}`；代码层对 Markdown 覆写施加硬守门——除首次空笔记创建或显式 `bootstrap_docs` 外，若对应作用域（`global` 或当前项目）本轮无实质事实增删/替换，或归一化内容未变化，直接跳过覆写与快照，不单靠模型自觉；覆写前自动在 `~/.pro-memory/snapshots/` 留滚动快照。
+- 后台提炼仅通过 `add_facts` 和 `supersede` 改变全局事实。模型用 `user_quote` 引用当前批次中用户的完整短行，代码核对角色和脱敏后的原文。明确跨项目的偏好保留原句和条件。只在两个独立、同场域的活动项目中都出现过的同一条沟通偏好，也可以升为全局。此项核验仅返回布尔值，不把其他项目的正文送入模型。
+- 一次性安排、授权等高风险提案会经过本地校验。归属明确的技术事实可收窄到项目。全局纠错须给出可见的 `old_id` 和针对原主题的用户纠正原句，支持撤回或改归到项目。预览和落库共用检查，`blocked_scope` 与 `narrowed_scope` 分别统计拦截与收窄数量。检查在已有提炼请求后运行，不给发消息的 Hook 增加模型调用。
+- `global_profile_md` 保留兼容字段，自动写入忽略其内容。静态全局档案只依据实际变动做局部修订，写前留快照，空间不足时新事实保留在动态召回中。普通项目笔记在首次创建、明确初始化或发生事实变动时才可更新。拒绝或改写提案时跳过该批模型给出的自由格式笔记。
 
 ## 5. 双模式翻卡片协议（`internal/recall`）
 
@@ -146,7 +148,8 @@
 
 - `pro-memory search --exact <literal>`：绕过分词与 `min_score`，对活跃事实的 `id` / `tags` / `content` 做字面子串匹配（`LIKE … ESCAPE '\'`，`%` `_` `\` 按字面处理，ASCII 不区分大小写）；纯 ASCII 单字符拒绝，单个中文字允许；排序为“ID 精确命中 > ID/标签命中 > 正文命中”，同级按更新时间倒序；`--limit`（默认 10，上限 50）与 `--offset`（上限 5000）分页，每条返回以命中词为中心的 ≤180 字单行摘录；0 命中且查询像自然语言时提示改用默认检索。默认范围为全局 + 当前项目，`--all-projects` 扩展到同 realm 的全部项目。
 - `pro-memory verify [--extend-days N] <id-or-prefix>`：刷新 `verified_at`，`planned` 类顺延到期时间（默认顺延 `sync.planned_ttl_days` 天）；按每条事实所属项目（而非当前目录）刷新仓库模式的 `.pro-memory/facts.jsonl`。
-- `pro-memory edit [--content <text>] [--category <c>] [--tags <t>] [--project <key|global>] [--force] [--json] <id-or-unique-prefix>`：手动修改活跃事实。只改分类 / 标签时原地更新（变成 `planned` 时按 `sync.planned_ttl_days` 补到期时间，离开 `planned` 时清除）；改正文或归属时在同一事务里写一条 `source=manual_edit` 的新事实（继承 `recalled_count` / `used_count` / `last_recalled_at` / `verified_at`），旧事实标 `superseded` 并指向新事实，取代链即历史。新正文必须 ≤240 字；同作用域已有相同正文的活跃事实时报 `ErrDuplicate`；同作用域 `sync.tombstone_days` 内遗忘过同文本时报 `ErrTombstoned`，`--force` 清除该墓碑后保存。写完按新旧两个归属刷新笔记与仓库导出。
+- `pro-memory edit [--content <text>] [--category <c>] [--tags <t>] [--project <key|global>] [--force] [--json] <id-or-unique-prefix>`：手动修改活跃事实。只改分类 / 标签时原地更新（变成 `planned` 时按 `sync.planned_ttl_days` 补到期时间，离开 `planned` 时清除）；改正文或归属时在同一事务里写一条 `source=manual_edit` 的新事实（继承 `recalled_count` / `used_count` / `last_recalled_at` / `verified_at`），旧事实标 `superseded` 并指向新事实，取代链即历史。新正文必须 ≤240 字；同作用域已有相同正文的活跃事实时报 `ErrDuplicate`；同作用域 `sync.tombstone_days` 内遗忘过同文本时报 `ErrTombstoned`，`--force` 清除该墓碑后保存。全局条目移到项目时保留项目现有静态笔记，在目标项目动态召回，随行仓库同步导出。全局档案仅修订原有匹配行，编辑未展示的动态条目不改变档案。
+- `pro-memory forget` 只从全局档案中移除匹配的完整条目，其他条目维持相对顺序。手动 `tidy --apply` 只移除已成功退役的全局行，合并出的新概括可动态召回。
 - `pro-memory restore <id-or-unique-prefix>`：把 `deleted` 事实恢复为 `active`（清 `deleted_at`、重建内容指纹），同作用域已有相同正文的活跃事实时报 `ErrDuplicate`；超过墓碑期的删除也能恢复。
 - `pro-memory tidy --hygiene [--global] [--all-projects] [--include-dismissed] [--json]`：零模型调用的结构体检，输出近重复簇（同作用域 Jaccard ≥ 0.72，倒排索引剪枝）、过期 `planned`、召回 ≥5 次从未采纳、超过 240 字的事实，`--all-projects` 时附带注册表失效路径；`pro-memory doctor` 汇总为一行 `memory_hygiene`。
 - 体检忽略（`hygiene_dismissals` 表，桌面工作台写入）：每条发现有指纹 = 类型 + 涉及事实的 ID 与归一化正文哈希（过期计划另含到期时间，续期后会重新出现）；体检默认过滤掉未到期的忽略项并在报告中计数 `dismissed`，`--include-dismissed` 全部显示。「低采纳」默认忽略 90 天，其余类型默认永久；改了涉及事实的正文后指纹变化，发现会重新出现。

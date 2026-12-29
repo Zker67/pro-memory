@@ -173,11 +173,31 @@ func validate(p Proposal, r Report) (Proposal, error) {
 
 // Apply writes a validated proposal. Old facts are superseded (never physically deleted) so every
 // change stays traceable; notes.md is snapshotted before any rewrite.
-func Apply(st *store.Store, cfg config.Config, r Report, p Proposal, t Target) (ApplyResult, error) {
-	res := ApplyResult{Proposal: p}
+func Apply(st *store.Store, cfg config.Config, r Report, p Proposal, t Target) (res ApplyResult, applyErr error) {
+	res = ApplyResult{Proposal: p}
 	cands := candidateSet(r)
 	touched := make(map[string]bool)
 	now := time.Now().Unix()
+	// A later merge can fail after earlier retirements committed. Remove only
+	// those retired entries, leaving model-generated replacements in recall.
+	var retired []store.Fact
+	defer func() {
+		if len(retired) > 0 {
+			_, err := store.RemoveGlobalProfileFacts(st.HomeDir(), retired, cfg.Limits)
+			applyErr = errors.Join(applyErr, err)
+		}
+	}()
+	recordRetirement := func(id string) error {
+		if cands[id].Scope != store.ScopeGlobal {
+			return nil
+		}
+		f, err := st.GetFact(id)
+		if err != nil {
+			return err
+		}
+		retired = append(retired, f)
+		return nil
+	}
 
 	for _, m := range p.Merges {
 		first := cands[m.IDs[0]]
@@ -205,6 +225,9 @@ func Apply(st *store.Store, cfg config.Config, r Report, p Proposal, t Target) (
 			}
 			if err := st.SupersedeFact(id, added.ID); err == nil {
 				res.Superseded++
+				if err := recordRetirement(id); err != nil {
+					return res, err
+				}
 			}
 		}
 		touched[first.ProjectKey] = true
@@ -212,6 +235,9 @@ func Apply(st *store.Store, cfg config.Config, r Report, p Proposal, t Target) (
 	for _, rt := range p.Retire {
 		if err := st.SupersedeFact(rt.ID, ""); err == nil {
 			res.Retired++
+			if err := recordRetirement(rt.ID); err != nil {
+				return res, err
+			}
 			touched[cands[rt.ID].ProjectKey] = true
 		}
 	}

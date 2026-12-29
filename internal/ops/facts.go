@@ -4,6 +4,7 @@ package ops
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -35,35 +36,32 @@ func AddFact(st *store.Store, cfg config.Config, proj project.Identity, category
 	if err != nil {
 		return store.Fact{}, err
 	}
-	if err := st.SyncMarkdownFromFacts(proj, cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines); err != nil {
-		return added, err
+	if scope == store.ScopeProject {
+		return added, st.SyncProjectMarkdownFromFacts(proj, cfg.Limits.ProjectNotesMaxLines, cfg.Limits.ProjectNotesMaxBytes)
 	}
-	return added, nil
+	_, err = store.ApplyGlobalProfileDelta(st.HomeDir(), nil, []store.Fact{added}, cfg.Limits)
+	return added, err
 }
 
-// Forget tombstones every active fact matching idOrPrefix and refreshes each fact's own project notes
-// (or the global profile when only global facts matched).
+// Forget tombstones every active match, refreshes affected project notes and
+// removes matching global entries from the current profile.
 func Forget(st *store.Store, cfg config.Config, idOrPrefix string) ([]store.Fact, error) {
 	forgotten, err := st.ForgetMatchingFacts(idOrPrefix)
 	if err != nil || len(forgotten) == 0 {
 		return forgotten, err
 	}
-	// A prefix may match facts of any project: refresh each fact's own notes/repo export, not the CWD project's.
-	refreshed := make(map[string]bool)
-	for _, f := range forgotten {
-		if f.Scope != store.ScopeProject || f.ProjectKey == "" || refreshed[f.ProjectKey] {
-			continue
-		}
-		refreshed[f.ProjectKey] = true
-		if rec, err := st.GetProjectByKey(f.ProjectKey); err == nil {
-			_ = st.SyncMarkdownFromFacts(rec.Identity(), cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines)
-		}
+	return forgotten, refreshForgotten(st, cfg, forgotten)
+}
+
+// A single prefix or batch may cover several projects and the global profile.
+// Refreshing a project's notes must not repopulate or reorder the profile.
+func refreshForgotten(st *store.Store, cfg config.Config, forgotten []store.Fact) error {
+	global, err := refreshProjectOwners(st, cfg, forgotten)
+	if global {
+		_, profileErr := store.RemoveGlobalProfileFacts(st.HomeDir(), forgotten, cfg.Limits)
+		err = errors.Join(err, profileErr)
 	}
-	if len(refreshed) == 0 {
-		// Only global facts were forgotten: refresh the global profile alone.
-		_ = st.SyncMarkdownFromFacts(project.Identity{}, cfg.Limits.GlobalProfileMaxLines, cfg.Limits.ProjectNotesMaxLines)
-	}
-	return forgotten, nil
+	return err
 }
 
 // Verify marks matching facts as re-verified (planned facts get extendDays more) and refreshes each
