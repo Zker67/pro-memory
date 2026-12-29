@@ -91,6 +91,8 @@ func run(args []string) error {
 		return cmdService(homeDir, cfg, rest)
 	case "status":
 		return cmdStatus(homeDir, rest)
+	case "usage":
+		return cmdUsage(homeDir, rest)
 	case "doctor":
 		return cmdDoctor(homeDir, cfg, rest)
 	case "tidy":
@@ -126,6 +128,7 @@ Core commands:
   hooks           Manage host hooks (status | install | uninstall | enable | disable)
   hook            Internal hook runner invoked by agent hosts
   status          Show memory counts, watermarks, and current project scope
+  usage           Report Jev input tokens by stage and model [--days 7] [--json]
   doctor          Run secret-safe health diagnostics
   tidy            Memory hygiene: --hygiene (zero-LLM report) | default dry-run proposals | --apply
   version         Show CLI version`)
@@ -1207,7 +1210,13 @@ func cmdHook(homeDir string, cfg config.Config, args []string) error {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	out, _ := hook.Execute(homeDir, cfg, *host, *event, cwd, os.Stdin)
+	ctx := context.Background()
+	if *event == hook.EventPrompt && cfg.Recall.Mode == "decision" {
+		buffered, flush := recall.BufferJevUsage(ctx, homeDir)
+		defer flush()
+		ctx = buffered
+	}
+	out, _ := hook.ExecuteContext(ctx, homeDir, cfg, *host, *event, cwd, os.Stdin)
 	if len(out) == 0 {
 		out = []byte("{}")
 	}

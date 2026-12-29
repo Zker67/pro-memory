@@ -91,8 +91,7 @@ func TestGoldenEvalTwoStageLargePoolAndZeroDuplication(t *testing.T) {
 			}
 			probs := make(map[string]float64, len(cands))
 			for shortID, raw := range cands {
-				cm, _ := raw.(map[string]any)
-				content, _ := cm["content"].(string)
+				content := candidateText(t, raw)
 				switch {
 				case strings.Contains(content, "Stripe webhook"):
 					probs[shortID] = 0.52
@@ -215,10 +214,10 @@ func TestGoldenEvalHybridPoolRescuesOldFactsAndCrossProjectQuota(t *testing.T) {
 	// Even with equal timestamps, SQLite rowid / ordering plus 35 newer facts push oldFact past cap=20.
 	for i := 1; i <= 35; i++ {
 		_, _ = st.AddFact(store.Fact{
-			Scope:      store.ScopeGlobal,
-			Category:   "fact",
-			Content:    fmt.Sprintf("Recent unrelated global log entry number %02d for padding", i),
-			Tags:       "misc",
+			Scope:    store.ScopeGlobal,
+			Category: "fact",
+			Content:  fmt.Sprintf("Recent unrelated global log entry number %02d for padding", i),
+			Tags:     "misc",
 		})
 	}
 

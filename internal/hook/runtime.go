@@ -143,6 +143,10 @@ func failOpenOutput(host, event string) []byte {
 // Execute runs a single hook invocation with a hard millisecond deadline.
 // On timeout or error it always fails open so it never stalls or blocks the user's session.
 func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string, stdin io.Reader) ([]byte, error) {
+	return ExecuteContext(context.Background(), homeDir, cfg, host, event, fallbackCWD, stdin)
+}
+
+func ExecuteContext(parent context.Context, homeDir string, cfg config.Config, host, event, fallbackCWD string, stdin io.Reader) ([]byte, error) {
 	startedAt := time.Now()
 	if !cfg.Service.Enabled || cfg.IsHostDisabled(host) {
 		out := failOpenOutput(host, event)
@@ -187,7 +191,7 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 			timeout = decisionBudget
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	type result struct {

@@ -46,6 +46,7 @@ plans/
 
 | 计划 | 状态 | 说明 |
 | --- | --- | --- |
+| [2026-12-29 Jev 输入精简与用量统计](./2026-12-29-jev-input/00-overview.md) | `[done]` | 保留完整候选，20 对真实接口测试节省 17.35% 输入，按请求阶段核账，隔离验证延迟和输出稳定性 |
 | [2026-12-28 召回延迟、注入质量与缓存验证](./2026-12-28-recall-latency/00-overview.md) | `[done]` | 合并决策请求、按来源去重、复用开场连接，补充分宿主采纳统计与缓存核验脚本 |
 | [2026-12-22 全局服务启停、开机自启与按宿主禁用开关](./2026-12-22-service-control-and-host-toggle/00-overview.md) | `[done]` | 新增 `service.enabled` 与 `hosts.disabled` 全链路控制、CLI `service` / `hooks enable\|disable`、桌面端系统托盘、开机自启、服务启停与逐宿主开关 |
 | [2026-12-16 Codex Hook 0 覆盖率排查修复与 `doctor` 覆盖率审计](./2026-12-16-codex-hook-and-coverage-audit/00-overview.md) | `[done]` | 排查并修复近 7 天 Codex 0/110 未触发 Hook 的根因；在 `doctor` 新增只读 `host_coverage` 检查项对照 `wake.db` 与 `state.db` 消除假绿灯（2 阶段） |

@@ -58,11 +58,11 @@ func rankingQuestions(entries []candidateEntry) map[string]any {
 // any external target requires rebuilding and ranking its own eligible pool.
 func (e *Engine) routeFirstPass(ctx context.Context, key, projectKey, outbound string, route map[string]any, b *routeBatch) (systemOneResponse, error) {
 	if b == nil || e.poolCap() <= directNoulPoolCap || e.poolCap() > config.DefaultMaxCandidates {
-		return e.callSystemOne(ctx, key, route)
+		return e.callSystemOne(ctx, key, stageRoute, route)
 	}
 	pool, hits, err := e.buildCandidatePool(ctx, projectKey, nil, b.query, e.poolCap(), b.exclude, b.static)
 	if err != nil || len(pool) <= directNoulPoolCap {
-		return e.callSystemOne(ctx, key, route)
+		return e.callSystemOne(ctx, key, stageRoute, route)
 	}
 	entries := factEntries(pool, projectKey, nil)
 	state := buildFactRecallState(e.resolveWorkspaceContext(projectKey), outbound, entries, time.Now())
@@ -70,7 +70,7 @@ func (e *Engine) routeFirstPass(ctx context.Context, key, projectKey, outbound s
 	projects, ok := route["state"].(map[string]any)
 	routeQuestions, valid := route["questions"].(map[string]any)
 	if !ok || !valid {
-		return e.callSystemOne(ctx, key, route)
+		return e.callSystemOne(ctx, key, stageRoute, route)
 	}
 	for k, v := range projects {
 		state[k] = v
@@ -78,16 +78,16 @@ func (e *Engine) routeFirstPass(ctx context.Context, key, projectKey, outbound s
 	for k, v := range routeQuestions {
 		questions[k] = v
 	}
-	combined, err := e.callSystemOne(ctx, key, map[string]any{"model": e.cfg.Recall.Model, "state": state, "questions": questions})
+	combined, err := e.callSystemOne(ctx, key, stageShared, map[string]any{"model": e.cfg.Recall.Model, "state": state, "questions": questions})
 	if err != nil {
 		if status, ok := err.(*decisionHTTPError); ok && ctx.Err() == nil && (status.code == 400 || status.code == 413 || status.code == 422) {
-			return e.callSystemOne(ctx, key, route)
+			return e.callSystemOne(ctx, key, stageRoute, route)
 		}
 		return systemOneResponse{}, err
 	}
 	needsProject, ok := combined.Answers["needs_project"]
 	if !ok || needsProject.Type == "choice" || (needsProject.Noul >= e.cfg.Recall.MinNoul && len(combined.Answers["target_project"].Probabilities) == 0) {
-		return e.callSystemOne(ctx, key, route)
+		return e.callSystemOne(ctx, key, stageRoute, route)
 	}
 	needs, ok := combined.Answers["needs_memory"]
 	if ok && needs.Type != "choice" && (needs.Noul < e.cfg.Recall.MinNoul || len(combined.Answers["rank"].Probabilities) > 0) {

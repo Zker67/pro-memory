@@ -390,16 +390,25 @@ func (s *Store) MatchProjectsInText(text, excludeKey string, limit int) ([]Proje
 
 // MatchProjectsInTextScored returns locally matched active projects with match scores and confidence flags.
 func (s *Store) MatchProjectsInTextScored(text, excludeKey string, limit int) ([]ProjectMatch, error) {
+	if len([]rune(strings.TrimSpace(text))) < 2 {
+		return nil, nil
+	}
+	all, err := s.ListProjectRecords("", project.StatusActive)
+	if err != nil {
+		return nil, err
+	}
+	return MatchActiveProjects(all, text, excludeKey, limit), nil
+}
+
+// MatchActiveProjects lets local matching and semantic routing use the same
+// active registry snapshot within one request.
+func MatchActiveProjects(all []ProjectRecord, text, excludeKey string, limit int) []ProjectMatch {
 	if limit <= 0 {
 		limit = 2
 	}
 	clean := strings.TrimSpace(redact.StripInjected(text))
-	if len([]rune(clean)) < 2 {
-		return nil, nil
-	}
-	all, err := s.ListProjectRecords("", project.StatusActive)
-	if err != nil || len(all) == 0 {
-		return nil, err
+	if len([]rune(clean)) < 2 || len(all) == 0 {
+		return nil
 	}
 
 	pathMatched, textForTermMatch := findLongestPrefixPathMatches(clean, all)
@@ -468,7 +477,7 @@ func (s *Store) MatchProjectsInTextScored(text, excludeKey string, limit int) ([
 	if len(matches) > limit {
 		matches = matches[:limit]
 	}
-	return matches, nil
+	return matches
 }
 
 func normalizePathForMatch(raw string) string {

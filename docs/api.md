@@ -130,7 +130,8 @@
 - **近重复折叠（两种模式通用）**：最终入选卡片两两按 token 集合 Jaccard ≥ 0.72 视为同义改写，只保留排名最高的一条，把名额留给不同侧面的事实。
 - **`recall.mode = "decision"`（TypeSafe Jev 等决策模型）**：
   - 接口：`POST <recall.base_url>/v1/systemone`（默认 `https://api.typesafe.ai`，`Authorization: Bearer <key>`，默认模型 `jev-latest`）；`recall.base_url` 自动兼容官方根地址（`https://api.typesafe.ai`）、带 `/v1` 中转网关（`https://.../v1`）、Rix/代理前缀（`https://.../typesafe`）与完整端点地址（`https://.../v1/systemone`）；
-  - **结构化 JSON `state` + 短 ID + 零重复**：`state` 携带当前工作区上下文（`workspace`）、`user_prompt` 及以短 ID（`M01`…/`P01`…）索引的候选对象（含 `scope`、`category`、`tags`、`age`、`content`），`Choice.criteria` 值统一置 `null`，消除候选文本重复发送；静态头去重同步支持改写句高词法覆盖过滤；
+  - **候选结构**。同一次路由的本地匹配与语义判断共用项目注册表快照。超过 24 条的粗排在 `state` 中只声明一次列名，保留所有短 ID、空列、标签、时间与完整正文。记忆按 `candidate_columns` 的 `[content, scope, category, tags, age]` 发送，项目按 `project_columns` 的 `[name, role, aliases, summary, local_match_hint]` 发送。小池、精排与写归属仍用具名对象。`Choice.criteria` 只含短 ID 和 `null`。
+  - **用量**。按 [System One 回执](https://docs.typesafe.ai/api/system-one) 的 `usage.input_tokens` 计入[本机报表](operations.md#jev-输入用量)。字段缺失或无效不影响答案解析。统计不写入记忆、会话头或动态注入内容。
   - **3 层混合候选池**：本地宽松词法预召回（优先捞回超期老事实）+ 路由外部项目保底配额 + 最新活跃事实补齐至 `recall.max_candidates`（默认 80，上限 255）；
   - **快速判断**。未显式强制使用决策模型时，单独查询至少 8 个字符且带 `.`、`_` 或 `-` 的技术标识符，可在本地处理。要求当前项目唯一精确命中、通过原词法门槛、无跨项目歧义，且该条目未过期、未注入、未被静态内容覆盖。
   - **合并请求**。路由候选与记忆候选均超过 24 且记忆上限不超过 80 时，首轮可同时判断目标项目与当前工作区的记忆排序。仅使用本次已过滤的全局与当前项目候选。若选中了外部项目，按原配额重建候选并独立排序。接口不支持组合输入时可分开请求。选卡复核门槛保持不变。设置了截止时间且剩余预算超过 300ms 的决策请求预留 100ms 给本地回退和输出。

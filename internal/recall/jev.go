@@ -94,6 +94,9 @@ func NewEngine(homeDir string, cfg config.Config, st *store.Store) *Engine {
 // excluding any fact IDs in excludeIDs or facts already covered by staticContext.
 // modeOverride may be "", "auto", "local", or "decision".
 func (e *Engine) Recall(ctx context.Context, projectKey, query string, limit int, excludeIDs map[string]bool, staticContext string, modeOverride string) (Result, error) {
+	if buf, ok := ctx.Value(usageBufferKey{}).(*usageBuffer); ok {
+		defer buf.start()
+	}
 	started := time.Now()
 	if limit <= 0 {
 		limit = e.cfg.Injection.RecallLimit
@@ -413,8 +416,8 @@ func (e *Engine) buildCandidatePool(ctx context.Context, projectKey string, extr
 // and calibrated per-candidate Noul scoring:
 //   - Pool <= 24: single round-trip with `needs_memory` + parallel `fit::Mxx` Noul per candidate.
 //   - Pool > 24:  Pass 1 `needs_memory` + `rank` (Choice with null criteria) -> Pass 2 parallel
-//                 `fit::Mxx` Noul over Top-K shortlist (gracefully falls back to Pass 1 probability
-//                 cutoff if remaining ctx budget is tight).
+//     `fit::Mxx` Noul over Top-K shortlist (gracefully falls back to Pass 1 probability
+//     cutoff if remaining ctx budget is tight).
 func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys []string, projectNames map[string]string, query string, limit int, excludeIDs map[string]bool, staticContext string, batch *routeBatch) (Result, error) {
 	apiKey, _ := e.cfg.ResolveRecallAPIKey(e.homeDir)
 	if apiKey == "" {
@@ -469,7 +472,7 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 			"state":     state,
 			"questions": questions,
 		}
-		resp, err := e.callSystemOne(ctx, apiKey, payload)
+		resp, err := e.callSystemOne(ctx, apiKey, stageVerify, payload)
 		if err != nil {
 			return Result{}, err
 		}
@@ -553,7 +556,7 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 	if batch != nil && batch.response != nil {
 		resp1 = *batch.response
 	} else {
-		resp1, err = e.callSystemOne(ctx, apiKey, map[string]any{
+		resp1, err = e.callSystemOne(ctx, apiKey, stageRank, map[string]any{
 			"model": e.cfg.Recall.Model, "state": buildFactRecallState(ws, outbound, entries, now), "questions": rankingQuestions(entries),
 		})
 	}
@@ -632,7 +635,7 @@ func (e *Engine) recallWithJev(ctx context.Context, projectKey string, extraKeys
 			"state":     statePass2,
 			"questions": q2,
 		}
-		if resp2, err2 := e.callSystemOne(ctx, apiKey, payload2); err2 == nil {
+		if resp2, err2 := e.callSystemOne(ctx, apiKey, stageVerify, payload2); err2 == nil {
 			type verified struct {
 				ent        candidateEntry
 				fitNoul    float64
@@ -775,16 +778,34 @@ func (e *Engine) resolveWorkspaceContext(projectKey string) workspaceContext {
 	return workspaceContext{Project: projectKey}
 }
 
+func (ent candidateEntry) state(now time.Time) factCandidateState {
+	return factCandidateState{
+		Scope:    ent.Scope,
+		Category: ent.Fact.Category,
+		Tags:     strings.TrimSpace(ent.Fact.Tags),
+		Age:      formatFactAge(now, ent.Fact.UpdatedAt),
+		Content:  strings.TrimSpace(ent.Fact.Content),
+	}
+}
+
 func buildFactRecallState(ws workspaceContext, query string, entries []candidateEntry, now time.Time) map[string]any {
+	// Only the large Choice pass repeats enough field names to amortize a
+	// column legend. Keep every value, including empty positional fields.
+	if len(entries) > directNoulPoolCap {
+		rows := make(map[string][5]string, len(entries))
+		for _, ent := range entries {
+			s := ent.state(now)
+			rows[ent.ShortID] = [5]string{s.Content, s.Scope, s.Category, s.Tags, s.Age}
+		}
+		return map[string]any{
+			"workspace": ws, "user_prompt": strings.TrimSpace(query),
+			"candidate_columns": []string{"content", "scope", "category", "tags", "age"},
+			"candidates":        rows,
+		}
+	}
 	candMap := make(map[string]factCandidateState, len(entries))
 	for _, ent := range entries {
-		candMap[ent.ShortID] = factCandidateState{
-			Scope:    ent.Scope,
-			Category: ent.Fact.Category,
-			Tags:     strings.TrimSpace(ent.Fact.Tags),
-			Age:      formatFactAge(now, ent.Fact.UpdatedAt),
-			Content:  strings.TrimSpace(ent.Fact.Content),
-		}
+		candMap[ent.ShortID] = ent.state(now)
 	}
 	return map[string]any{
 		"workspace":   ws,
@@ -807,10 +828,10 @@ func buildNeedsMemoryQuestion() map[string]any {
 func buildFactFitNoulQuestion(shortID string) map[string]any {
 	return map[string]any{
 		"type":         "noul",
-		"instructions": fmt.Sprintf("Is candidate memory `candidates.%s` specifically relevant and necessary for the task in `user_prompt` (assuming the user did not opt out of memory)?", shortID),
+		"instructions": fmt.Sprintf("Is `candidates.%s` necessary for the specific task in `user_prompt`?", shortID),
 		"criteria": map[string]string{
-			"true":  "This specific memory directly informs, constrains, or prevents mistakes for the concrete task in user_prompt, and the user did not ask to skip memory.",
-			"false": "The user asked not to use memory, OR this memory is unrelated, only loosely on a broad topic, OR it is merely a generic reply-style/language preference not specifically triggered by this prompt.",
+			"true":  "Directly informs or constrains the task or prevents a mistake.",
+			"false": "User opted out of memory, unrelated or loose match, or generic style/language preference not specifically requested.",
 		},
 	}
 }
@@ -909,6 +930,7 @@ func minInt(a, b int) int {
 }
 
 type systemOneResponse struct {
+	Usage   json.RawMessage            `json:"usage"`
 	Model   string                     `json:"model"`
 	Answers map[string]systemOneAnswer `json:"answers"`
 }
@@ -943,7 +965,7 @@ type decisionHTTPError struct {
 
 func (e *decisionHTTPError) Error() string { return fmt.Sprintf("jev HTTP %d: %s", e.code, e.msg) }
 
-func (e *Engine) callSystemOne(ctx context.Context, apiKey string, payload map[string]any) (systemOneResponse, error) {
+func (e *Engine) callSystemOne(ctx context.Context, apiKey, stage string, payload map[string]any) (systemOneResponse, error) {
 	endpoint := resolveSystemOneEndpoint(e.cfg.Recall.BaseURL)
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -956,26 +978,44 @@ func (e *Engine) callSystemOne(ctx context.Context, apiKey string, payload map[s
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
+	var out systemOneResponse
+	u := JevUsage{At: time.Now(), Stage: stage, RequestBytes: len(raw), Failed: true}
+	defer func() {
+		u.ElapsedMS = time.Since(u.At).Milliseconds()
+		model := out.Model
+		if model == "" {
+			model = e.cfg.Recall.Model
+		}
+		u.Model = usageModel(model)
+		u.InputTokens = reportedInput(out.Usage)
+		if stage == stageShared {
+			state, _ := payload["state"].(map[string]any)
+			u.RouteShare = routeShare(state)
+		}
+		recordUsage(ctx, e.homeDir, u)
+	}()
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		return systemOneResponse{}, fmt.Errorf("jev http error: %w", err)
 	}
 	defer resp.Body.Close()
+	u.HTTPStatus = resp.StatusCode
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return systemOneResponse{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = json.Unmarshal(body, &out)
 		msg := strings.TrimSpace(string(body))
 		if len(msg) > 300 {
 			msg = msg[:300] + "…"
 		}
 		return systemOneResponse{}, &decisionHTTPError{code: resp.StatusCode, msg: msg}
 	}
-	var out systemOneResponse
 	if err := json.Unmarshal(body, &out); err != nil {
 		return systemOneResponse{}, fmt.Errorf("decode jev response: %w", err)
 	}
+	u.Failed = false
 	return out, nil
 }

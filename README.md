@@ -207,6 +207,7 @@ go -C gui tool mygo build    # 产物：gui/build/windows-amd64/Pro Memory.exe �
 | `pro-memory service status \| start \| stop` | 查看、启动或关闭全局记忆服务（关闭时自动停止后台整理进程） |
 | `pro-memory hooks status \| install \| uninstall \| enable \| disable` | 管理 6 个宿主的 Hook 安装与按宿主单独启停 |
 | `pro-memory status` / `pro-memory doctor` | 查看记忆统计与健康自检，包括分宿主 Hook 活动覆盖和已归因记忆的采纳估计 |
+| `pro-memory usage [--days 7] [--json]` | [核对 Jev 计费输入](docs/operations.md#jev-输入用量)，按模型和请求阶段汇总，单列合并请求和未上报用量 |
 
 ---
 

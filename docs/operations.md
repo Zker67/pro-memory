@@ -48,6 +48,22 @@ go -C gui tool mygo build       # 打包：gui/build/windows-amd64/Pro Memory.ex
 9. `planned` 默认 7 天到期（`sync.planned_ttl_days`，`0` 不过期）；配置文件里显式写过旧值的不会被改写，如需立即用 7 天执行 `pro-memory config set sync.planned_ttl_days 7`，想恢复 30 天执行 `pro-memory config set sync.planned_ttl_days 30`。已过期的旧 `planned` 由 `tidy --hygiene` 检出、`tidy --apply` 审校退役，不会被静默删除。
 10. 桌面工作台里「立即整理」和宿主 Hook 提示找不到 CLI 时：把 `pro-memory.exe` 放到 `Pro Memory.exe` 同目录，或确认它在 `PATH` 上。
 
+## Jev 输入用量
+
+运行 `pro-memory usage` 查看最近 7 × 24 小时，`pro-memory usage --days 30 --json` 查看最近 30 天，`--days 0` 覆盖本地全部记录。查询只读，不会请求模型。
+
+| 阶段 | 计入的请求 |
+| --- | --- |
+| `project_route` | 独立项目判断、项目粗排及项目复核 |
+| `memory_rank` | 独立记忆粗排，包括选定外部项目后的重排 |
+| `memory_verify` | 记忆精排，包含小候选池的直接判断 |
+| `write_check` | 后台写入归属复核 |
+| `route_rank` | 项目路由与记忆粗排共用的一次请求 |
+
+对账用 `total.reported_input_tokens`，它只累计上游实报的输入 token，输出不计入。合并请求只记一次。`estimated_input_tokens` 将共用部分按项目和记忆候选的短 ID 及文本字段的 UTF-8 字节占比分摊，再加各自独立请求的实报值。不要把这两项再加进总计。出现降级重试时，每次请求分别记账。上游未返回有效读数的请求记入 `unreported_requests`，实报零值保留。错误数涵盖传输、HTTP 和解码失败。字节数是请求体长度，平均耗时按单次请求计算。
+
+统计从运行新版程序开始，保存在本机数据目录的 `jev-usage.jsonl`。仅保留时间、标准化模型名、阶段、计数、分摊比例、耗时和状态。Prompt Hook 在召回后并行追加一批记录，写出宿主响应后最多再等 2ms。磁盘故障、硬超时或进程提前退出可能漏记。历史请求无法补记，账单以服务商为准。
+
 ## 召回延迟与缓存核验
 
 - `pro-memory doctor` 的 `host_coverage` 同时显示最近 7 天活跃主会话的 Hook 活动和现存归因账本中的使用数 / 已归因数。同一会话的同一记忆只算一次，排除未归因与跨宿主同名会话。采纳由整理模型估计，不能直接代表准确率。

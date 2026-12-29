@@ -18,7 +18,11 @@ type fingerprint struct {
 
 func describe(text string) fingerprint {
 	text = strings.TrimSpace(text)
-	return fingerprint{text, strings.Join(qualifiers.FindAllString(text, -1), " "), store.DedupTokens(text)}
+	return fingerprint{text, qualifierKey(text), store.DedupTokens(text)}
+}
+
+func qualifierKey(text string) string {
+	return strings.Join(qualifiers.FindAllString(text, -1), " ")
 }
 
 func tokenizeStaticLines(staticContext string) []fingerprint {
@@ -37,24 +41,33 @@ func isCoveredByStaticContext(staticContext string, staticLines []fingerprint, c
 	if strings.TrimSpace(staticContext) == "" || strings.TrimSpace(content) == "" {
 		return false
 	}
-	fact := describe(content)
+	text := strings.TrimSpace(content)
+	conditions := qualifierKey(text)
+	var tokens map[string]bool
 	for _, line := range staticLines {
-		if line.qualifiers != fact.qualifiers {
+		if line.qualifiers != conditions {
 			continue
 		}
-		if strings.Contains(line.text, fact.text) {
+		if strings.Contains(line.text, text) {
 			return true
 		}
-		if len(fact.tokens) < 4 || len(line.tokens) < 3 {
+		if len(line.tokens) < 3 {
+			continue
+		}
+		// Most numbered or negated cards have no compatible static line.
+		if tokens == nil {
+			tokens = store.DedupTokens(text)
+		}
+		if len(tokens) < 4 {
 			continue
 		}
 		matched := 0
-		for tok := range fact.tokens {
+		for tok := range tokens {
 			if line.tokens[tok] {
 				matched++
 			}
 		}
-		if float64(matched)/float64(len(fact.tokens)) >= 0.85 {
+		if float64(matched)/float64(len(tokens)) >= 0.85 {
 			return true
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -59,7 +60,7 @@ func TestBatchedRouteAndRank(t *testing.T) {
 				var body struct {
 					Questions map[string]any
 					State     struct {
-						Candidates map[string]struct{ Content string }
+						Candidates map[string]any
 						Projects   map[string]any
 					}
 				}
@@ -89,7 +90,7 @@ func TestBatchedRouteAndRank(t *testing.T) {
 					}
 					probs := map[string]float64{}
 					for k, v := range body.State.Candidates {
-						if strings.Contains(v.Content, "WAL") {
+						if strings.Contains(candidateText(t, v), "WAL") {
 							probs[k] = 1
 						}
 					}
@@ -98,7 +99,7 @@ func TestBatchedRouteAndRank(t *testing.T) {
 				for k, v := range body.State.Candidates {
 					if body.Questions["fit::"+k] != nil {
 						a["fit::"+k] = no
-						if strings.Contains(v.Content, "WAL") {
+						if strings.Contains(candidateText(t, v), "WAL") {
 							a["fit::"+k] = yes
 						}
 					}
@@ -106,11 +107,12 @@ func TestBatchedRouteAndRank(t *testing.T) {
 				if len(body.State.Projects) > 0 && !route {
 					a["fit::P01"] = yes
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"answers": a})
+				_ = json.NewEncoder(w).Encode(map[string]any{"answers": a, "usage": map[string]int{"input_tokens": 123}})
 			}))
 			defer srv.Close()
 			cfg.Recall.BaseURL = srv.URL
-			eng := NewEngine(home, cfg, st)
+			logHome := t.TempDir()
+			eng := NewEngine(logHome, cfg, st)
 			start := time.Now()
 			res, err := eng.Recall(context.Background(), "subproject-00", "How do we persist changes?", 3, nil, "", "")
 			t.Logf("calls=%d elapsed=%v", calls.Load(), time.Since(start))
@@ -125,6 +127,27 @@ func TestBatchedRouteAndRank(t *testing.T) {
 			}
 			if int(calls.Load()) != tc.want {
 				t.Errorf("calls=%d want=%d", calls.Load(), tc.want)
+			}
+			var stages []string
+			skipped, err := ReadJevUsage(logHome, time.Time{}, func(u JevUsage) {
+				stages = append(stages, u.Stage)
+				if u.HTTPStatus == 422 {
+					if !u.Failed || u.InputTokens != nil {
+						t.Errorf("rejection counted as billed: %+v", u)
+					}
+				} else if u.Failed || u.InputTokens == nil || *u.InputTokens != 123 {
+					t.Errorf("missing usage: %+v", u)
+				}
+			})
+			wantStages := map[string]string{
+				"no-memory": "route_rank",
+				"verified":  "route_rank memory_verify",
+				"legacy":    "route_rank memory_rank memory_verify",
+				"rejected":  "route_rank project_route memory_rank memory_verify",
+				"external":  "route_rank project_route memory_rank memory_verify",
+			}
+			if err != nil || skipped != 0 || strings.Join(stages, " ") != wantStages[tc.name] {
+				t.Fatalf("usage stages=%v skipped=%d error=%v", stages, skipped, err)
 			}
 		})
 	}
@@ -182,5 +205,116 @@ func TestDedupPreservesConstraints(t *testing.T) {
 	f.ProjectKey = "projectB"
 	if !seen.accept(f) {
 		t.Fatal("merged cross-project records")
+	}
+}
+
+func candidateText(t *testing.T, raw any) string {
+	t.Helper()
+	var value any
+	switch row := raw.(type) {
+	case []any:
+		if len(row) == 5 {
+			value = row[0]
+		}
+	case map[string]any:
+		value = row["content"]
+	}
+	text, ok := value.(string)
+	if !ok {
+		t.Errorf("candidate text missing in %T", raw)
+	}
+	return text
+}
+
+// Compare the actual JSON with the named records used by independent
+// verification. A shortened pool, lost hint or shifted empty column must fail.
+func TestChoiceRetainsAllColumns(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	var facts []candidateEntry
+	var projects []projectCandidateEntry
+	for i := 1; i <= 80; i++ {
+		f := store.Fact{Content: fmt.Sprintf("  版本 1.%d 严禁更改端口 80，使用 443\n", i), Category: "pitfall"}
+		p := store.ProjectRecord{Name: fmt.Sprintf("灯塔-%d", i), Role: "reference"}
+		if i%2 == 0 {
+			f.Tags = "  http, tls "
+			f.UpdatedAt = now.Unix() - 86400
+			p.Aliases = "  lighthouse "
+			p.Summary = " 中文 | English "
+		}
+		facts = append(facts, candidateEntry{ShortID: formatShortID("M", i), Scope: "ref:other", Fact: f})
+		projects = append(projects, projectCandidateEntry{ShortID: formatShortID("P", i), Rec: p, Hint: i%3 == 0})
+	}
+	largeFacts := buildFactRecallState(workspaceContext{}, "query", facts, now)
+	largeProjects := buildProjectRouteState(store.ProjectRecord{}, false, "query", projects)
+	check := func(state map[string]any, key, columns string, small func(int) map[string]any) {
+		t.Helper()
+		data, err := json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		rows := decoded[key].(map[string]any)
+		labels := decoded[columns].([]any)
+		if len(rows) != 80 || len(labels) != 5 {
+			t.Fatalf("size %d x %d", len(rows), len(labels))
+		}
+		named := map[string]any{}
+		for i := 0; i < 80; i++ {
+			b, _ := json.Marshal(small(i)[key])
+			var one map[string]map[string]any
+			if err := json.Unmarshal(b, &one); err != nil {
+				t.Fatal(err)
+			}
+			for id, record := range one {
+				named[id] = record
+				line := rows[id].([]any)
+				if len(line) != len(labels) {
+					t.Fatalf("wrong column count for %s", id)
+				}
+				got := map[string]any{}
+				for j, label := range labels {
+					if line[j] != "" && line[j] != false {
+						got[label.(string)] = line[j]
+					}
+				}
+				if !reflect.DeepEqual(record, got) {
+					t.Fatalf("%s got %v want %v", id, got, record)
+				}
+			}
+		}
+		legacy, _ := json.Marshal(named)
+		if len(data) >= len(legacy) {
+			t.Errorf("%s no savings: %d vs %d", key, len(data), len(legacy))
+		}
+	}
+	check(largeFacts, "candidates", "candidate_columns", func(i int) map[string]any {
+		return buildFactRecallState(workspaceContext{}, "query", facts[i:i+1], now)
+	})
+	check(largeProjects, "projects", "project_columns", func(i int) map[string]any {
+		return buildProjectRouteState(store.ProjectRecord{}, false, "query", projects[i:i+1])
+	})
+	largeFacts["projects"] = largeProjects["projects"]
+	if share := routeShare(largeFacts); share <= 0 || share >= 0.5 {
+		t.Fatalf("unexpected project share %f", share)
+	}
+}
+
+func TestStaticCoverageChecksShortExactAndQualifiedLines(t *testing.T) {
+	const header = "WAL\nUse SQLite WAL mode on port 8091\n禁止执行导出操作"
+	lines := tokenizeStaticLines(header)
+	for input, want := range map[string]bool{
+		"WAL":                                    true,
+		"Use SQLite WAL mode on port 8091":       true,
+		"Use SQLite WAL mode on port 8092":       false,
+		"Never use SQLite WAL mode on port 8091": false,
+		"执行导出操作":                                 false,
+		"禁止执行导出操作":                               true,
+	} {
+		if got := isCoveredByStaticContext(header, lines, input); got != want {
+			t.Errorf("%q got %t want %t", input, got, want)
+		}
 	}
 }

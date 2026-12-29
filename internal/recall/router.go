@@ -63,7 +63,8 @@ func (e *Engine) routeProjects(ctx context.Context, currentProjectKey, query, mo
 
 	// Step 1: Zero-latency local match on key / project name / aliases.
 	var weakHintKeys map[string]bool
-	if localScored, err := e.store.MatchProjectsInTextScored(query, currentProjectKey, limit); err == nil && len(localScored) > 0 {
+	all, listErr := e.store.ListProjectRecords("", project.StatusActive)
+	if localScored := store.MatchActiveProjects(all, query, currentProjectKey, limit); len(localScored) > 0 {
 		var highTargets []store.ProjectRecord
 		var allTargets []store.ProjectRecord
 		for _, m := range localScored {
@@ -118,7 +119,12 @@ func (e *Engine) routeProjects(ctx context.Context, currentProjectKey, query, mo
 		return RouteResult{Source: "none", CurrentIsHub: isHub}
 	}
 
-	targets, noul, err := e.routeProjectsWithJev(ctx, curRec, hasCur, currentProjectKey, query, limit, weakHintKeys, !fullSemanticRoute, batch)
+	if listErr != nil {
+		// Preserve the semantic path's second chance after a transient read error.
+		all, _ = e.store.ListProjectRecords("", project.StatusActive)
+	}
+	candidates := e.buildRoutingProjectPool(all, curRec, hasCur, currentProjectKey, weakHintKeys, !fullSemanticRoute)
+	targets, noul, err := e.routeProjectsWithJev(ctx, curRec, hasCur, currentProjectKey, query, limit, weakHintKeys, candidates, batch)
 	targets = e.filterRealm(curRec.Realm, targets)
 	if err != nil || len(targets) == 0 {
 		return RouteResult{Source: "none", CurrentIsHub: isHub, RouteNoul: noul}
@@ -161,18 +167,16 @@ type projectCandidateEntry struct {
 	Hint    bool
 }
 
-func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectRecord, hasCur bool, currentProjectKey, query string, limit int, weakHintKeys map[string]bool, hintsOnly bool, batch *routeBatch) ([]store.ProjectRecord, float64, error) {
+func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectRecord, hasCur bool, currentProjectKey, query string, limit int, weakHintKeys map[string]bool, candidates []store.ProjectRecord, batch *routeBatch) ([]store.ProjectRecord, float64, error) {
+	if len(candidates) == 0 {
+		return nil, 0, nil
+	}
 	apiKey, _ := e.cfg.ResolveRecallAPIKey(e.homeDir)
 	if apiKey == "" {
 		return nil, 0, errors.New("missing recall API key")
 	}
 	query, err := outboundQuery(query, 0)
 	if err != nil {
-		return nil, 0, err
-	}
-
-	candidates, err := e.buildRoutingProjectPool(curRec, hasCur, currentProjectKey, 120, weakHintKeys, hintsOnly)
-	if err != nil || len(candidates) == 0 {
 		return nil, 0, err
 	}
 
@@ -206,7 +210,7 @@ func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectR
 			"state":     state,
 			"questions": questions,
 		}
-		resp, err := e.callSystemOne(ctx, apiKey, payload)
+		resp, err := e.callSystemOne(ctx, apiKey, stageRoute, payload)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -315,7 +319,7 @@ func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectR
 		for _, ent := range shortEntries {
 			q2["fit::"+ent.ShortID] = buildProjectFitNoulQuestion(ent.ShortID)
 		}
-		if resp2, err2 := e.callSystemOne(ctx, apiKey, map[string]any{
+		if resp2, err2 := e.callSystemOne(ctx, apiKey, stageRoute, map[string]any{
 			"model":     e.cfg.Recall.Model,
 			"state":     statePass2,
 			"questions": q2,
@@ -370,20 +374,32 @@ func (e *Engine) routeProjectsWithJev(ctx context.Context, curRec store.ProjectR
 	return out, needsAns.Noul, nil
 }
 
-func buildProjectRouteState(curRec store.ProjectRecord, hasCur bool, query string, entries []projectCandidateEntry) map[string]any {
-	projMap := make(map[string]projectCandidateState, len(entries))
-	for _, ent := range entries {
-		projMap[ent.ShortID] = projectCandidateState{
-			Name:           ent.Rec.Name,
-			Role:           ent.Rec.Role,
-			Aliases:        strings.TrimSpace(ent.Rec.Aliases),
-			Summary:        strings.TrimSpace(ent.Rec.Summary),
-			LocalMatchHint: ent.Hint,
-		}
+func (ent projectCandidateEntry) state() projectCandidateState {
+	return projectCandidateState{
+		Name:           ent.Rec.Name,
+		Role:           ent.Rec.Role,
+		Aliases:        strings.TrimSpace(ent.Rec.Aliases),
+		Summary:        strings.TrimSpace(ent.Rec.Summary),
+		LocalMatchHint: ent.Hint,
 	}
-	state := map[string]any{
-		"user_prompt": strings.TrimSpace(query),
-		"projects":    projMap,
+}
+
+func buildProjectRouteState(curRec store.ProjectRecord, hasCur bool, query string, entries []projectCandidateEntry) map[string]any {
+	state := map[string]any{"user_prompt": strings.TrimSpace(query)}
+	if len(entries) > directNoulPoolCap {
+		rows := make(map[string][5]any, len(entries))
+		for _, ent := range entries {
+			s := ent.state()
+			rows[ent.ShortID] = [5]any{s.Name, s.Role, s.Aliases, s.Summary, s.LocalMatchHint}
+		}
+		state["project_columns"] = []string{"name", "role", "aliases", "summary", "local_match_hint"}
+		state["projects"] = rows
+	} else {
+		projMap := make(map[string]projectCandidateState, len(entries))
+		for _, ent := range entries {
+			projMap[ent.ShortID] = ent.state()
+		}
+		state["projects"] = projMap
 	}
 	if hasCur {
 		state["current_workspace"] = workspaceContext{
@@ -413,22 +429,16 @@ func buildNeedsProjectQuestion(curRec store.ProjectRecord, hasCur bool) map[stri
 func buildProjectFitNoulQuestion(shortID string) map[string]any {
 	return map[string]any{
 		"type":         "noul",
-		"instructions": fmt.Sprintf("Does `user_prompt` specifically target, ask about, or want to reference the project `projects.%s`?", shortID),
+		"instructions": fmt.Sprintf("Does `user_prompt` target, ask about or reference `projects.%s`?", shortID),
 		"criteria": map[string]string{
-			"true":  "The prompt clearly refers to or needs knowledge from this specific project.",
-			"false": "The prompt is not about this project, or only shares an incidental common keyword.",
+			"true":  "Specifically refers to or needs this project.",
+			"false": "Unrelated or incidental keyword overlap.",
 		},
 	}
 }
 
-func (e *Engine) buildRoutingProjectPool(curRec store.ProjectRecord, hasCur bool, currentProjectKey string, capN int, weakHintKeys map[string]bool, hintsOnly bool) ([]store.ProjectRecord, error) {
-	all, err := e.store.ListProjectRecords("", project.StatusActive)
-	if err != nil || len(all) == 0 {
-		return nil, err
-	}
-	if capN <= 0 || capN > 255 {
-		capN = 120
-	}
+func (e *Engine) buildRoutingProjectPool(all []store.ProjectRecord, curRec store.ProjectRecord, hasCur bool, currentProjectKey string, weakHintKeys map[string]bool, hintsOnly bool) []store.ProjectRecord {
+	const capN = 120
 
 	seen := make(map[string]bool)
 	var hinted []store.ProjectRecord
@@ -463,7 +473,7 @@ func (e *Engine) buildRoutingProjectPool(curRec store.ProjectRecord, hasCur bool
 	if len(pool) > capN {
 		pool = pool[:capN]
 	}
-	return pool, nil
+	return pool
 }
 
 const (
@@ -495,13 +505,9 @@ func (e *Engine) ConfirmWriteTargetsWithJev(ctx context.Context, curRec store.Pr
 	projMap := make(map[string]projectCandidateState, len(candidates))
 	for i, p := range candidates {
 		sid := formatShortID("P", i+1)
-		entries = append(entries, projectCandidateEntry{ShortID: sid, Rec: p})
-		projMap[sid] = projectCandidateState{
-			Name:    p.Name,
-			Role:    p.Role,
-			Aliases: strings.TrimSpace(p.Aliases),
-			Summary: strings.TrimSpace(p.Summary),
-		}
+		entry := projectCandidateEntry{ShortID: sid, Rec: p}
+		entries = append(entries, entry)
+		projMap[sid] = entry.state()
 	}
 
 	excerpt, err := outboundQuery(compactTranscriptForJev(transcript, 3000), 0)
@@ -548,7 +554,7 @@ func (e *Engine) ConfirmWriteTargetsWithJev(ctx context.Context, curRec store.Pr
 	reqCtx, cancel := context.WithTimeout(reqCtx, writeRouteTimeout)
 	defer cancel()
 
-	resp, err := e.callSystemOne(reqCtx, apiKey, map[string]any{
+	resp, err := e.callSystemOne(reqCtx, apiKey, stageWrite, map[string]any{
 		"model":     e.cfg.Recall.Model,
 		"state":     state,
 		"questions": questions,
