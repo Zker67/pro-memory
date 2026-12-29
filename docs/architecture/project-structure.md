@@ -38,6 +38,7 @@ pro-memory/
 │   │   ├── compat.go             # 网关兼容正则与错误分类（配额 / 上下文超长 / 输出截断）
 │   │   ├── json_extract.go       # <think> 剥离 + 字符串状态机括号配平 JSON 提取
 │   │   ├── scope_guard.go        # 后台核对用户证据、作用域、临时安排和跨范围纠错
+│   │   ├── permissions.go        # 识别一次性授权、附带限制和期限，保护已有审批规则
 │   │   └── consolidator.go       # 后台提炼、相关旧事实召回、召回归因、纠错与写入
 │   ├── recall/
 │   │   ├── jev.go                # 本地和 Jev 召回、候选复核与回退

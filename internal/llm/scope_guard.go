@@ -75,12 +75,13 @@ func (c *Consolidator) includeProfileCorrections(recent []store.Fact, profile st
 }
 
 type scopeGuard struct {
-	c         *Consolidator
-	proj      project.Identity
-	plan      routingPlan
-	shown     map[string]store.Fact
-	userLines map[string]bool
-	qualified map[string]bool
+	c           *Consolidator
+	proj        project.Identity
+	plan        routingPlan
+	shown       map[string]store.Fact
+	userLines   map[string]bool
+	qualified   map[string]bool
+	permissions temporaryPermissions
 }
 
 func newScopeGuard(c *Consolidator, proj project.Identity, msgs []collector.Message, plan routingPlan, groups ...[]store.Fact) *scopeGuard {
@@ -100,16 +101,24 @@ func newScopeGuard(c *Consolidator, proj project.Identity, msgs []collector.Mess
 			continue
 		}
 		text, ok := collector.PrepareForConsolidation(m.Role, m.Text)
-		if !ok || containsPhrase(text, "```", "[redacted]", "<instructions", "示例", "举例", "例如", "原文如下", "quoted text", "example:", "[assistant", "[user]", "\n>") {
+		if !ok {
 			continue
 		}
+		hasPermission := g.permissions.observe(text)
+		if containsPhrase(text, "```", "[redacted]", "<instructions", "示例", "举例", "例如", "原文如下", "quoted text", "example:", "[assistant", "[user]", "\n>") {
+			continue
+		}
+		limited := limitedContext(text)
+		contextOnly := containsPhrase(text, "引用", "他写的", "他说", "不是全局", "并非全局", "不是所有", "仅适用于", "只适用于", "只针对", "only applies to", "not a global")
 		for _, line := range strings.Split(text, "\n") {
 			s := strings.TrimSpace(line)
 			if s == "" || utf8.RuneCountInString(s) > store.MaxFactRunes || strings.ContainsAny(s, "<>“”「」\"?？") || strings.HasPrefix(s, "[") || strings.HasPrefix(s, "#") {
 				continue
 			}
 			g.userLines[s] = true
-			if limitedContext(text) || containsPhrase(text, "引用", "他写的", "他说", "不是全局", "并非全局", "不是所有", "仅适用于", "只适用于", "只针对", "only applies to", "not a global") {
+			// A separate, explicitly universal rule can coexist with a grant.
+			independent := hasPermission && universal(s) && !limitedContext(s) && !containsPhrase(text, "以下", "下列", "如下", "following rules")
+			if contextOnly || (limited && !independent) {
 				g.qualified[s] = true
 			}
 		}
@@ -119,14 +128,6 @@ func newScopeGuard(c *Consolidator, proj project.Identity, msgs []collector.Mess
 
 func limitedContext(s string) bool {
 	return containsPhrase(s, "本次", "这次", "此次", "今晚", "今天", "明天", "一次性", "临时", "这回", "当次", "这轮", "本轮", "这批", "本批", "通宵", "截至", "截止", "今天内", "仅限", "这个项目", "当前项目", "本项目", "此项目", "该项目", "这个仓库", "本仓库", "这里", "this time", "this task", "this project", "this repo", "tonight", "tomorrow", "one-off", "just once", "for now", "temporary")
-}
-
-func grantsAccess(s string) bool {
-	if containsPhrase(s, "不得", "禁止", "不要", "不允许", "不能", "不授权", "未授权", "未经", "必须先", "不得擅自", "never ", "must not", "do not ", "don't ") {
-		return false
-	}
-	return containsPhrase(s, "允许直接", "允许你", "允许最多", "已授权", "获准", "授权你", "授权了", "已同意", "同意访问", "无需授权", "不用确认", "无需确认", "免确认", "可直接删除", "直接删掉", "直接提交", "直接推送", "自动提交", "自动推送", "自动部署", "自行删除", "auto-deploy", "without approval", "permission to", "authorized to", "you may", "approved to") ||
-		(containsPhrase(s, "允许", "可以", "同意", "批准", "授权", "自行", "无需", "不必") && containsPhrase(s, "推送", "访问", "读取", "删除", "上传", "部署", "安装", "发消息", "发送", "修改", "调用", "付费", "重启", "卸载", "提交"))
 }
 
 func oneOffSchedule(s string) bool {
@@ -162,13 +163,12 @@ func (g *scopeGuard) classify(p *FactProposal) bool {
 	verified := g.userLines[q]
 	global := normalizeScope(p.Scope, g.proj.Key) == store.ScopeGlobal
 	pref := normalizeCategory(p.Category) == "preference"
-	// A technical capability ("the API can read files") is not a grant.
 	rule := pref || normalizeCategory(p.Category) == "workflow"
-	if (verified && grantsAccess(q)) || (grantsAccess(p.Content) && (global || rule || containsPhrase(p.Content, "授权", "同意", "批准", "允许你", "直接推送", "you may", "approved to"))) {
+	// Validate authorization before any category- or project-specific shortcut.
+	if g.unsafePermission(p.Content, q, global || rule) {
 		return false
 	}
-	if verified && rule &&
-		containsPhrase(q, "本次", "这次", "今晚", "今天", "明天", "临时", "这回", "这轮", "当次", "本轮", "一次性", "this time", "tonight", "this task", "just once") {
+	if verified && rule && timeLimited(q) {
 		return false
 	}
 	if !global && !rule && !containsPhrase(p.Content, "升级", "定时执行", "安排在", "schedule", "upgrade") {
@@ -253,11 +253,14 @@ func (g *scopeGuard) filter(out *ConsolidationOutput, sum *ApplySummary, source 
 		old, ok := g.shown[s.OldID]
 		q := strings.TrimSpace(s.UserQuote)
 		s.UserQuote = ""
-		if !ok || seen[s.OldID] || (old.Scope == store.ScopeGlobal && !g.correctsGlobal(old, q)) {
+		evidence := permissionOf(q)
+		permission := evidence.temporary || evidence.grant
+		needsCorrection := old.Scope == store.ScopeGlobal || permission || g.permissions.protects(old)
+		if !ok || seen[s.OldID] || (needsCorrection && !g.correctsOld(old, q)) {
 			sum.BlockedScope++
 			continue
 		}
-		if old.Scope == store.ScopeGlobal && (oneOffSchedule(q) || grantsAccess(q)) {
+		if permission || (old.Scope == store.ScopeGlobal && oneOffSchedule(q)) {
 			// A correction can withdraw a bad rule even when its original
 			// one-time instruction is not suitable as a replacement.
 			s.Replacement = ""
@@ -283,17 +286,18 @@ func (g *scopeGuard) filter(out *ConsolidationOutput, sum *ApplySummary, source 
 	if changed || sum.BlockedScope > 0 || sum.BlockedTombstones > 0 {
 		out.ProjectNotesMD = ""
 		out.RoutedProjectNotesMD = nil
-		if oneOffSchedule(out.ProjectSummary) || grantsAccess(out.ProjectSummary) {
+		if oneOffSchedule(out.ProjectSummary) {
 			out.ProjectSummary = ""
 		}
 	}
+	g.filterPermissionMetadata(out)
 }
 
-func (g *scopeGuard) correctsGlobal(old store.Fact, q string) bool {
+func (g *scopeGuard) correctsOld(old store.Fact, q string) bool {
 	if !g.userLines[q] || !explicitCorrection(q) || !sameTopic(old.Content, q) {
 		return false
 	}
-	if limitedContext(q) && !containsPhrase(q, "撤销原", "撤销全局", "记错", "不是全局", "不是所有", "删除这条", "不再适用", "never global", "not a global") {
+	if (limitedContext(q) || permissionOf(q).temporary) && !containsPhrase(q, "撤销原", "撤销全局", "记错", "不是全局", "不是所有", "删除这条", "不再适用", "never global", "not a global") {
 		return false
 	}
 	return true
