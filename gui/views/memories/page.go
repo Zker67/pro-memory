@@ -59,13 +59,15 @@ type page struct {
 	subject *ui.Signal[item]   // what the detail shows (kept when it leaves the list)
 	batch   *ui.Signal[bool]
 
-	fullscreen *ui.Signal[bool]
-	sharedOpen *ui.Signal[bool]
-	panel      *sharedPanel
-	bookmark   *searchPosition
-	drawer     *ui.Signal[bool]
-	editing    *ui.Signal[bool] // a fact is being edited
-	editDirty  *ui.Signal[bool]
+	fullscreen     *ui.Signal[bool]
+	sharedOpen     *ui.Signal[bool]
+	panel          *sharedPanel
+	bookmark       *searchPosition
+	nativeBookmark *nativeViewState
+	librarySearch  *searchPosition
+	drawer         *ui.Signal[bool]
+	editing        *ui.Signal[bool] // a fact is being edited
+	editDirty      *ui.Signal[bool]
 
 	notes *notesPane
 	list  *ui.ListElement[item, string]

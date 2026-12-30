@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"runtime"
-	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -23,6 +22,10 @@ type Grant struct {
 }
 
 type Query struct {
+	AnchorRef  string `json:"-"`
+	Kind       string `json:"kind,omitempty"`
+	Sort       string `json:"sort,omitempty"`
+	Days       int    `json:"days,omitempty"`
 	ScanOffset int    `json:"scan_offset,omitempty"`
 	Query      string `json:"query"`
 	Limit      int    `json:"limit"`
@@ -39,32 +42,43 @@ type Gap struct {
 }
 
 type Page struct {
-	NativeGaps     []Gap  `json:"native_gaps,omitempty"`
-	NextScanOffset int    `json:"next_scan_offset,omitempty"`
-	Unavailable    int    `json:"unavailable,omitempty"`
-	Skipped        int    `json:"skipped,omitempty"`
-	Items          []Item `json:"items"`
-	Total          int    `json:"total"`
-	NextOffset     int    `json:"next_offset,omitempty"`
+	DiscoveryIncomplete bool           `json:"discovery_incomplete,omitempty"`
+	StartOffset         int            `json:"-"`
+	Revision            string         `json:"revision,omitempty"`
+	Counts              map[string]int `json:"counts,omitempty"`
+	AgentCounts         map[string]int `json:"agent_counts,omitempty"`
+	CodexStatus         string         `json:"codex_status,omitempty"`
+	GrokStatus          string         `json:"grok_status,omitempty"`
+	NativeGaps          []Gap          `json:"native_gaps,omitempty"`
+	NextScanOffset      int            `json:"next_scan_offset,omitempty"`
+	Unavailable         int            `json:"unavailable,omitempty"`
+	Skipped             int            `json:"skipped,omitempty"`
+	Items               []Item         `json:"items"`
+	Total               int            `json:"total"`
+	NextOffset          int            `json:"next_offset,omitempty"`
 }
 
 type Item struct {
-	placeholder bool   // A generated label must not create a search hit.
-	sections    bool   // A Codex row with two fields has synthetic headings.
-	Reference   string `json:"reference,omitempty"`
-	CanEdit     bool   `json:"can_edit,omitempty"`
-	Editable    bool   `json:"editable,omitempty"`
-	dedupe      string
-	Grant       string `json:"grant,omitempty"`
-	Snippet     string `json:"snippet,omitempty"`
-	CharOffset  int    `json:"char_offset,omitempty"`
-	Ref         string `json:"ref"`
-	Agent       string `json:"agent"`
-	Kind        string `json:"kind"`
-	Title       string `json:"title"`
-	ProjectKey  string `json:"project_key"`
-	Version     string `json:"version,omitempty"`
-	UpdatedAt   int64  `json:"updated_at"`
+	placeholder  bool // A generated label must not create a search hit.
+	HasMemory    bool `json:"has_memory,omitempty"`
+	MemoryOffset int  `json:"memory_offset,omitempty"`
+	summaryBytes int  // Size before redaction, used only to find the trusted synthetic boundary.
+	sectionHits  *sectionHits
+	threadKey    string // Only on an exact native read, never serialized.
+	Reference    string `json:"reference,omitempty"`
+	CanEdit      bool   `json:"can_edit,omitempty"`
+	Editable     bool   `json:"editable,omitempty"`
+	dedupe       string
+	Grant        string `json:"grant,omitempty"`
+	Snippet      string `json:"snippet,omitempty"`
+	CharOffset   int    `json:"char_offset,omitempty"`
+	Ref          string `json:"ref"`
+	Agent        string `json:"agent"`
+	Kind         string `json:"kind"`
+	Title        string `json:"title"`
+	ProjectKey   string `json:"project_key"`
+	Version      string `json:"version,omitempty"`
+	UpdatedAt    int64  `json:"updated_at"`
 }
 
 // DedupeKey is local to the aggregator. Unlike a grant-bound Ref, it
@@ -115,7 +129,7 @@ func (g Grant) reference(key string) string {
 }
 
 func (g Grant) item(key, kind, title string, updated int64) Item {
-	return Item{Grant: g.ID, Ref: g.reference(key), Agent: g.Agent, Kind: kind, Title: safeTitle(title), ProjectKey: g.ProjectKey, UpdatedAt: updated}
+	return Item{Grant: g.ID, Ref: g.reference(key), Agent: g.Agent, Kind: kind, HasMemory: kind == "memory", Title: safeTitle(title), ProjectKey: g.ProjectKey, UpdatedAt: updated}
 }
 
 // With no query, inventory is metadata-only. Searching content is explicit
@@ -143,7 +157,7 @@ func Prefix(ctx context.Context, g Grant, query string, n int) (Page, error) {
 }
 
 func list(ctx context.Context, g Grant, q Query) (Page, error) {
-	if q.Limit < 0 || q.Offset < 0 || q.ScanOffset < 0 || strings.IndexByte(q.Query, 0) >= 0 || len(q.Query) > 1024 || !utf8.ValidString(q.Query) ||
+	if !q.ValidFilters() || q.Limit < 0 || q.Offset < 0 || q.ScanOffset < 0 || strings.IndexByte(q.Query, 0) >= 0 || len(q.Query) > 1024 || !utf8.ValidString(q.Query) ||
 		utf8.RuneCountInString(q.Query) > 256 || q.Query != "" && strings.TrimSpace(q.Query) == "" {
 		return Page{}, errRange
 	}
@@ -154,21 +168,10 @@ func list(ctx context.Context, g Grant, q Query) (Page, error) {
 	if err := request.run(ctx, g); err != nil {
 		return Page{}, err
 	}
-	slices.SortFunc(request.items, func(a, b Item) int {
-		if a.UpdatedAt > b.UpdatedAt {
-			return -1
-		}
-		if a.UpdatedAt < b.UpdatedAt {
-			return 1
-		}
-		return strings.Compare(a.Ref, b.Ref)
-	})
-	n := len(request.items)
-	start := min(n, q.Offset)
-	end := min(n, start+q.Limit)
-	p := Page{Items: append([]Item{}, request.items[start:end]...), Total: n, Skipped: request.skipped, NextScanOffset: request.nextScanOffset}
-	if end < n {
-		p.NextOffset = end
+	p := Page{Items: request.items, Skipped: request.skipped, NextScanOffset: request.nextScanOffset}
+	p.Filter(q)
+	if err := p.Paginate(q.Offset, q.Limit, q.AnchorRef); err != nil {
+		return Page{}, err
 	}
 	return p, nil
 }
@@ -194,6 +197,7 @@ func Read(ctx context.Context, g Grant, ref string, offset, chars int) (Detail, 
 }
 
 type selection struct {
+	inspect                    func(Item, string) error
 	firstOnly                  bool
 	scanOffset, nextScanOffset int
 	ref, term                  string
@@ -252,6 +256,12 @@ func (s *selection) consider(item Item, size int64, load func() (string, error))
 		return errSource
 	}
 	if s.ref == "" {
+		if item.summaryBytes > 0 {
+			if item.matchSections(raw, s.term) {
+				s.items = append(s.items, item)
+			}
+			return nil
+		}
 		if snippet, offset, ok := cachedMatch(item, raw, s.term); ok {
 			item.Snippet, item.CharOffset = snippet, offset
 			s.items = append(s.items, item)
@@ -259,8 +269,14 @@ func (s *selection) consider(item Item, size int64, load func() (string, error))
 		return nil
 	}
 	body := safeText(raw)
+	if item.summaryBytes > 0 {
+		item.memoryStart(raw, body)
+	}
 	item.Version = editVersion(item, raw)
 	s.detail = Detail{Item: item}
+	if s.inspect != nil {
+		return s.inspect(item, body)
+	}
 	start := -1
 	n := 0
 	for i := range body {

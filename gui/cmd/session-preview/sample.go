@@ -35,6 +35,11 @@ func writeSamples(root string) map[string]string {
 	}
 	for i, spec := range app.Sources() {
 		base := filepath.Join(root, "demo-"+spec.ID)
+		if spec.ID == "codex" {
+			// One synthetic account owns both the transcript and its native thread.
+			base = filepath.Join(root, "isolated-hooks", ".codex")
+			check(os.MkdirAll(filepath.Dir(base), 0700))
+		}
 		roots[spec.ID] = base
 		topic := topics[i%len(topics)]
 		q := topic[0]
@@ -103,7 +108,8 @@ func seedMemoryPreview(root string, svc *app.Service) {
 	check(err)
 	// Use standard locations so the preview also tests first launch without setup.
 	// Give each fixture a stable recency order, even on coarse file systems.
-	updated := time.Now().Truncate(time.Second)
+	now := time.Now().Truncate(time.Second)
+	updated := now.Add(-time.Minute)
 	for i, sample := range []struct{ path, body string }{
 		{"isolated-hooks/.codex/memories/MEMORY.md", "导出字段保留原始时间，避免跨时区排序出错。"},
 		{"isolated-hooks/.hermes/memories/MEMORY.md", "导出完成后，先核对记录总数，再抽查正文。"},
@@ -119,6 +125,7 @@ func seedMemoryPreview(root string, svc *app.Service) {
 		stamp := updated.Add(-time.Duration(i) * time.Minute)
 		check(os.Chtimes(path, stamp, stamp))
 	}
+	seedNativeThreads(filepath.Join(root, "isolated-hooks", ".codex"), now)
 	matches, err := s.Find(ctx, app.SharedFindInput{Source: "history", Agent: "codex", Query: "导出结果要带时区", PromptsOnly: true, Exact: true})
 	check(err)
 	if len(matches.Items) == 1 {

@@ -34,10 +34,12 @@ type Candidate struct {
 }
 
 type DiscoveryPage struct {
-	Items      []Candidate `json:"items"`
-	Total      int         `json:"total"`
-	NextOffset int         `json:"next_offset,omitempty"`
-	Skipped    int         `json:"skipped,omitempty"`
+	CodexStatus string      `json:"codex_status,omitempty"`
+	GrokStatus  string      `json:"grok_status,omitempty"`
+	Items       []Candidate `json:"items"`
+	Total       int         `json:"total"`
+	NextOffset  int         `json:"next_offset,omitempty"`
+	Skipped     int         `json:"skipped,omitempty"`
 }
 
 // An explicit profile isolates previews and tests from host environment
@@ -156,7 +158,7 @@ func (s *Service) GrantCandidates(ctx context.Context, ids []string, scope strin
 		if c.ProjectOnly && scope != store.ScopeProject || c.GlobalOnly && scope != store.ScopeGlobal {
 			return nil, errScope
 		}
-		g, err := s.validatedGrant(c.Agent, c.Path, scope)
+		g, err := s.validatedGrant(ctx, c.Agent, c.Path, scope)
 		if err != nil {
 			return nil, err
 		}

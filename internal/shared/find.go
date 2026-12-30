@@ -43,6 +43,11 @@ func (s *Service) validateFind(in *FindInput) error {
 	if err := checkAgent(in.Agent); err != nil {
 		return err
 	}
+	if in.Kind != "" || in.Sort != "" || in.Days != 0 {
+		if in.Source != "native" || !in.nativeInput().query().ValidFilters() {
+			return errFind
+		}
+	}
 	if in.PromptsOnly {
 		if in.Source != "" && in.Source != "history" {
 			return errFind
@@ -136,6 +141,8 @@ func (s *Service) Find(ctx context.Context, in FindInput) (FindPage, error) {
 		return FindPage{}, err
 	}
 	out.Unavailable, out.NativeGaps = q.unavailable, q.gaps
+	out.CodexStatus, out.GrokStatus = q.snapshot.CodexStatus, q.snapshot.GrokStatus
+	out.DiscoveryIncomplete = q.snapshot.DiscoveryIncomplete
 	if err := q.snapshot.verify(ctx, s); err != nil {
 		return FindPage{}, err
 	}
@@ -208,10 +215,14 @@ func (q *findQuery) facts(offset, limit int) ([]FindHit, int, error) {
 	return facts, page.Total, nil
 }
 
+func (in FindInput) nativeInput() NativeInput {
+	return NativeInput{Query: in.Query, Kind: in.Kind, Sort: in.Sort, Days: in.Days}
+}
+
 func (q *findQuery) native(_, _ int) ([]FindHit, int, error) {
 	ctx, s, in := q.ctx, q.s, q.in
 
-	matches, err := s.nativeMatches(ctx, in.Agent, in.Query)
+	matches, err := s.nativeMatches(ctx, in.Agent, in.nativeInput().query())
 	if err != nil {
 		return nil, 0, err
 	}
@@ -222,7 +233,7 @@ func (q *findQuery) native(_, _ int) ([]FindHit, int, error) {
 	}
 	native := make([]FindHit, 0, len(matches.Items))
 	for _, m := range matches.Items {
-		native = append(native, FindHit{Source: "native", Reference: m.Reference, Kind: m.Kind, Agent: m.Agent, ProjectKey: m.ProjectKey, Grant: m.Grant, Ref: m.Ref, Title: m.Title, Snippet: m.Snippet, CharOffset: m.CharOffset, UpdatedAt: m.UpdatedAt, Version: m.Version})
+		native = append(native, FindHit{Source: "native", Reference: m.Reference, Kind: m.Kind, HasMemory: m.HasMemory, MemoryOffset: m.MemoryOffset, Agent: m.Agent, ProjectKey: m.ProjectKey, Grant: m.Grant, Ref: m.Ref, Title: m.Title, Snippet: m.Snippet, CharOffset: m.CharOffset, UpdatedAt: m.UpdatedAt, Version: m.Version})
 	}
 	return native, len(native), nil
 }

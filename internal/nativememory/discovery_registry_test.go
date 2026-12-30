@@ -3,6 +3,7 @@ package nativememory
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,35 @@ import (
 
 	"github.com/zeebo/blake3"
 )
+
+func TestClaudeOwnershipLookupIsLazyAndFailClosed(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	bucket := filepath.Join(home, ".claude", "projects", claudeProjectSlug(project))
+	registryFixture(t, home, map[string]bool{project: true})
+	calls := 0
+	failed := errors.New("binding index unavailable")
+	in := DiscoveryInput{Home: home, Agent: "claude", ProjectRoot: project, AutoOnly: true}
+	in.LoadProjectBindings = func() (map[string]string, error) {
+		calls++
+		return nil, failed
+	}
+	assertProjectPaths(t, in)
+	if calls != 0 {
+		t.Fatal("opened history without any Claude memory candidate")
+	}
+	memory := filepath.Dir(writeFixture(t, bucket, "memory/topic.md", "sample"))
+	if page, err := Discover(t.Context(), in); !errors.Is(err, failed) || len(page.Items) != 0 || calls != 1 {
+		t.Fatalf("registry cannot bypass a failed ownership check: %v, %v, calls=%d", page, err, calls)
+	}
+	in.LoadProjectBindings = func() (map[string]string, error) {
+		return map[string]string{bucket: ""}, nil
+	}
+	assertProjectPaths(t, in)
+	in.LoadProjectBindings = func() (map[string]string, error) {
+		return map[string]string{bucket: project}, nil
+	}
+	assertProjectPaths(t, in, memory)
+}
 
 func registryFixture(t *testing.T, home string, projects map[string]bool) string {
 	t.Helper()

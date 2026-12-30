@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Zker67/pro-memory/gui/kit"
+	"github.com/Zker67/pro-memory/gui/theme"
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
@@ -20,15 +21,32 @@ func (w *sharedScope) nativeEditor(g app.SharedGrant, doc app.SharedNativeDetail
 	old, text, backup := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal("")
 	preview := ui.NewSignal[*app.SharedEditInput](nil)
 	token := ui.NewSignal("")
-	actions := []struct{ key, title, icon string }{
-		{"append", "追加内容", "Plus"}, {"replace", "纠正原文", "Pencil"}, {"restore", "恢复备份", "History"},
+	base := doc.Version
+	failure := ui.NewSignal("")
+	live := true
+	ui.OnCleanup(func() { live = false })
+	w.guardNativeDraft(open, func() bool { return old.Peek() != "" || text.Peek() != "" }, func() {
+		old.Set("")
+		text.Set("")
+		if base != doc.Version {
+			w.reload()
+		}
+	})
+	ui.Watch(open.Get, func(next, _ bool) {
+		if !next {
+			token.Set("")
+			preview.Set(nil)
+		}
+	})
+	actions := []struct{ key, title string }{
+		{"append", "追加内容"}, {"replace", "纠正原文"}, {"restore", "恢复备份"},
 	}
 	target := g.Path
 	if filepath.Base(target) != doc.Title {
 		target = filepath.Join(target, doc.Title)
 	}
 	prepare := func() {
-		in := app.SharedEditInput{Grant: g.ID, Ref: doc.Ref, Version: doc.Version, Action: action.Peek()}
+		in := app.SharedEditInput{Grant: g.ID, Ref: doc.Ref, Version: base, Action: action.Peek()}
 		switch in.Action {
 		case "restore":
 			in.Backup = backup.Peek()
@@ -39,7 +57,18 @@ func (w *sharedScope) nativeEditor(g app.SharedGrant, doc app.SharedNativeDetail
 			in.Text = text.Peek()
 		}
 		token.Set("")
+		failure.Set("")
 		preview.Set(&in)
+	}
+	// An error invalidates the immutable preview only. Keep the two text
+	// inputs separate from the source and never replay a confirmation.
+	reject := func(request *app.SharedEditInput, err error) {
+		w.c.Post(func() {
+			if live && open.Peek() && preview.Peek() == request {
+				token.Set("")
+				failure.Set(err.Error())
+			}
+		})
 	}
 	commit := func() {
 		if token.Peek() == "" || preview.Peek() == nil || !w.nativeLocalAccess(g) {
@@ -47,7 +76,8 @@ func (w *sharedScope) nativeEditor(g app.SharedGrant, doc app.SharedNativeDetail
 		}
 		// The confirmation belongs to this exact immutable preview. Do not
 		// reconstruct a write from a modified draft or a more recent version.
-		in := *preview.Peek()
+		request := preview.Peek()
+		in := *request
 		in.Confirm = token.Peek()
 		token.Set("")
 		w.change("写回客户端", func(ctx context.Context) error {
@@ -55,16 +85,56 @@ func (w *sharedScope) nativeEditor(g app.SharedGrant, doc app.SharedNativeDetail
 			if err == nil && !result.Applied {
 				return errors.New("未应用此次写回，请重新预览")
 			}
+			if err != nil {
+				reject(request, err)
+			}
 			return err
 		}, nil)
 	}
 	kit.Dialog(open, kit.DialogOptions{Title: "写回客户端", Width: 660, Description: "将修改客户端原件，保存前自动备份。不会写入 Pro Memory 自有记忆。", Body: func() {
 		kit.ClientMeta(g.Agent, w.grantName(g)+" · "+doc.Title)
 		ui.Text(target).Style(kit.Small, s.Width(s.Fill)).Selectable()
-		ui.DynamicOn(preview.Get, func(request *app.SharedEditInput) {
+		ui.Dynamic(func() {
+			request := preview.Get()
 			if request != nil {
+				if problem := failure.Get(); problem != "" {
+					sharedLoad(nil, func(ctx context.Context, _ int) (app.SharedNativeDetail, error) {
+						current, err := w.api.NativeRead(ctx, app.SharedReadInput{Scope: "project", Grant: g.ID, Ref: doc.Ref, Chars: 480})
+						if err != nil && ctx.Err() == nil {
+							// The editor and reader both hold a snapshot. Neither may
+							// keep displaying it after the grant has been withdrawn.
+							w.c.Post(func() {
+								if live && w.alive {
+									w.reload()
+									kit.Note(w.c, "来源不可用，请重新选择原件")
+								}
+							})
+						}
+						return current, err
+					}, func(current app.SharedNativeDetail) {
+						if !current.CanEdit || current.Grant != g.ID || current.Ref != doc.Ref || current.Agent != g.Agent || current.ProjectKey != g.ProjectKey || current.Version == "" || !w.nativeLocalAccess(g) {
+							w.reload()
+							return
+						}
+						if current.Version != request.Version {
+							kit.Notice("TriangleAlert", theme.Warning, func() string { return "原件已更新，请核对新内容后重新预览。" }, nil)
+							sharedBlock("当前原件 · 开头片段", current.Body)
+							base = current.Version
+						} else {
+							kit.Notice("TriangleAlert", theme.Warning, func() string { return problem }, nil)
+						}
+						if action.Peek() != "restore" {
+							sharedBlock("草稿已保留", text.Peek())
+						}
+					})
+					return
+				}
 				sharedLoad(nil, func(ctx context.Context, _ int) (app.SharedEditResult, error) {
-					return w.api.LocalNativeEdit(ctx, *request)
+					result, err := w.api.LocalNativeEdit(ctx, *request)
+					if err != nil && ctx.Err() == nil {
+						reject(request, err)
+					}
+					return result, err
 				}, func(result app.SharedEditResult) {
 					if result.Confirm == "" || result.Applied || result.Action != request.Action || result.Version != request.Version {
 						ui.Text("预览不可用，请返回修改。").Style(kit.Small)
@@ -72,7 +142,7 @@ func (w *sharedScope) nativeEditor(g app.SharedGrant, doc app.SharedNativeDetail
 					}
 					// Publish confirmation only after this preview is rendered.
 					w.c.Post(func() {
-						if w.alive && open.Peek() && preview.Peek() == request {
+						if live && open.Peek() && preview.Peek() == request {
 							token.Set(result.Confirm)
 						}
 					})
@@ -84,8 +154,8 @@ func (w *sharedScope) nativeEditor(g app.SharedGrant, doc app.SharedNativeDetail
 						notice = "恢复将替换整个文件，备份之后的其他修改也会被覆盖。" + notice
 					}
 					ui.Text(notice).Style(kit.Label, s.Width(s.Fill))
-					sharedBlock(fmt.Sprintf("修改前 · %d 字", result.BeforeChars), result.Before)
-					sharedBlock(fmt.Sprintf("修改后 · %d 字", result.AfterChars), result.After)
+					nativeEditBlock(fmt.Sprintf("修改前 · %d 字", result.BeforeChars), result.Before, old.Get, theme.Danger)
+					nativeEditBlock(fmt.Sprintf("修改后 · %d 字", result.AfterChars), result.After, text.Get, theme.Success)
 				})
 				return
 			}
@@ -128,7 +198,9 @@ func (w *sharedScope) nativeEditor(g app.SharedGrant, doc app.SharedNativeDetail
 	}, Footer: func() {
 		ui.Show(func() bool { return preview.Get() != nil }, func() {
 			kit.Button("返回修改", func() { token.Set(""); preview.Set(nil) }).Disabled(w.busy.Get)
-			kit.Button("确认写回", commit, kit.ButtonOptions{Variant: kit.Primary}).Disabled(func() bool { return w.busy.Get() || token.Get() == "" })
+			ui.Show(func() bool { return failure.Get() == "" }, func() {
+				kit.Button("确认写回", commit, kit.ButtonOptions{Variant: kit.Primary}).Disabled(func() bool { return w.busy.Get() || token.Get() == "" })
+			})
 		}, func() {
 			kit.Button("取消", func() { open.Set(false) })
 			kit.Button("预览修改", prepare, kit.ButtonOptions{Variant: kit.Primary}).Disabled(func() bool {
@@ -147,15 +219,33 @@ func (w *sharedScope) nativeEditor(g app.SharedGrant, doc app.SharedNativeDetail
 			})
 		})
 	}})
-	for _, opt := range actions {
-		kit.Button(opt.title, func() {
-			token.Set("")
-			preview.Set(nil)
-			old.Set("")
-			text.Set("")
-			backup.Set("")
-			action.Set(opt.key)
-			open.Set(true)
-		}, kit.ButtonOptions{Small: true, Icon: opt.icon}).Disabled(w.busy.Get)
-	}
+	kit.Button("编辑原件", nil, kit.ButtonOptions{Small: true, Icon: "ChevronDown"}).Disabled(w.busy.Get).PopoverMenuButton(func(menu *ui.Menu) {
+		for _, opt := range actions {
+			menu.Item(opt.title).OnClick(func() {
+				token.Set("")
+				preview.Set(nil)
+				old.Set("")
+				text.Set("")
+				backup.Set("")
+				action.Set(opt.key)
+				open.Set(true)
+			})
+		}
+	})
+}
+
+func nativeEditBlock(title, excerpt string, change func() string, tone s.Color) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.Padding(10, 12), s.Radius(theme.RadiusMD), s.Background(tone.Alpha(.06))).Children(func() {
+		ui.Text(title).Style(kit.Label, s.TextColor(tone))
+		body := ui.Text(excerpt).Style(kit.Body, s.Width(s.Fill)).Selectable()
+		// Only mark an unambiguous change in the service's redacted preview.
+		// An excerpt may omit part of a long replacement.
+		body.HighlightText(&ui.TextHighlight{Terms: func() []string {
+			term := change()
+			if term == "" || !strings.Contains(excerpt, term) || strings.Count(strings.ToLower(excerpt), strings.ToLower(term)) != 1 {
+				return nil
+			}
+			return []string{term}
+		}})
+	})
 }

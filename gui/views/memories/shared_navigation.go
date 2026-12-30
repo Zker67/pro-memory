@@ -53,6 +53,23 @@ func (p *page) openShared(t model.Target) {
 	} else {
 		p.bookmark = nil
 	}
+	if t.View == "native" && t.Project == "" && p.nativeBookmark != nil && p.nativeBookmark.home == owner {
+		w.owner.Set(p.nativeBookmark.key)
+	}
+	if t.View == "native" && p.librarySearch != nil && t.Find == nil {
+		key := w.owner.Peek()
+		if t.Project != "" {
+			key = t.Project
+		}
+		if key == app.GlobalKey {
+			key = ""
+		}
+		pr := resolveWorkspace(p.m, key)
+		if !pr.missing && pr.Key == p.librarySearch.key && pr.Root == p.librarySearch.root {
+			p.bookmark = p.librarySearch
+			w.findQuery.Set(p.librarySearch.findState.Query)
+		}
+	}
 	p.panel = w
 	w.route(t)
 	p.sharedOpen.Set(true)
@@ -72,6 +89,7 @@ func (w *sharedPanel) route(t model.Target) {
 	w.pendingFind = t.Find
 	switch t.View {
 	case "native":
+		w.nativeTarget, w.fromSession = t.Native, t.Item
 		w.selectTab(sharedNative)
 	case "unified", "resume-unified":
 		if t.Query != "" || t.Find != nil {
@@ -100,6 +118,9 @@ func (w *sharedPanel) back() {
 	if w.busy.Peek() {
 		return
 	}
+	if w.tab.Peek() == sharedNative && w.nativeBack != nil && w.nativeBack() {
+		return
+	}
 	if w.reader != nil {
 		w.reader.close()
 		return
@@ -112,7 +133,9 @@ func (w *sharedPanel) back() {
 		w.factsOpen.Set(false)
 		return
 	}
-	w.sharedOpen.Set(false)
+	if w.tab.Peek() != sharedNative {
+		w.sharedOpen.Set(false)
+	}
 }
 
 // Only changes of identity should rebuild the active search and reader.
@@ -186,8 +209,10 @@ func (w *sharedPanel) view() {
 	})
 	project := ui.NewMemo(func() SearchWorkspace { return resolveWorkspace(w.m, w.owner.Get()) })
 	ui.Column().Label("共享记忆").Style(kit.Fill, s.Width(s.Fill)).Children(func() {
-		w.toolbar(project.Get)
-		ui.Box().Style(kit.Divider)
+		ui.Show(func() bool { return w.tab.Get() != sharedNative || project.Get().missing }, func() {
+			w.toolbar(project.Get)
+			ui.Box().Style(kit.Divider)
+		})
 		ui.DynamicOn(project.Get, w.workspace)
 	})
 }
@@ -207,14 +232,29 @@ func (w *sharedPanel) workspace(pr SearchWorkspace) {
 		pos = prev
 	}
 	svc := w.m.Svc
-	agent, grant := ui.NewSignal(""), ui.NewSignal("")
+	w.librarySearch = pos
+	initial := ""
+	if nav := w.nativeBookmark; nav != nil && nav.key == pr.Key && nav.root == pr.Root {
+		initial = nav.agent
+	}
+	if t := w.nativeTarget; t != nil {
+		initial = t.Agent
+	}
+	agent := ui.NewSignal(initial)
 	var last *sharedScope
 	sharedLoad(w.refresh.Get, func(_ context.Context, _ int) (*app.SharedMemory, error) {
 		return pr.Open(svc)
 	}, func(api *app.SharedMemory) {
-		scope := &sharedScope{sharedPanel: w, key: pr.Key, name: pr.Name, root: pr.Root, searchPosition: pos, api: api, agent: agent, grantID: grant}
+		scope := &sharedScope{sharedPanel: w, key: pr.Key, name: pr.Name, root: pr.Root, searchPosition: pos, api: api, agent: agent}
+		if last == nil && w.nativeBookmark != nil && w.nativeBookmark.key == pr.Key && w.nativeBookmark.root == pr.Root {
+			scope.nativeView = w.nativeBookmark
+			scope.libraryScope = scope.nativeView.scope
+		}
 		if last != nil {
 			scope.nativeView, scope.libraryScope = last.nativeView, last.libraryScope
+			if scope.nativeView != nil {
+				scope.nativeView.generation++
+			}
 		}
 		last = scope
 		ui.DynamicOn(w.trace.Get, func(in app.SharedTraceInput) {

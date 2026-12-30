@@ -145,7 +145,34 @@ func pruneTickets(vault *os.Root) {
 func issueTicket(vault *os.Root, sum [32]byte) (string, error) {
 	pruneTickets(vault)
 	id := editID()
-	return id, writeExclusive(vault, id+".ticket", hex.EncodeToString(sum[:]), 0600, "")
+	name := id + ".ticket"
+	if err := writeExclusive(vault, name, hex.EncodeToString(sum[:]), 0600, ""); err != nil {
+		return "", err
+	}
+	return finalizeTicket(vault, id, time.Now())
+}
+
+// FAT-family volumes may round a file's last write up to the next even
+// second. Correct only a newly issued ticket within that rounding interval.
+// Never grant clock skew tolerance when accepting an existing ticket.
+func finalizeTicket(vault *os.Root, id string, now time.Time) (string, error) {
+	name := id + ".ticket"
+	// Apply the same link and file identity checks as consumption before
+	// adjusting metadata. Never leave a failed issuance available for use.
+	_, info, err := editRead(vault, name, 64)
+	if err == nil && !info.ModTime().After(now) {
+		return id, nil
+	}
+	const resolution = 2 * time.Second
+	stamp := now.Truncate(resolution)
+	if err == nil && !info.ModTime().After(stamp.Add(resolution)) && vault.Chtimes(name, stamp, stamp) == nil {
+		fixed, err := vault.Lstat(name)
+		if err == nil && !linked(fixed) && os.SameFile(info, fixed) && fixed.ModTime().Equal(stamp) {
+			return id, nil
+		}
+	}
+	vault.Remove(name)
+	return "", errEdit
 }
 
 func consumeTicket(vault *os.Root, id string, sum [32]byte) bool {

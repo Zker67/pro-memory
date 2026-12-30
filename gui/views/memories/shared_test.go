@@ -109,6 +109,8 @@ func TestSharedNativeCustomSourceAndPaging(t *testing.T) {
 	if tt.HasExactText("原生记忆路径") {
 		t.Fatal("custom path form opened without a request")
 	}
+	clickOK(t, tt, "Codex")
+	awaitShared(t, tt, "未发现 Codex")
 	clickOK(t, tt, "添加自定义来源")
 	awaitShared(t, tt, "原生记忆路径")
 	sharedPreview(t, tt, "inline")
@@ -130,12 +132,12 @@ func TestSharedNativeCustomSourceAndPaging(t *testing.T) {
 	if tt.HasText("首段证据") {
 		t.Fatal("native body shown before selection")
 	}
-	if err := tt.Focus("搜索此来源的记忆"); err != nil {
+	if err := tt.Focus("搜索原生记忆"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Type("项目测试")
 	settle(tt)
-	clickOK(t, tt, "搜索此来源的记忆并查询")
+	clickOK(t, tt, "搜索原生记忆并查询")
 	awaitShared(t, tt, "选择一条查看详情")
 	clickOK(t, tt, "MEMORY.md")
 	awaitShared(t, tt, "下一段")
@@ -147,8 +149,13 @@ func TestSharedNativeCustomSourceAndPaging(t *testing.T) {
 	clickOK(t, tt, "下一段")
 	awaitShared(t, tt, "末段证据")
 	want(t, tt, "末段证据", "上一段")
-	if tt.HasText("首段证据") {
-		t.Fatal("retained old body")
+	// The list intentionally keeps the original match. Copy must stay local to the current passage.
+	copyNativePassage(t, tt)
+	if got := tt.Clipboard(); strings.Contains(got, "首段证据") || !strings.HasSuffix(got, "末段证据") {
+		t.Fatal("retained old body in active passage")
+	}
+	if !tt.HasText("首段证据") {
+		t.Fatal("lost the matching snippet in the list")
 	}
 	clickOK(t, tt, "管理来源")
 	awaitShared(t, tt, "移除来源")
@@ -178,6 +185,7 @@ func TestSharedAutomaticSourceVisibility(t *testing.T) {
 	awaitShared(t, tt, "选择一条查看详情")
 	clickOK(t, tt, "MEMORY.md")
 	awaitShared(t, tt, body)
+	nativeDirectory(t, tt)
 	clickOK(t, tt, "管理来源")
 	awaitShared(t, tt, "隐藏来源")
 	want(t, tt, "自动发现", filepath.Dir(path))
@@ -207,10 +215,11 @@ func TestSharedAutomaticSourceVisibility(t *testing.T) {
 	awaitShared(t, tt, "恢复来源")
 	checkVisible(false)
 	clickOK(t, tt, "查看原生记忆")
-	awaitShared(t, tt, "未发现 Codex")
+	awaitShared(t, tt, "尚未发现可用的原生记忆来源")
 	if tt.HasText(body) || tt.HasExactText("MEMORY.md") {
 		t.Fatal("hidden source remained in the reader")
 	}
+	nativeDirectory(t, tt)
 	clickOK(t, tt, "管理来源")
 	awaitShared(t, tt, "恢复来源")
 	clickOK(t, tt, "恢复来源")
@@ -418,6 +427,8 @@ func TestSharedNativeGroupsAndChangedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	clickOK(t, tt, "原生记忆")
+	awaitShared(t, tt, "客户端记忆")
+	clickOK(t, tt, "全部")
 	awaitShared(t, tt, "指令文件")
 	want(t, tt, "平台摘要", "客户端记忆", "Claude Code", "Cursor")
 	clickOK(t, tt, "AGENTS.md")
@@ -426,11 +437,14 @@ func TestSharedNativeGroupsAndChangedEvidence(t *testing.T) {
 		t.Fatal("instruction file was eligible as evidence")
 	}
 	clickOK(t, tt, "Claude Code")
+	awaitShared(t, tt, "未发现 Claude Code")
 	want(t, tt, "未发现 Claude Code", "添加自定义来源")
 	if tt.HasText("仅作指令") {
 		t.Fatal("stale body remained after client switch")
 	}
 	clickOK(t, tt, "Codex")
+	awaitShared(t, tt, "客户端记忆")
+	clickOK(t, tt, "全部")
 	awaitShared(t, tt, "平台摘要")
 	clickOK(t, tt, "MEMORY.md")
 	awaitShared(t, tt, "用户选择的记忆样本")

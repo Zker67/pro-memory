@@ -184,6 +184,9 @@ func TestNativeLinkedFiles(t *testing.T) {
 	if err := os.Symlink(target, f); err != nil {
 		t.Skip("symbolic links unavailable", err)
 	}
+	if page, err := List(t.Context(), g, Query{}); err != nil || page.Total != 0 {
+		t.Fatalf("metadata-only listing included a symlink: %+v %v", page, err)
+	}
 	if _, err := Read(t.Context(), g, ref, 0, 1); err == nil {
 		t.Fatal("symbolic link read")
 	}

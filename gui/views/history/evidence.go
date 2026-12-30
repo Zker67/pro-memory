@@ -12,20 +12,55 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func (p *page) openTrace(messageID int64) {
-	t := p.selected.Peek()
+func (p *page) evidenceProject(t app.HistoryThread) string {
 	root := filepath.Clean(t.Project)
 	ref := app.HistoryReference(t)
 	if ref != "" && filepath.IsAbs(root) {
 		for _, pr := range p.m.Projects.Peek() {
 			candidate := filepath.Clean(pr.Root)
 			if (root == candidate || runtime.GOOS == "windows" && strings.EqualFold(root, candidate)) && !pr.Missing && pr.Status == app.ProjectActive && pr.Role != app.RoleReference {
-				p.m.Navigate(model.Target{Page: model.PageMemories, View: "history-evidence", Project: pr.Key, Item: ref, MessageID: messageID})
-				return
+				return pr.Key
 			}
 		}
 	}
+	return ""
+}
+
+func (p *page) openTrace(messageID int64) {
+	t := p.selected.Peek()
+	if project := p.evidenceProject(t); project != "" {
+		p.m.Navigate(model.Target{Page: model.PageMemories, View: "history-evidence", Project: project, Item: app.HistoryReference(t), MessageID: messageID})
+		return
+	}
 	kit.Note(p.c, "请先登记对应项目，再查看关联记忆")
+}
+
+func (p *page) openNative(t app.HistoryThread) {
+	if p.selected.Peek() != t || !p.active() {
+		return
+	}
+	project := p.evidenceProject(t)
+	if project == "" {
+		kit.Note(p.c, "请先登记对应项目，再查看关联原生记忆")
+		return
+	}
+	ref := app.HistoryReference(t)
+	run(&p.nativeTask, p.c, 0, func(ctx context.Context) (app.SharedNativeItem, error) {
+		api, err := p.m.Svc.Shared(t.Project)
+		if err != nil || api.ProjectKey() != project {
+			return app.SharedNativeItem{}, app.ErrHistoryUnavailable
+		}
+		return api.HistoryNativeItem(ctx, ref, t.Session)
+	}, func(item app.SharedNativeItem, err error) {
+		if !p.active() || p.selected.Peek() != t || p.evidenceProject(t) != project {
+			return
+		}
+		if err != nil {
+			kit.Note(p.c, "当前范围内没有可核实的关联原生记忆")
+			return
+		}
+		p.m.Navigate(model.Target{Page: model.PageMemories, View: "native", Project: project, Item: ref, Native: &item})
+	})
 }
 
 // Resolve the opaque reference again under live grants before moving the

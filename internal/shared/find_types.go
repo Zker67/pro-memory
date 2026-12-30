@@ -3,6 +3,9 @@ package shared
 // FindInput can only narrow the scopes chosen by the trusted launcher.
 // Native grants, active facts and the opening profile keep their own policies.
 type FindInput struct {
+	Kind              string `json:"kind,omitempty" jsonschema:"With source=native only. Match the selected native category."`
+	Sort              string `json:"sort,omitempty" jsonschema:"With source=native only. updated (default), oldest or title."`
+	Days              int    `json:"days,omitempty" jsonschema:"With source=native only. Updated within the past N days."`
 	IncludeDuplicates bool   `json:"include_duplicates,omitempty" jsonschema:"Also show inherited or mirrored history copies from enabled sources. Keep this setting for history_context and history_show."`
 	Query             string `json:"query" jsonschema:"Words to find. Native documents and active memory use literal matching."`
 	Agent             string `json:"agent,omitempty" jsonschema:"Filter history and native sources by client ID. Omits the unlabelled profile and facts."`
@@ -15,31 +18,36 @@ type FindInput struct {
 }
 
 type FindPage struct {
-	NativeGaps  []NativeGap `json:"native_gaps,omitempty"`
-	Items       []FindHit   `json:"items"`
-	NextOffset  int         `json:"next_offset,omitempty"`
-	Unavailable []string    `json:"unavailable,omitempty"`
-	Scope       string      `json:"scope"`
+	DiscoveryIncomplete bool        `json:"discovery_incomplete,omitempty"`
+	CodexStatus         string      `json:"codex_status,omitempty"`
+	GrokStatus          string      `json:"grok_status,omitempty"`
+	NativeGaps          []NativeGap `json:"native_gaps,omitempty"`
+	Items               []FindHit   `json:"items"`
+	NextOffset          int         `json:"next_offset,omitempty"`
+	Unavailable         []string    `json:"unavailable,omitempty"`
+	Scope               string      `json:"scope"`
 }
 
 // A hit is a short navigable excerpt, not an authority to access the source.
 type FindHit struct {
-	Reference  string `json:"reference,omitempty"`
-	Source     string `json:"source"`
-	Title      string `json:"title"`
-	Snippet    string `json:"snippet,omitempty"`
-	Agent      string `json:"agent,omitempty"`
-	ProjectKey string `json:"project_key,omitempty"`
-	Kind       string `json:"kind,omitempty"`
-	ID         string `json:"id,omitempty"`
-	Version    string `json:"version,omitempty"`
-	Grant      string `json:"grant,omitempty"`
-	Ref        string `json:"ref,omitempty"`
-	Session    string `json:"session,omitempty"`
-	MessageID  int64  `json:"message_id,omitempty"`
-	UpdatedAt  int64  `json:"updated_at,omitempty"`
-	CharOffset int    `json:"char_offset,omitempty"`
-	Relaxed    bool   `json:"relaxed,omitempty"`
+	HasMemory    bool   `json:"has_memory,omitempty"`
+	MemoryOffset int    `json:"memory_offset,omitempty"`
+	Reference    string `json:"reference,omitempty"`
+	Source       string `json:"source"`
+	Title        string `json:"title"`
+	Snippet      string `json:"snippet,omitempty"`
+	Agent        string `json:"agent,omitempty"`
+	ProjectKey   string `json:"project_key,omitempty"`
+	Kind         string `json:"kind,omitempty"`
+	ID           string `json:"id,omitempty"`
+	Version      string `json:"version,omitempty"`
+	Grant        string `json:"grant,omitempty"`
+	Ref          string `json:"ref,omitempty"`
+	Session      string `json:"session,omitempty"`
+	MessageID    int64  `json:"message_id,omitempty"`
+	UpdatedAt    int64  `json:"updated_at,omitempty"`
+	CharOffset   int    `json:"char_offset,omitempty"`
+	Relaxed      bool   `json:"relaxed,omitempty"`
 }
 
 type TraceInput struct {

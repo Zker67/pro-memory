@@ -40,7 +40,7 @@ func TestSharedLibraryAutoBrowse(t *testing.T) {
 	nativeSample(t, rule, "只在打开后显示指令正文")
 	clickOK(t, tt, "原生记忆")
 	awaitShared(t, tt, "选择一条查看详情")
-	want(t, tt, "按客户端", "有资料", "未发现", "Codex", "Claude Code", "MEMORY.md", "客户端记忆")
+	want(t, tt, "目录", "MEMORY.md", "客户端记忆")
 	if tt.HasText("只在打开后显示") || tt.HasText("确认添加来源") || tt.HasText("添加自定义来源 ·") {
 		t.Fatal("expected a metadata list without opening content or a form")
 	}
@@ -54,6 +54,8 @@ func TestSharedLibraryAutoBrowse(t *testing.T) {
 		}
 	}
 	sharedPreview(t, tt, "native-auto-short")
+	clickOK(t, tt, "目录")
+	want(t, tt, "按客户端", "有资料", "未发现", "Codex", "Claude Code")
 	clickOK(t, tt, "查看发现详情")
 	awaitShared(t, tt, rule)
 	want(t, tt, dir, "查看")
@@ -64,10 +66,15 @@ func TestSharedLibraryAutoBrowse(t *testing.T) {
 	awaitShared(t, tt, "选择一条查看详情")
 	clickOK(t, tt, "MEMORY.md")
 	awaitShared(t, tt, "只在打开后显示记忆正文")
+	clickOK(t, tt, "目录")
 	clickOK(t, tt, "Claude Code")
+	awaitShared(t, tt, "当前范围仅找到 1 份指令")
+	clickOK(t, tt, "查看指令文件")
 	awaitShared(t, tt, "指令文件")
 	clickOK(t, tt, "CLAUDE.md")
 	awaitShared(t, tt, "只在打开后显示指令正文")
+	clickOK(t, tt, "目录")
+	nativeType(t, tt, "筛选原生记忆客户端", "Hermes")
 	clickOK(t, tt, "Hermes")
 	awaitShared(t, tt, "刷新来源")
 	want(t, tt, "添加自定义来源", "未发现 Hermes")
@@ -97,6 +104,7 @@ func TestSharedLibraryManualProjectDiscovery(t *testing.T) {
 	if tt.HasText(dir) || tt.HasText("归属确认后可见") || tt.HasText("有资料") {
 		t.Fatal("ambiguous location automatically attached to the current project")
 	}
+	nativeDirectory(t, tt)
 	clickOK(t, tt, "查看发现详情")
 	awaitShared(t, tt, "需选择所属项目")
 	want(t, tt, dir, "仅当前项目")
@@ -135,7 +143,11 @@ func TestSharedLibraryHiddenDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	clickOK(t, tt, "原生记忆")
-	awaitShared(t, tt, "未发现 Codex")
+	awaitShared(t, tt, "尚未发现可用的原生记忆来源")
+	nativeDirectory(t, tt)
+	clickOK(t, tt, "Codex")
+	awaitShared(t, tt, "Codex 的来源已隐藏")
+	nativeDirectory(t, tt)
 	clickOK(t, tt, "查看发现详情")
 	awaitShared(t, tt, "已隐藏 · 可在管理来源中恢复")
 	if tt.HasExactText("查看") || tt.HasExactText("添加来源") || tt.HasText("添加所选") || tt.HasText("不可通过发现详情") {
@@ -280,8 +292,9 @@ func TestSharedLibraryWritePreviewRecovery(t *testing.T) {
 		return string(b)
 	}
 
-	awaitShared(t, tt, "追加内容")
+	awaitShared(t, tt, "编辑原件")
 	sharedPreview(t, tt, "writable")
+	clickOK(t, tt, "编辑原件")
 	clickOK(t, tt, "追加内容")
 	const addition = "回归使用临时目录。"
 	nativeType(t, tt, "写回内容", addition)
@@ -297,6 +310,7 @@ func TestSharedLibraryWritePreviewRecovery(t *testing.T) {
 	if !strings.Contains(appended, addition) || !strings.Contains(appended, original) {
 		t.Fatal("append failed")
 	}
+	clickOK(t, tt, "编辑原件")
 	clickOK(t, tt, "纠正原文")
 	nativeType(t, tt, "唯一原文", "保留单元测试")
 	nativeType(t, tt, "写回内容", "运行单元测试")
@@ -308,6 +322,7 @@ func TestSharedLibraryWritePreviewRecovery(t *testing.T) {
 	if read() != strings.Replace(appended, "保留单元测试", "运行单元测试", 1) {
 		t.Fatal("replace changed other content")
 	}
+	clickOK(t, tt, "编辑原件")
 	clickOK(t, tt, "恢复备份")
 	awaitShared(t, tt, "备份 1 ·")
 	for _, label := range tt.Texts() {
@@ -324,6 +339,7 @@ func TestSharedLibraryWritePreviewRecovery(t *testing.T) {
 	if read() != appended {
 		t.Fatal("failed to restore latest backup")
 	}
+	clickOK(t, tt, "编辑原件")
 	clickOK(t, tt, "追加内容")
 	nativeType(t, tt, "写回内容", "旧预览不应写入")
 	clickOK(t, tt, "预览修改")
@@ -336,6 +352,8 @@ func TestSharedLibraryWritePreviewRecovery(t *testing.T) {
 	}
 	clickOK(t, tt, "返回修改")
 	clickOK(t, tt, "取消")
+	clickOK(t, tt, "放弃草稿")
+	nativeDirectory(t, tt)
 	clickOK(t, tt, "管理来源")
 	waitForAction := func(label string) {
 		t.Helper()
@@ -356,7 +374,7 @@ func TestSharedLibraryWritePreviewRecovery(t *testing.T) {
 	waitForAction("允许 CLI / MCP 写回")
 	clickOK(t, tt, "查看原生记忆")
 	verifyReopened("另一个客户端已更新")
-	awaitShared(t, tt, "追加内容")
+	awaitShared(t, tt, "编辑原件")
 	cfg, err := api.Settings(t.Context())
 	if err != nil || len(cfg.Grants) != 1 || cfg.Grants[0].Writable {
 		t.Fatal("write access persisted", err)
@@ -386,41 +404,55 @@ func TestSharedLibraryResumeReadingAndClear(t *testing.T) {
 	if tt.HasText(rule) || tt.HasText(tail) {
 		t.Fatal("unexpected initial disclosure")
 	}
+	nativeDirectory(t, tt)
+	clickOK(t, tt, "Codex")
+	awaitShared(t, tt, "选择一条查看详情")
+	nativeDirectory(t, tt)
 	nativeType(t, tt, "筛选原生记忆客户端", "no-such-client")
 	want(t, tt, "没有匹配的客户端")
 	clickOK(t, tt, "清除筛选")
-	nativeType(t, tt, "搜索此来源的记忆", "独特关键词")
-	clickOK(t, tt, "搜索此来源的记忆并查询")
+	tt.Key(0, ui.KeyEscape)
+	settle(tt)
+	nativeType(t, tt, "搜索原生记忆", "独特关键词")
+	clickOK(t, tt, "搜索原生记忆并查询")
 	awaitShared(t, tt, "独特关键词")
 	clickOK(t, tt, "MEMORY.md")
 	awaitShared(t, tt, "下一段")
 	clickOK(t, tt, "下一段")
 	awaitShared(t, tt, tail)
 	sharedPreview(t, tt, "native-reading-short")
-	clickOK(t, tt, "复制本段")
+	copyNativePassage(t, tt)
 	if body := tt.Clipboard(); !strings.HasSuffix(body, tail) || strings.Contains(body, "独特关键词") {
 		t.Fatal("copied more than selected passage")
 	}
+	nativeDirectory(t, tt)
 	clickOK(t, tt, "添加自定义来源")
+
 	clickOK(t, tt, "返回原生记忆")
 	awaitShared(t, tt, tail)
+	clickOK(t, tt, "目录")
 	clickOK(t, tt, "Hermes")
 	awaitShared(t, tt, "选择一条查看详情")
 	want(t, tt, "USER.md")
 	if tt.HasText(tail) || tt.HasText("独特关键词") {
 		t.Fatal("query leaked across clients")
 	}
+	nativeDirectory(t, tt)
 	nativeType(t, tt, "筛选原生记忆客户端", "Co Dex")
 	tt.Key(0, ui.KeyEnter)
 	awaitShared(t, tt, tail)
 	want(t, tt, "第 2 段", "清除检索")
+	nativeDirectory(t, tt)
 	clickOK(t, tt, "查看发现详情")
 	awaitShared(t, tt, rule)
 	clickOK(t, tt, "返回原生记忆")
 	awaitShared(t, tt, tail)
+	nativeDirectory(t, tt)
 	if tt.HasText("Hermes") {
 		t.Fatal("client filter was reset")
 	}
+	tt.Key(0, ui.KeyEscape)
+	settle(tt)
 	tt.Resize(1440, 860)
 	tt.SetDark(true)
 	settle(tt)
@@ -446,12 +478,12 @@ func TestSharedLibrarySearchPositionAndRetry(t *testing.T) {
 	nativeSample(t, path, "文件开头"+strings.Repeat("导出时将日期保存为 UTC，并在显示时转换成本地时区。\n\n", 90)+term+strings.Repeat("验证时区跨日、夏令时边界和空日期。\n", 150)+"文件结尾")
 	clickOK(t, tt, "原生记忆")
 	awaitShared(t, tt, "选择一条查看详情")
-	nativeType(t, tt, "搜索此来源的记忆", term)
-	clickOK(t, tt, "搜索此来源的记忆并查询")
+	nativeType(t, tt, "搜索原生记忆", term)
+	clickOK(t, tt, "搜索原生记忆并查询")
 	awaitShared(t, tt, term)
 	clickOK(t, tt, "MEMORY.md")
 	awaitShared(t, tt, "复制本段")
-	copyPassage := func() string { t.Helper(); clickOK(t, tt, "复制本段"); return tt.Clipboard() }
+	copyPassage := func() string { t.Helper(); copyNativePassage(t, tt); return tt.Clipboard() }
 	initial := copyPassage()
 	if !strings.Contains(initial, term) || strings.Contains(initial, "文件开头") || strings.Contains(initial, "文件结尾") {
 		t.Fatal("unbounded read or incorrect hit")
@@ -465,14 +497,23 @@ func TestSharedLibrarySearchPositionAndRetry(t *testing.T) {
 	if copyPassage() != initial {
 		t.Fatal("lost original hit")
 	}
-	nativeType(t, tt, "搜索此来源的记忆", "草稿")
+	nativeType(t, tt, "搜索原生记忆", "草稿")
 	awaitShared(t, tt, "恢复关键词")
+
 	clickOK(t, tt, "恢复关键词")
 	nativeSample(t, path, "文件已替换")
-	clickOK(t, tt, "搜索此来源的记忆并查询")
+	clickOK(t, tt, "搜索原生记忆并查询")
 	awaitShared(t, tt, "没有匹配的记忆")
 	if tt.HasExactText("复制本段") || tt.HasText("恢复关键词") {
 		t.Fatal("stale native result remained visible")
 	}
 	checkReads(t, tt)
+}
+
+func nativeDirectory(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if tt.HasExactText("目录") && !tt.HasText("筛选原生记忆客户端") {
+		clickOK(t, tt, "目录")
+	}
+	awaitShared(t, tt, "筛选原生记忆客户端")
 }

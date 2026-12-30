@@ -2,165 +2,104 @@ package memories
 
 import (
 	"fmt"
-	"path/filepath"
-	"slices"
-
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 
 	"github.com/Zker67/pro-memory/gui/kit"
 	"github.com/Zker67/pro-memory/gui/theme"
-	"github.com/Zker67/pro-memory/pkg/app"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
-// Keep the same scroll view when the reader opens and closes. Reopening
-// a location always resolves the original reference against the new page.
-func (w *sharedScope) nativeRows(page app.SharedNativePage, offset *ui.Signal[int], grants map[string]app.SharedGrant, source string, enabled bool, pos *nativePosition) {
-	if len(page.Items) == 0 {
-		kit.EmptyState("Search", "没有匹配的记忆", nil)
-		sharedPager(offset, page.Total)
-		return
-	}
-	grantFor := func(item app.SharedNativeItem) app.SharedGrant {
-		if item.Grant != "" {
-			return grants[item.Grant]
+type nativeReaderBack struct{ close func() }
+
+func (b *nativeWorkbench) detail() {
+	ui.DynamicOn(b.selected.Get, func(ref string) {
+		if ref == "" {
+			ui.Show(func() bool { return b.loading.Get() && len(b.result.Get().Items) == 0 }, func() {
+				kit.Loading()
+			}, func() {
+				ui.Dynamic(func() {
+					p := b.result.Get()
+					if p.Counts["all"] == 0 {
+						kit.EmptyState("BookOpen", "原生记忆", func() { kit.LinkButton("FolderOpen", "管理来源", func() { b.selectTab(sharedGrants) }) })
+						return
+					}
+					b.overview(p.Counts)
+				})
+			})
+			return
 		}
-		return grants[source]
-	}
-	initial := slices.IndexFunc(page.Items, func(i app.SharedNativeItem) bool { return pos.ref != "" && i.Ref == pos.ref })
-	selected := ui.NewSignal(initial)
-	closeReader := func() { pos.ref = ""; selected.Set(-1) }
-	size := ui.Current().Size()
-	ui.Row().Style(kit.Fill, s.Width(s.Fill), s.Align(s.Stretch)).Children(func() {
-		ui.Column().Style(s.Width(func() s.Length {
-			if selected.Get() < 0 {
-				return s.Fill
+		for _, item := range b.result.Peek().Items {
+			if item.Ref != ref {
+				continue
 			}
-			return s.Px(max(238, min(340, size.Get().Width*0.265)))
-		}), s.NoShrink(true), s.Background(theme.Rail)).Children(func() {
-			ui.ScrollView().Style(kit.Fill, s.Padding(8), s.Gap(4)).Children(func() {
-				heading := ""
-				for i, item := range page.Items {
-					if kind := nativeKind(item.Kind); kind != heading {
-						first := heading == ""
-						heading = kind
-						ui.Row().Style(kit.Line, s.Padding(6, 12, 4)).Children(func() {
-							ui.Text(kind).Style(kit.Label, kit.Fill)
-							if first {
-								ui.Show(func() bool { return selected.Get() < 0 }, func() { ui.Text("选择一条查看详情").Style(kit.Small) })
-							}
-						})
-					}
-					g := grantFor(item)
-					on := func() bool { return selected.Get() == i }
-					choose := func() {
-						if pos.ref != item.Ref {
-							pos.ref, pos.version, pos.charOffset = item.Ref, item.Version, item.CharOffset
-						}
-						selected.Set(i)
-					}
-					// Once the reader opens, keep the compact rows focused on
-					// provenance, not a stale excerpt from a previous passage.
-					ui.DynamicOn(func() bool { return selected.Get() < 0 }, func(wide bool) {
-						meta := sharedTime(item.UpdatedAt)
-						if wide && item.Snippet != "" {
-							meta = shortShared(item.Snippet, 118)
-						}
-						if len(grants) > 1 || w.libraryScope != "project" {
-							meta = w.projectName(g.ProjectKey) + " · " + filepath.Base(g.Path) + " · " + meta
-						}
-						sharedRow(item.Title, meta, g.Agent, on, choose)
-					})
-				}
-			})
-			sharedPager(offset, page.Total)
-		})
-		ui.DynamicOn(selected.Get, func(i int) {
-			if i < 0 {
-				return
+			g, ok := b.grants[item.Grant]
+			if !ok || g.Agent != item.Agent || g.ProjectKey != item.ProjectKey {
+				break
 			}
-			ui.Column().Style(kit.Fill, s.MinWidth(0), s.BorderWidth(0, 0, 0, 1), s.BorderColor(theme.Line)).Children(func() {
-				item := page.Items[i]
-				g := grantFor(item)
-				if g.ID == "" {
-					kit.EmptyState("RefreshCw", "来源已变化，请刷新", func() { kit.Button("返回列表", closeReader) })
-					return
-				}
-				w.nativeReader(g, item, enabled, pos, closeReader)
+			b.nativeReader(g, item, b.cfg.Enabled, b.pos, func() {
+				b.pos.ref = ""
+				b.selected.Set("")
+				b.full.Set(false)
 			})
-		})
+			return
+		}
+		kit.EmptyState("RefreshCw", "来源已变化，请刷新", func() { kit.Button("刷新来源", b.reload) })
 	})
 }
 
-// The previous item's cleanup can follow the new reader's mount.
-type nativeReaderBack struct{ close func() }
-
-func (w *sharedScope) nativeReader(grant app.SharedGrant, item app.SharedNativeItem, enabled bool, pos *nativePosition, closeReader func()) {
-	const size = 1800
-	start, version := item.CharOffset, item.Version
-	if pos != nil && pos.ref == item.Ref && pos.version != "" && (version == "" || version == pos.version) {
-		start, version = pos.charOffset, pos.version
-	}
-	offset := ui.NewSignal(start)
-	header := func(item app.SharedNativeItem) {
-		ui.Column().Style(s.Padding(12, 16, 8), s.Gap(4)).Children(func() {
-			ui.Row().Style(kit.Line, s.Gap(6)).Children(func() {
-				ui.Text(item.Title).Style(kit.Title, kit.Fill, kit.OneLine).TooltipTruncated()
-				if closeReader != nil {
-					back := &nativeReaderBack{close: closeReader}
-					w.reader = back
-					ui.OnCleanup(func() {
-						if w.reader == back {
-							w.reader = nil
-						}
-					})
-					kit.IconButton("X", "关闭原文", closeReader, kit.ButtonOptions{Small: true, Variant: kit.Ghost})
-				}
+// The landing page is a table of contents. All numbers come from the
+// filtered inventory; selecting a type never reads the documents.
+func (b *nativeWorkbench) overview(counts map[string]int) {
+	ui.ScrollView().Style(kit.Fill, s.Padding(26, 24), s.Gap(12)).Children(func() {
+		ui.Row().Style(kit.Line).Children(func() {
+			title := "全部客户端"
+			if a := b.agent.Peek(); a != "" {
+				title = clientName(a)
+				kit.ClientIcon(a, 22)
+			} else {
+				kit.Icon("BookOpen", 20)
+			}
+			ui.Text(title).Style(kit.PageHead, kit.Fill, kit.OneLine)
+			kit.LinkButton("FolderOpen", "管理来源", func() { b.selectTab(sharedGrants) })
+		})
+		summary := "可见资料"
+		if b.query.Peek() != "" {
+			summary = "匹配资料"
+		}
+		if b.partial() || b.request.ScanOffset > 0 {
+			summary = "本批已找到"
+		}
+		ui.Text(fmt.Sprintf("%s · %d 项", summary, counts["all"])).Style(kit.Label)
+		ui.Box().Style(kit.Divider)
+		for _, entry := range []struct{ key, icon, title, info string }{
+			{"memory", "Brain", "客户端记忆", "保存的偏好、项目记录与补充笔记"},
+			{"summary", "FileText", "平台摘要", "客户端整理的概览与会话摘要"},
+			{"instruction", "ListChecks", "指令文件", "个人设置与项目规则"},
+			{"document", "Folder", "自选文档", "手动添加的参考资料"},
+		} {
+			if counts[entry.key] == 0 {
+				continue
+			}
+			selected := func() bool { return b.kind.Get() == entry.key }
+			ui.ButtonBase().Label("筛选"+entry.title).Checked(selected).OnClick(func() { b.kind.Set(entry.key) }).Style(
+				kit.Line, s.Padding(12, 10), s.Width(s.Fill), s.Radius(theme.RadiusMD), s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(theme.Hover)), s.When(selected, s.Background(theme.Selected)),
+			).Children(func() {
+				kit.Icon(entry.icon, 16)
+				ui.Column().Style(kit.Fill, s.Gap(4)).Children(func() {
+					ui.Text(entry.title).Style(kit.Heading)
+					ui.Text(entry.info).Style(kit.Small, s.Width(s.Fill))
+				})
+				ui.Text(fmt.Sprint(counts[entry.key])).Style(kit.Meta)
+				kit.Icon("ChevronRight", 14)
 			})
-			ui.Text(w.grantName(grant)+" · "+nativeKind(item.Kind)+" · "+sharedTime(item.UpdatedAt)).Style(kit.Small, kit.OneLine).Tooltip(grant.Path)
-		})
-	}
-	if item.Title != "" {
-		header(item)
-	}
-	sharedLoad(func() app.SharedReadInput {
-		return app.SharedReadInput{Grant: grant.ID, Ref: item.Ref, CharOffset: offset.Get(), Chars: size}
-	}, w.api.NativeRead, func(doc app.SharedNativeDetail) {
-		// A reader may have been opened from a search result before a
-		// client account or its project binding changed.
-		if doc.Grant != grant.ID || doc.Ref != item.Ref || doc.Agent != grant.Agent || doc.ProjectKey != grant.ProjectKey || version != "" && version != doc.Version {
-			kit.EmptyState("RefreshCw", "来源已变化，请刷新后重新查看", nil)
-			return
 		}
-		if item.Title == "" {
-			header(doc.Item)
+		if counts["memory"]+counts["summary"]+counts["instruction"]+counts["document"] > counts["all"] {
+			ui.Text("同一条目可包含记忆和摘要，合计只计一次。").Style(kit.Small, s.Width(s.Fill))
 		}
-		version = doc.Version
-		if pos != nil && pos.ref == item.Ref {
-			pos.version = version
-			pos.charOffset = offset.Peek()
+		ui.Box().Style(kit.Divider)
+		if len(b.result.Peek().Items) > 0 {
+			ui.Text("选择一条查看详情").Style(kit.Small)
 		}
-		ui.ScrollView().Style(kit.Fill, s.Padding(8, 20)).Children(func() {
-			ui.Text(doc.Body).Style(kit.Body, s.Width(s.Fill)).Selectable()
-		})
-		ui.Row().Style(kit.Line, s.Padding(8, 12), s.Wrap(true)).Children(func() {
-			at := offset.Peek()
-			label := fmt.Sprintf("第 %d 段", at/size+1)
-			if at%size != 0 {
-				label = fmt.Sprintf("第 %d 字起", at+1)
-			}
-			ui.Text(label).Style(kit.Small, kit.Fill)
-			if item.CharOffset > 0 && at != item.CharOffset {
-				kit.Button("回到命中处", func() { offset.Set(item.CharOffset) }, kit.ButtonOptions{Small: true, Variant: kit.Ghost})
-			}
-			kit.Button("复制本段", func() { w.c.WriteClipboard(doc.Body); kit.Note(w.c, "已复制本段") }, kit.ButtonOptions{Small: true, Icon: "Copy", Variant: kit.Ghost})
-			if offset.Peek() > 0 {
-				kit.Button("上一段", func() { offset.Set(max(0, offset.Peek()-size)) }, kit.ButtonOptions{Small: true})
-			}
-			if doc.NextChar > offset.Peek() {
-				kit.Button("下一段", func() { offset.Set(doc.NextChar) }, kit.ButtonOptions{Small: true})
-			}
-		})
-		w.nativeActions(grant, doc, enabled)
 	})
 }

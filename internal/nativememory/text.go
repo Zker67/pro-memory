@@ -71,13 +71,18 @@ func searchText(body, term string) string {
 // two previously separate parts of the text without a marker. All subsequent
 // substitutions introduce a bracketed mask. Never report a hit before
 // rechecking the fully sanitized body, even if the raw term is present.
-func matchText(raw, term string) (snippet string, offset int, found bool) {
-	plain := withoutControls(raw)
+func searchCandidate(plain, term string) (int, bool) {
 	visible := redact.StripInjected(plain)
 	lower := searchText(visible, term)
 	first := strings.Index(lower, term)
-	if first < 0 && !strings.ContainsAny(term, "[]") &&
-		!strings.Contains("redacted", term) && !strings.Contains("私有位置", term) {
+	return first, first >= 0 || strings.ContainsAny(term, "[]") ||
+		strings.Contains("redacted", term) || strings.Contains("私有位置", term)
+}
+
+func matchText(raw, term string) (snippet string, offset int, found bool) {
+	plain := withoutControls(raw)
+	first, possible := searchCandidate(plain, term)
+	if !possible {
 		return "", 0, false
 	}
 	if prefix := searchPrefix(plain, first); prefix != "" {

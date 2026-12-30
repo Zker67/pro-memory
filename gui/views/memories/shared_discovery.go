@@ -30,42 +30,61 @@ func (w *sharedScope) originals() {
 		w.libraryScope = "project"
 	}
 	if w.nativeView == nil {
-		w.nativeView = &nativeViewState{positions: make(map[string]nativePosition)}
+		home := w.addScope()
+		if home == app.GlobalKey {
+			home = ""
+		}
+		w.nativeView = &nativeViewState{key: w.key, root: w.root, home: home, positions: make(map[string]*nativePosition)}
 	}
-	if w.resumeNative.Grant != "" {
-		w.nativeView.filter = ""
-	}
-	api := w.api
+	w.nativeBookmark = w.nativeView
+	v := w.nativeView
 	scope := ui.NewSignal(w.libraryScope)
-	details := ui.NewSignal(false)
-	ui.Show(details.Get, func() {
-		w.discovery(func(v app.SharedCandidate) {
-			w.nativeView.filter = ""
-			w.agent.Set(v.Agent)
-			w.grantID.Set(v.Grant)
-			details.Set(false)
-		}, func() { details.Set(false) })
-	}, func() {
-		ui.Row().Style(kit.Line, s.Padding(7, 14), s.Gap(8)).Children(func() {
-			ui.Text("按客户端").Style(kit.Label)
-			w.readScopePicker(scope.Get, func() string { return "native" }, func(key string) {
-				if scope.Peek() != key {
-					w.grantID.Set("")
-					w.libraryScope = key
-					scope.Set(key)
+	mode := ui.NewSignal("")
+	var board *nativeWorkbench
+	w.nativeBack = func() bool {
+		if mode.Peek() != "" {
+			mode.Set("")
+			return true
+		}
+		if board != nil && board.drawer.Peek() {
+			board.drawer.Set(false)
+			return true
+		}
+		return false
+	}
+	ui.OnCleanup(func() { w.nativeBack = nil })
+	ui.DynamicOn(mode.Get, func(name string) {
+		back := func() { mode.Set("") }
+		switch name {
+		case "discover":
+			w.discovery(func(item app.SharedCandidate) {
+				v.filter = ""
+				w.agent.Set(item.Agent)
+				w.resumeNative = app.SharedNativeInput{Agent: item.Agent, Grant: item.Grant}
+				back()
+			}, back)
+		case "add":
+			ui.ScrollView().Style(kit.Fill, s.Padding(16, 20, 20), s.Gap(12)).Children(func() {
+				kit.LinkButton("Undo2", "返回原生记忆", back)
+				for _, cl := range app.ListMemoryClients() {
+					if cl.Agent == w.agent.Peek() {
+						w.grantForm(cl)
+						break
+					}
 				}
 			})
-			ui.Box().Style(kit.Fill)
-			kit.Button("查看发现详情", func() { details.Set(true) }, kit.ButtonOptions{Small: true, Icon: "Search", Variant: kit.Ghost}).Disabled(w.busy.Get)
-		})
-		ui.Box().Style(kit.Divider)
-		sharedLoad(scope.Get, func(ctx context.Context, key string) (app.SharedSettings, error) {
-			return api.WithNativeScope(key).Settings(ctx)
-		}, func(cfg app.SharedSettings) {
-			child := w.withNativeScope(scope.Peek())
-			w.resumeNative = app.SharedNativeInput{}
-			child.clients(cfg)
-		})
+		default:
+			sharedLoad(scope.Get, func(ctx context.Context, key string) (app.SharedSettings, error) {
+				return w.api.WithNativeScope(key).Settings(ctx)
+			}, func(cfg app.SharedSettings) {
+				w.libraryScope = scope.Peek()
+				child := w.withNativeScope(w.libraryScope)
+				w.resumeNative = app.SharedNativeInput{}
+				v.scope = scope.Peek()
+				board = child.newNativeWorkbench(cfg, mode, scope)
+				board.view()
+			})
+		}
 	})
 }
 
@@ -163,7 +182,7 @@ func (w *sharedScope) candidates(page app.SharedDiscoveryPage, open func(app.Sha
 		w.change("添加来源", func(ctx context.Context) error {
 			_, err := w.api.GrantCandidates(ctx, ids, target)
 			return err
-		}, func() { w.agent.Set(agent); w.grantID.Set(""); w.nativeView.filter = "" })
+		}, func() { w.agent.Set(agent); w.nativeView.filter = "" })
 	}})
 	chosen := func() []app.SharedCandidate {
 		var items []app.SharedCandidate

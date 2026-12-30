@@ -18,6 +18,8 @@ references/external-repos/
 
 ## 仓库索引
 
+[2026-12-30 原生记忆工作台复查](../surveys/2026-12-30-native-workbench.md)核对下表三仓最新提交，补充 Wake 记忆阅读框架、记忆坞证据定位和 kioku 长文导航与冲突处理。已用于[工作台实现及回归验证](../../plans/2026-12-30-native-workbench/09-implementation-report.md)。
+
 [2026-12-30 原生记忆接入与验收](2026-12-30-native-library.md) · [客户端核查 A](2026-12-30-harness-a.md) · [客户端核查 B](2026-12-30-harness-b.md) · [客户端核查 C](2026-12-30-harness-c.md)
 
 [2026-12-30 跨端联查对照](2026-12-30-unified-search.md)逐项标出组合搜索、项目与原生来源、纠错和证据的实现入口。

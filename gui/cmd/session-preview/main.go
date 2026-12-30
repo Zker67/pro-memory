@@ -78,7 +78,7 @@ func previewAllowsEdit(sample bool, root, path string) bool {
 
 func main() {
 	sample := mode != "local"
-	title := "Pro Memory · 全来源示例"
+	title := "Pro Memory · 原生记忆与会话示例"
 	if !sample {
 		title = "Pro Memory · 本机隔离预览"
 	}
@@ -108,6 +108,7 @@ func main() {
 		alpha, err := svc.Shared(filepath.Join(root, "workspace", "alpha"))
 		check(err)
 		m.Scope.Set(alpha.ProjectKey())
+		m.Navigate(model.Target{Page: model.PageMemories, View: "native", Project: alpha.ProjectKey()})
 	} else {
 		m.OpenSourceSettings("")
 	}

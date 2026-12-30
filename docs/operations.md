@@ -56,7 +56,7 @@ python -B scripts/check_recall.py --exe $exe
 
 ## 本机安装
 
-[Windows x64 二进制安装与升级](releases/v0.4.0.md)提供完整压缩包和独立桌面安装程序。下列命令从源码构建。主模块需要 Go 1.26.0+，桌面模块需要 Go 1.27.4+。离线环境需预先缓存依赖及工具链，只有主模块依赖时可在 Windows 安装命令后加 `-SkipGui`。
+[Windows x64 二进制安装与升级](releases/v0.4.1.md)提供完整压缩包和独立桌面安装程序。下列命令从源码构建。主模块需要 Go 1.26.0+，桌面模块需要 Go 1.27.4+。离线环境需预先缓存依赖及工具链，只有主模块依赖时可在 Windows 安装命令后加 `-SkipGui`。
 
 - Windows PowerShell: `.\install\install.ps1`
 - macOS / Linux: `bash install/install.sh`

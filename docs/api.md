@@ -167,6 +167,8 @@
 
 ## 6. 记忆治理与精确检索
 
+`memory native-list` 与 `memory_native_list` 支持 `kind`（memory、summary、instruction、document）、`sort`（updated、oldest、title）和 `days`（1 至 36500），`memory find --source native` 与 `memory_find` 指定 `source=native` 时同样可用。CLI 参数加 `--` 前缀。原生列表在筛选与排序后分页，支持用同批返回的 `revision` 检查顺序变化。各类型计数、混合记录及跳转方式见[按类型和更新时间查找](shared-memory.md#按类型和更新时间查找)。
+
 `pro-memory memory profile` 和 `memory_profile` 只读当前开场全局档案，不附项目笔记、事实列表和逐轮召回。跨来源检索用 `memory find` / `memory_find`。CLI 指定 `--source memory` 或 MCP 传入 `{"source":"memory"}` 可合查开场档案和生效事实，结果保留 `profile` 与 `fact` 类型。按事实或会话反查依据用 `memory trace` / `memory_trace`。`project` 默认查当前项目会话及本项目和全局的可见原生资料。`realm` 和 `all` 按需扩大历史和原生资料的读取范围，生效事实和开场档案仍按原有规则读取。查生效事实用 `memory search`。标准位置中归属明确的原生来源自动可读，用 `memory sources` 列出，也可直接 `memory native-list`。自定义位置用 `memory grant` 补充，`memory revoke` 隐藏自动来源或移除手动来源，`memory status` 查看隐藏项，`memory unhide` 取消隐藏。MCP 的 `--memory` 只开放查询。加 `--discover` 可查候选元数据，加 `--native-write` 可按已有本机写权限预览、确认与恢复。CLI 与 MCP 写回都需本机按来源开启 `memory native-access --grant <来源ID> --write`。工作台逐次编辑不授予自动化写权限。`--suggest` 仅开放提交建议，仍需本机允许接收。授权、撤权与审核只在本机 CLI 或工作台操作。详见[接口参数与示例](shared-memory.md#接入-mcp)。
 
 - `pro-memory search --exact <literal>`：绕过分词与 `min_score`，对活跃事实的 `id` / `tags` / `content` 做字面子串匹配（`LIKE … ESCAPE '\'`，`%` `_` `\` 按字面处理，ASCII 不区分大小写）；纯 ASCII 单字符拒绝，单个中文字允许；排序为“ID 精确命中 > ID/标签命中 > 正文命中”，同级按更新时间倒序；`--limit`（默认 10，上限 50）与 `--offset`（上限 5000）分页，每条返回以命中词为中心的 ≤180 字单行摘录；0 命中且查询像自然语言时提示改用默认检索。默认范围为全局 + 当前项目，`--all-projects` 扩展到同 realm 的全部项目。

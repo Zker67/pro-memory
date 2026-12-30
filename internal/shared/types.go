@@ -35,10 +35,13 @@ type NativeGap = nativememory.Gap
 type NativePage = nativememory.Page
 type NativeDetail = nativememory.Detail
 type Settings struct {
-	Enabled      bool    `json:"enabled"`
-	Grants       []Grant `json:"grants"`
-	Disconnected []Grant `json:"disconnected,omitempty"`
-	Hidden       []Grant `json:"hidden,omitempty"`
+	DiscoveryIncomplete bool    `json:"discovery_incomplete,omitempty"`
+	CodexStatus         string  `json:"codex_status,omitempty"`
+	GrokStatus          string  `json:"grok_status,omitempty"`
+	Enabled             bool    `json:"enabled"`
+	Grants              []Grant `json:"grants"`
+	Disconnected        []Grant `json:"disconnected,omitempty"`
+	Hidden              []Grant `json:"hidden,omitempty"`
 }
 type SourceInput struct {
 	Agent string `json:"agent,omitempty" jsonschema:"Client ID. Specify it to include shared instructions under that client's source ID."`
@@ -52,9 +55,17 @@ type Source struct {
 	ProjectKey string `json:"project_key,omitempty"`
 }
 type SourcePage struct {
-	Items []Source `json:"items"`
+	DiscoveryIncomplete bool     `json:"discovery_incomplete,omitempty"`
+	CodexStatus         string   `json:"codex_status,omitempty"`
+	GrokStatus          string   `json:"grok_status,omitempty"`
+	Items               []Source `json:"items"`
 }
 type NativeInput struct {
+	AnchorRef  string `json:"-"` // Desktop jump into the filtered, visible result set.
+	Revision   string `json:"revision,omitempty" jsonschema:"Optional result revision from the same native list and scan batch. Omit on a fresh query or next scan batch."`
+	Kind       string `json:"kind,omitempty" jsonschema:"Filter memory, summary, instruction or document. Mixed threads appear in both applicable categories."`
+	Sort       string `json:"sort,omitempty" jsonschema:"updated (newest first), oldest or title."`
+	Days       int    `json:"days,omitempty" jsonschema:"Only records updated in the past N days. Omit for all dates."`
 	Scope      string `json:"scope,omitempty" jsonschema:"May narrow the launch scope to project, realm or all."`
 	ScanOffset int    `json:"scan_offset,omitempty" jsonschema:"Only for one grant. After paging the current scan window, resume at next_scan_offset and reset offset."`
 	Agent      string `json:"agent,omitempty" jsonschema:"Restrict to one client ID."`

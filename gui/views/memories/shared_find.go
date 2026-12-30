@@ -245,23 +245,35 @@ func (w *sharedScope) findPage(q app.SharedFindInput, page app.SharedFindPage, g
 		kit.EmptyState("Search", "输入关键词，按回车检索", nil)
 		return
 	}
+	if page.DiscoveryIncomplete {
+		kit.Notice("TriangleAlert", theme.Warning, func() string { return "部分原生来源未能确认，请核实后刷新" }, nil)
+	}
 	if len(page.Unavailable) > 0 {
 		var names []string
 		for _, key := range page.Unavailable {
 			names = append(names, findSource(key))
 		}
-		ui.Row().Style(kit.Line, s.Padding(6, 18), s.Gap(8)).Children(func() {
+		ui.Row().Style(kit.Line, s.Padding(6, 18), s.Gap(8), s.Wrap(true)).Children(func() {
 			ui.Text("部分结果不可用 · "+strings.Join(names, "、")).Style(kit.Small, kit.Fill, s.TextColor(theme.Warning))
+			counts, shown := map[string]int{}, map[string]int{}
+			for _, gap := range page.NativeGaps {
+				if gap.NextScanOffset > 0 {
+					counts[gap.Agent]++
+				}
+			}
 			for _, gap := range page.NativeGaps {
 				if gap.NextScanOffset > 0 && page.NextOffset == 0 {
-					kit.Button("继续扫描 "+clientName(gap.Agent), func() {
+					shown[gap.Agent]++
+					name := clientName(gap.Agent)
+					if counts[gap.Agent] > 1 {
+						name += fmt.Sprintf(" · 来源 %d", shown[gap.Agent])
+					}
+					kit.Button("继续扫描 "+name, func() {
 						w.libraryScope = q.Scope
 						w.resumeNative = app.SharedNativeInput{Agent: gap.Agent, Grant: gap.Grant, Query: q.Query, ScanOffset: gap.NextScanOffset}
 						w.agent.Set(gap.Agent)
-						w.grantID.Set(gap.Grant)
 						w.tab.Set(sharedNative)
 					}, kit.ButtonOptions{Small: true})
-					break
 				}
 			}
 		})
@@ -269,6 +281,9 @@ func (w *sharedScope) findPage(q app.SharedFindInput, page app.SharedFindPage, g
 	if len(page.Items) == 0 && q.Offset == 0 {
 		w.findSelection = app.SharedFindHit{}
 		title := "没有匹配项，请调整关键词或来源"
+		if page.DiscoveryIncomplete {
+			title = "已核实的来源暂无匹配项"
+		}
 		if len(page.Unavailable) > 0 {
 			title = "部分来源不可用，其他来源没有匹配项"
 			for _, gap := range page.NativeGaps {

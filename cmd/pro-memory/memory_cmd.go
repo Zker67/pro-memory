@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Zker67/pro-memory/internal/nativememory"
 	"github.com/Zker67/pro-memory/internal/shared"
 )
 
@@ -31,6 +32,9 @@ const memoryUsage = `用法  pro-memory memory <命令> [参数] [--project DIR]
   sources [--agent 客户端]              列出自动发现和手动添加的可读来源，不显示路径
   discover [--agent 客户端]              仅在本机核对候选路径。默认 30 条，最多 100 条
   native-list [关键词] [--agent 客户端] [--grant 来源ID [--scan-offset N]]
+      [--kind memory|summary|instruction|document] [--sort updated|oldest|title] [--days N] [--revision 本批清单标识]
+      可按类型、更新时间或标题筛选排序，--days 限最近 N 天。find --source native 支持相同条件。
+      含记忆与摘要的线程可按任一类型查看，合查只计一次。仅搜索所选类型的正文。
       支持的来源自动可读，无需先执行 grant 或 discover。无关键词只列元数据，带关键词返回匹配片段。
       指定单个来源时，先用 next_offset 翻完本批。再以 next_scan_offset 继续扫描，
       保留同一来源和检索词，去掉 --offset。只在需要更多证据时继续。
@@ -108,6 +112,11 @@ func (c *memoryCommand) parse(args []string) error {
 	minArgs, maxArgs := 0, 0
 	var required []string
 	var all, realm bool
+	if c.name == "native-list" || c.name == "find" {
+		fs.StringVar(&c.native.Kind, "kind", "", "")
+		fs.StringVar(&c.native.Sort, "sort", "", "")
+		fs.IntVar(&c.native.Days, "days", 0, "")
+	}
 	switch c.name {
 	case "find", "sources", "native-list", "native-read":
 		fs.StringVar(&c.scope, "scope", "project", "")
@@ -134,6 +143,7 @@ func (c *memoryCommand) parse(args []string) error {
 		maxArgs = len(args)
 	case "native-list":
 		fs.StringVar(&c.native.Grant, "grant", "", "")
+		fs.StringVar(&c.native.Revision, "revision", "", "")
 		fs.StringVar(&c.native.Agent, "agent", "", "")
 		fs.IntVar(&c.native.ScanOffset, "scan-offset", 0, "")
 		maxArgs = len(args)
@@ -274,6 +284,16 @@ func (c *memoryCommand) parse(args []string) error {
 	}
 	if c.name == "native-access" && (c.write == c.readOnly || flagWasSet(fs, "write") && flagWasSet(fs, "read-only")) {
 		return errMemoryArgs
+	}
+	filters := nativememory.Query{Kind: c.native.Kind, Sort: c.native.Sort, Days: c.native.Days}
+	if !filters.ValidFilters() || flagWasSet(fs, "days") && filters.Days == 0 {
+		return errMemoryArgs
+	}
+	if c.name == "find" {
+		if c.find.Source != "native" && (filters.Kind != "" || filters.Sort != "" || filters.Days != 0) {
+			return errMemoryArgs
+		}
+		c.find.Kind, c.find.Sort, c.find.Days = filters.Kind, filters.Sort, filters.Days
 	}
 	if c.name == "trace" && ((c.trace.ID == "") == (c.trace.Session == "") ||
 		flagWasSet(fs, "message-id") && (c.trace.Session == "" || c.trace.MessageID <= 0)) {

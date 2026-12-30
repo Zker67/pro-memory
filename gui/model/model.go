@@ -69,6 +69,9 @@ type Target struct {
 	// Query fills the page's filter.
 	Query string
 	Find  *SearchRoute
+	// Native opens an exact grant-bound item from the history workbench.
+	// Its version must still match when the destination reads the body.
+	Native *app.SharedNativeItem
 	// MessageID narrows an exact authorized history reference in Item.
 	MessageID  int64
 	CharOffset int

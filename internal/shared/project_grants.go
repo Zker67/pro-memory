@@ -59,7 +59,7 @@ func (s *Service) GrantProjects(ctx context.Context, agent, pattern string, addi
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		g, err := workspace.validatedGrant(agent, pattern, store.ScopeProject)
+		g, err := workspace.validatedGrant(ctx, agent, pattern, store.ScopeProject)
 		if err != nil {
 			return nil, err
 		}

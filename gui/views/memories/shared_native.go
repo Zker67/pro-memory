@@ -2,26 +2,22 @@ package memories
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
 
-	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Zker67/pro-memory/gui/kit"
-	"github.com/Zker67/pro-memory/gui/theme"
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
-// Keep only navigation choices while the project is open. Content and
-// permissions are always read again from the scoped service.
+// These choices survive a trip to history. Body text and access decisions
+// live only on the visible, scoped workbench.
 type nativeViewState struct {
-	filter          string
-	discoveryAgent  string
-	discoveryOffset int
-	positions       map[string]nativePosition
+	key, root, home, scope, agent, filter, discoveryAgent string
+	discoveryOffset, generation                           int
+	positions                                             map[string]*nativePosition
 }
 
 type nativePosition struct {
@@ -29,7 +25,277 @@ type nativePosition struct {
 	previous     []int
 	ref, version string
 	charOffset   int
+	readerY      float32
 	generation   int
+	returnSearch *nativePosition
+}
+
+type nativeWorkbench struct {
+	*sharedScope
+	cfg                                                     app.SharedSettings
+	grants                                                  map[string]app.SharedGrant
+	clients                                                 []app.MemoryClient
+	mode, scope, filter, kind, query, draft, sortBy, source *ui.Signal[string]
+	full, drawer, loading, stopped                          *ui.Signal[bool]
+	days, revision                                          *ui.Signal[int]
+	result                                                  *ui.Signal[app.SharedNativePage]
+	problem, selected                                       *ui.Signal[string]
+	counts                                                  *ui.Signal[map[string]int]
+	pos                                                     *nativePosition
+	cancel                                                  context.CancelFunc
+	request                                                 app.SharedNativeInput
+	restore                                                 bool
+	jump                                                    *app.SharedNativeItem
+}
+
+const nativeLimit = 40
+
+func (w *sharedScope) newNativeWorkbench(cfg app.SharedSettings, mode, scope *ui.Signal[string]) *nativeWorkbench {
+	b := &nativeWorkbench{sharedScope: w, cfg: cfg, mode: mode, scope: scope, grants: map[string]app.SharedGrant{}, clients: app.ListMemoryClients(),
+		full: ui.NewSignal(false), drawer: ui.NewSignal(false), loading: ui.NewSignal(false), stopped: ui.NewSignal(false), problem: ui.NewSignal(""),
+		filter: ui.NewSignal(w.nativeView.filter), kind: ui.NewSignal("memory"), source: ui.NewSignal(""), query: ui.NewSignal(""), draft: ui.NewSignal(""),
+		sortBy: ui.NewSignal(""), days: ui.NewSignal(0), revision: ui.NewSignal(0), selected: ui.NewSignal(""),
+		counts: ui.NewSignalFunc[map[string]int](nil, nil), result: ui.NewSignalFunc(app.SharedNativePage{}, nil)}
+	w.nativeUI = b
+	for _, g := range cfg.Grants {
+		b.grants[g.ID] = g
+	}
+	if t := w.nativeTarget; t != nil {
+		b.jump = t
+		w.nativeTarget = nil
+		w.resumeNative = app.SharedNativeInput{Agent: t.Agent, Grant: t.Grant}
+	}
+	if w.resumeNative.Grant != "" {
+		w.nativeView.positions[w.libraryScope+"/"+w.agent.Peek()] = &nativePosition{search: w.resumeNative}
+		if w.resumeNative.ScanOffset > 0 {
+			w.nativeView.positions[w.libraryScope+"/"+w.agent.Peek()].previous = []int{0}
+		}
+	}
+	b.activate(w.agent.Peek())
+	return b
+}
+
+func (b *nativeWorkbench) activate(agent string) {
+	b.drawer.Set(false)
+	key := b.libraryScope + "/" + agent
+	p := b.nativeView.positions[key]
+	if p == nil {
+		p = &nativePosition{search: app.SharedNativeInput{Agent: agent, Kind: "memory"}}
+		b.nativeView.positions[key] = p
+	}
+	if p.generation != b.nativeView.generation {
+		p.version = ""
+		p.charOffset = 0
+		p.readerY = 0
+		p.generation = b.nativeView.generation
+	}
+	b.pos = p
+	b.restore = true
+	b.nativeView.agent = agent
+	b.agent.Set(agent)
+	b.source.Set(p.search.Grant)
+	b.kind.Set(p.search.Kind)
+	b.sortBy.Set(p.search.Sort)
+	b.days.Set(p.search.Days)
+	b.query.Set(p.search.Query)
+	b.draft.Set(p.search.Query)
+	b.full.Set(false)
+	b.selected.Set("")
+	b.revision.Update(func(i int) int { return i + 1 })
+}
+
+func (b *nativeWorkbench) view() {
+	ui.OnCleanup(func() {
+		b.nativeView.filter = b.filter.Peek()
+		if b.cancel != nil {
+			b.cancel()
+		}
+	})
+	type request struct {
+		rev int
+		in  app.SharedNativeInput
+	}
+	ui.Watch(func() request {
+		return request{b.revision.Get(), app.SharedNativeInput{Agent: b.agent.Get(), Grant: b.source.Get(), Query: b.query.Get(), Days: b.days.Get(), Kind: b.kind.Get(), Sort: b.sortBy.Get(), Limit: nativeLimit}}
+	}, func(r, _ request) {
+		in := r.in
+		if b.restore {
+			in.ScanOffset = b.pos.search.ScanOffset
+			in.AnchorRef = b.pos.ref
+			if b.jump != nil {
+				in.AnchorRef = b.jump.Ref
+			}
+			b.restore = false
+		} else {
+			*b.pos = nativePosition{generation: b.nativeView.generation}
+			b.jump = nil
+		}
+		b.fetch(in, false)
+	})
+	ui.Watch(b.selected.Get, func(ref, _ string) {
+		if ref == "" {
+			return
+		}
+		for _, it := range b.result.Peek().Items {
+			if it.Ref != ref {
+				continue
+			}
+
+			if b.pos.ref != ref || it.Version != "" && b.pos.version != it.Version {
+				b.pos.ref, b.pos.version, b.pos.charOffset, b.pos.readerY = ref, it.Version, it.CharOffset, 0
+			}
+			break
+		}
+	})
+	nav, list := b.m.Panes().Panes("native")
+	kit.Workbench{Label: "原生记忆", Nav: b.sidebar, List: b.listPane, Detail: b.detail,
+		NavWidth: nav, ListWidth: list, Fullscreen: b.full, NavDrawer: b.drawer}.View()
+}
+
+func (b *nativeWorkbench) fetch(in app.SharedNativeInput, appendRows bool) {
+	if b.cancel != nil {
+		b.cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	b.cancel = cancel
+	b.problem.Set("")
+	b.stopped.Set(false)
+	b.loading.Set(true)
+	if !appendRows {
+		b.request = in
+		b.pos.search = in
+		b.result.Set(app.SharedNativePage{})
+		b.selected.Set("")
+		b.full.Set(false)
+	}
+	api := b.api
+	kit.Async(b.c, func() (app.SharedNativePage, error) {
+		return api.NativeList(ctx, in)
+	}, func(page app.SharedNativePage, err error) {
+		if ctx.Err() != nil {
+			return
+		}
+		defer cancel()
+		b.loading.Set(false)
+		if err != nil {
+			b.problem.Set(err.Error())
+			b.counts.Set(nil)
+			b.pos.ref = ""
+			b.jump = nil
+			b.result.Set(app.SharedNativePage{})
+			b.selected.Set("")
+			return
+		}
+		if !appendRows {
+			b.request.Offset = page.StartOffset
+			b.request.Revision = ""
+			b.request.AnchorRef = ""
+			b.pos.search = b.request
+		}
+		if in.Grant == "" && in.Agent == "" && in.Days == 0 && in.Query == "" && in.Kind == "memory" {
+			if page.DiscoveryIncomplete || page.Unavailable > 0 || page.Skipped > 0 || len(page.NativeGaps) > 0 {
+				b.counts.Set(nil)
+			} else {
+				b.counts.Set(page.AgentCounts)
+			}
+		}
+		if in.Grant != "" {
+			for i := range page.Items {
+				page.Items[i].Grant = in.Grant
+			}
+		}
+		if appendRows {
+			prev := b.result.Peek()
+			if prev.Total != page.Total || len(page.Items) == 0 || slices.ContainsFunc(prev.Items, func(x app.SharedNativeItem) bool { return x.Ref == page.Items[0].Ref }) {
+				b.problem.Set("来源已变化，请刷新列表")
+				b.result.Set(app.SharedNativePage{})
+				b.selected.Set("")
+				return
+			}
+			page.Items = append(slices.Clone(prev.Items), page.Items...)
+		}
+		if hit := b.jump; hit != nil && hit.Grant == in.Grant && hit.Agent == in.Agent {
+			b.jump = nil
+			if _, ok := b.grants[hit.Grant]; ok {
+				b.pos.ref = hit.Ref
+				b.pos.version = hit.Version
+				b.pos.charOffset = hit.CharOffset
+			}
+		}
+		if !appendRows && len(page.Items) == 0 && in.Offset != 0 {
+			in.Offset = 0
+			b.fetch(in, false)
+			return
+		}
+		b.result.Set(page)
+		if !appendRows && b.pos.ref != "" {
+			if slices.ContainsFunc(page.Items, func(i app.SharedNativeItem) bool { return i.Ref == b.pos.ref }) {
+				b.selected.Set(b.pos.ref)
+			} else {
+				b.pos.ref = ""
+			}
+		}
+	})
+}
+
+func (b *nativeWorkbench) stopLoading() {
+	if !b.loading.Peek() {
+		return
+	}
+	if b.cancel != nil {
+		b.cancel()
+	}
+	b.loading.Set(false)
+	// A canceled continuation leaves its already validated page in place.
+	if len(b.result.Peek().Items) == 0 {
+		b.stopped.Set(true)
+	}
+}
+
+func (b *nativeWorkbench) more() {
+	if n := b.result.Peek().NextOffset; n > 0 && !b.loading.Peek() {
+		in := b.request
+		in.Offset = n
+		in.Revision = b.result.Peek().Revision
+		b.fetch(in, true)
+	}
+}
+
+func (b *nativeWorkbench) changeBatch(offset int) {
+	in := b.request
+	in.Offset, in.ScanOffset = 0, offset
+	b.pos.ref = ""
+	b.fetch(in, false)
+}
+
+func (b *nativeWorkbench) resume(grant string, next int) {
+	if b.source.Peek() != grant {
+		original := *b.pos
+		b.pos.returnSearch = &original
+		b.pos.previous = nil
+		b.pos.search.Grant = grant
+		b.pos.search.ScanOffset = next
+		if next > 0 {
+			b.pos.previous = []int{0}
+		}
+
+		b.pos.ref = ""
+		b.restore = true
+		b.source.Set(grant)
+		return
+	}
+	b.pos.previous = append(b.pos.previous, b.request.ScanOffset)
+	b.changeBatch(next)
+}
+
+func (b *nativeWorkbench) clear() {
+	b.query.Set("")
+	b.draft.Set("")
+	b.days.Set(0)
+	b.source.Set("")
+	b.sortBy.Set("")
+	b.kind.Set("memory")
+	b.revision.Update(func(i int) int { return i + 1 })
 }
 
 func clientFilter(s string) string {
@@ -55,102 +321,6 @@ func nativeKind(kind string) string {
 	}
 }
 
-func (w *sharedScope) clients(cfg app.SharedSettings) {
-	grouped := make(map[string][]app.SharedGrant)
-	for _, g := range cfg.Grants {
-		grouped[g.Agent] = append(grouped[g.Agent], g)
-	}
-	clients := app.ListMemoryClients()
-	if len(clients) == 0 {
-		kit.EmptyState("BookOpen", "暂无客户端", nil)
-		return
-	}
-	// Show clients with visible sources first. A source represents a
-	// location, not a memory count, so never turn it into an item badge.
-	slices.SortStableFunc(clients, func(a, b app.MemoryClient) int {
-		if (len(grouped[a.Agent]) == 0) == (len(grouped[b.Agent]) == 0) {
-			return 0
-		}
-		if len(grouped[a.Agent]) > 0 {
-			return -1
-		}
-		return 1
-	})
-	current := func() string {
-		if key := w.agent.Get(); key != "" {
-			return key
-		}
-		return clients[0].Agent
-	}
-	ui.Row().Style(kit.Fill, s.Width(s.Fill), s.Align(s.Stretch)).Children(func() {
-		ui.Column().Style(s.Width(171), s.NoShrink(true), s.BorderWidth(0, 1, 0, 0), s.BorderColor(theme.Line), s.Background(theme.Rail)).Children(func() {
-			filter := ui.NewSignal(w.nativeView.filter)
-			ui.OnCleanup(func() { w.nativeView.filter = filter.Peek() })
-			choose := func(key string) {
-				if key != current() {
-					pos := w.nativeView.positions[w.libraryScope+"/"+key]
-					w.grantID.Set(pos.search.Grant)
-					w.agent.Set(key)
-				}
-			}
-			matches := func(cl app.MemoryClient, q string) bool {
-				return strings.Contains(clientFilter(cl.Label), q) || strings.Contains(clientFilter(cl.Agent), q)
-			}
-			field := kit.SearchField(filter)
-			field.Placeholder("筛选客户端").Label("筛选原生记忆客户端").Style(s.Margin(9, 8, 0), s.Height(30))
-			field.OnSubmit(func() {
-				q := clientFilter(filter.Peek())
-				if w.busy.Peek() || q == "" {
-					return
-				}
-				for _, cl := range clients {
-					if matches(cl, q) {
-						choose(cl.Agent)
-						return
-					}
-				}
-			})
-			ui.DynamicOn(filter.Get, func(q string) {
-				q = clientFilter(q)
-				kit.NavColumn(func() {
-					last := ""
-					for _, cl := range clients {
-						if !matches(cl, q) {
-							continue
-						}
-						group := "未发现"
-						if len(grouped[cl.Agent]) > 0 {
-							group = "有资料"
-						}
-						if last != group {
-							ui.Text(group).Style(kit.Label, s.Padding(7, 8, 5))
-							last = group
-						}
-						kit.NavItem(kit.NavItemOptions{Label: cl.Label, Image: kit.ClientImage(cl.Agent), Icon: "Bot", Level: 1, Tip: cl.Label + " · " + cl.Hint,
-							Selected: func() bool { return cl.Agent == current() },
-							OnClick:  func() { choose(cl.Agent) },
-						}).Disabled(w.busy.Get)
-					}
-					if last == "" {
-						ui.Text("没有匹配的客户端").Style(kit.Small)
-						kit.Button("清除筛选", func() { filter.Set("") }, kit.ButtonOptions{Small: true, Icon: "X"})
-					}
-				}, nil)
-			})
-		})
-		ui.Column().Style(kit.Fill, s.MinWidth(0)).Children(func() {
-			ui.DynamicOn(current, func(agent string) {
-				for _, cl := range clients {
-					if cl.Agent == agent {
-						w.nativeClient(cl, grouped[agent], cfg.Enabled)
-						return
-					}
-				}
-			})
-		})
-	})
-}
-
 // Keep the identifying end of the path visible. The full location
 // remains available on hover, via copy and in the permissions panel.
 func sourceLocation(path string) string {
@@ -160,194 +330,4 @@ func sourceLocation(path string) string {
 		return path
 	}
 	return filepath.Join("…", parent, filepath.Base(path))
-}
-
-func (w *sharedScope) nativeClient(client app.MemoryClient, grants []app.SharedGrant, enabled bool) {
-	adding := ui.NewSignal(false)
-	addButton := func() {
-		kit.Button("添加自定义来源", func() { adding.Set(true) }, kit.ButtonOptions{Icon: "Plus", Small: true}).Disabled(w.busy.Get)
-	}
-	ui.Show(adding.Get, func() {
-		ui.ScrollView().Style(kit.Fill, s.Padding(16, 20, 20), s.Gap(12)).Children(func() {
-			kit.LinkButton("Undo2", "返回原生记忆", func() { adding.Set(false) })
-			w.grantForm(client)
-		})
-	}, func() {
-		if len(grants) == 0 {
-			kit.EmptyState("BookOpen", "未发现 "+client.Label+" 的原生记忆或指令", func() {
-				kit.Button("刷新来源", w.reload, kit.ButtonOptions{Small: true, Icon: "RefreshCw"}).Disabled(w.busy.Get)
-				addButton()
-			})
-			return
-		}
-		initial := ""
-		for _, g := range grants {
-			if g.ID == w.grantID.Peek() {
-				initial = g.ID
-			}
-		}
-		if len(grants) == 1 {
-			initial = grants[0].ID
-		}
-		source := ui.NewSignal(initial)
-		pick := func(id string) { w.grantID.Set(id); source.Set(id) }
-		ui.Row().Style(kit.Line, s.Padding(10, 14, 8), s.Gap(8)).Children(func() {
-			if len(grants) > 1 {
-				kit.Button(func() string {
-					for _, g := range grants {
-						if g.ID == source.Get() {
-							return shortShared(filepath.Base(g.Path), 24)
-						}
-					}
-					return fmt.Sprintf("全部 %d 个来源", len(grants))
-				}, nil, kit.ButtonOptions{Icon: "ChevronDown"}).PopoverMenuButton(func(menu *ui.Menu) {
-					menu.Item("全部来源").Radio(source.Peek() == "").OnClick(func() { pick("") })
-					for _, g := range grants {
-						menu.Item(w.grantName(g) + " · " + g.Path).Radio(source.Peek() == g.ID).OnClick(func() { pick(g.ID) })
-					}
-				})
-			}
-			ui.DynamicOn(source.Get, func(id string) {
-				for _, g := range grants {
-					if g.ID != id {
-						continue
-					}
-					access := ""
-					if g.ProjectKey != "" && g.ProjectKey != w.key {
-						access = "跨项目只读"
-					} else if g.Writable {
-						access = "CLI / MCP 可写"
-					}
-					if access != "" {
-						access = " · " + access
-					}
-					ui.Text(w.projectName(g.ProjectKey)+access).Style(kit.Small, kit.NoWrap)
-					ui.Text(sourceLocation(g.Path)).Style(kit.Small, kit.OneLine, kit.Fill).Tooltip(g.Path)
-					kit.IconButton("Copy", "复制来源路径", func() { w.c.WriteClipboard(g.Path); kit.Note(w.c, "已复制来源路径") }, kit.ButtonOptions{Small: true, Variant: kit.Ghost})
-					return
-				}
-				ui.Text(client.Label).Style(kit.Small, kit.OneLine, kit.Fill)
-			})
-			addButton()
-		})
-		w.nativeResults(client.Agent, grants, source, enabled)
-	})
-}
-
-func (w *sharedScope) nativeResults(agent string, grants []app.SharedGrant, source *ui.Signal[string], enabled bool) {
-	key := w.libraryScope + "/" + agent
-	pos := w.nativeView.positions[key]
-	if w.resumeNative.Grant != "" {
-		pos = nativePosition{search: w.resumeNative}
-		w.resumeNative = app.SharedNativeInput{}
-	}
-	if pos.search.Grant != source.Peek() || pos.search.Agent != agent {
-		pos = nativePosition{}
-	}
-	offset, query := ui.NewSignal(pos.search.Offset), ui.NewSignal(pos.search.Query)
-	scan := ui.NewSignal(pos.search.ScanOffset)
-	previous := pos.previous
-	if scan.Peek() > 0 && len(previous) == 0 {
-		previous = []int{0}
-	}
-	// Refreshes also happen in source management while the reader is
-	// unmounted. Never use an old version or offset after that boundary.
-	if current := w.refresh.Peek(); pos.generation != current {
-		pos.version, pos.charOffset, pos.generation = "", 0, current
-	}
-	ui.OnCleanup(func() {
-		pos.search = app.SharedNativeInput{Agent: agent, Grant: source.Peek(), Offset: offset.Peek(), Query: query.Peek(), ScanOffset: scan.Peek()}
-		pos.previous = previous
-		w.nativeView.positions[key] = pos
-	})
-	reset := func() { previous = nil; pos.ref = ""; offset.Set(0); scan.Set(0) }
-	retry := ui.NewSignal(0)
-	activeSource := source.Peek()
-	ui.Watch(source.Get, func(id, _ string) {
-		if id != activeSource {
-			activeSource = id
-			reset()
-		}
-	})
-	draft := ui.NewSignal(pos.search.Query)
-	ui.Row().Style(kit.Line, s.Padding(0, 14, 10)).Children(func() {
-		label := "搜索此来源的记忆"
-		if len(grants) > 1 {
-			label = "搜索所选来源"
-		}
-		submit := func() {
-			text := strings.TrimSpace(draft.Peek())
-			if text == query.Peek() {
-				// A repeated submit must re-read the source even on page one.
-				pos.ref = ""
-				retry.Update(func(v int) int { return v + 1 })
-				return
-			}
-			reset()
-			query.Set(text)
-		}
-		search := kit.SearchField(draft)
-		search.Placeholder(label).Label(label).Style(kit.Fill, s.Height(30))
-		search.OnSubmit(submit)
-		ui.Watch(draft.Get, func(next, _ string) {
-			if strings.TrimSpace(next) == "" && query.Peek() != "" {
-				submit()
-			}
-		})
-		kit.IconButton("Search", label+"并查询", submit)
-		ui.Show(func() bool { return query.Get() != "" }, func() {
-			kit.Button("清除检索", func() { draft.Set("") }, kit.ButtonOptions{Icon: "X", Small: true, Variant: kit.Ghost})
-		})
-	})
-	searchDraftHint(draft, query.Get)
-	byID := make(map[string]app.SharedGrant)
-	for _, g := range grants {
-		byID[g.ID] = g
-	}
-	type request struct {
-		input app.SharedNativeInput
-		retry int
-	}
-	sharedLoad(func() request {
-		in := app.SharedNativeInput{Grant: source.Get(), Query: query.Get(), Limit: sharedLimit, Offset: offset.Get()}
-		if in.Grant == "" {
-			in.Agent = agent
-		} else {
-			in.ScanOffset = scan.Get()
-		}
-		return request{in, retry.Get()}
-	}, func(ctx context.Context, r request) (app.SharedNativePage, error) {
-		return w.api.NativeList(ctx, r.input)
-	}, func(page app.SharedNativePage) {
-		if page.Unavailable > 0 || page.Skipped > 0 {
-			notice := fmt.Sprintf("部分结果未显示 · %d 个来源不可用，跳过 %d 项", page.Unavailable, page.Skipped)
-			if source.Peek() == "" {
-				notice += " · 请选择单个来源检查或继续扫描"
-			}
-			ui.Text(notice).Style(kit.Small, s.TextColor(theme.Warning), s.Padding(2, 14, 8))
-		}
-		if source.Peek() != "" && (page.NextScanOffset > scan.Peek() || len(previous) > 0) {
-			ui.Row().Style(kit.Line, s.Padding(2, 14, 8), s.Gap(8)).Children(func() {
-				ui.Text(fmt.Sprintf("第 %d 批 · 本批匹配 %d 条", len(previous)+1, page.Total)).Style(kit.Small, kit.Fill)
-				if len(previous) > 0 {
-					kit.Button("上一批", func() {
-						last := len(previous) - 1
-						prev := previous[last]
-						previous = previous[:last]
-						offset.Set(0)
-						scan.Set(prev)
-					}, kit.ButtonOptions{Small: true})
-				}
-				if page.NextScanOffset > scan.Peek() && page.NextOffset == 0 {
-					kit.Button("继续扫描", func() {
-						previous = append(previous, scan.Peek())
-						offset.Set(0)
-						scan.Set(page.NextScanOffset)
-					}, kit.ButtonOptions{Small: true})
-				}
-			})
-		}
-		slices.SortStableFunc(page.Items, func(a, b app.SharedNativeItem) int { return strings.Compare(b.Kind, a.Kind) })
-		w.nativeRows(page, offset, byID, source.Peek(), enabled, &pos)
-	})
 }

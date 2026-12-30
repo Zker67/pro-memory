@@ -155,10 +155,21 @@ func (d *discovery) kiloProjects(base string) {
 // Claude's slug discards punctuation. Only an independent, unambiguous
 // history or client registry binding for this exact account can authorize it.
 func (d *discovery) claudeBindings(base string) {
-	if d.project == "" {
+	if d.project == "" || d.bindingErr != nil {
 		return
 	}
 	expected := filepath.Join(base, "projects", claudeProjectSlug(d.project))
+	memory := filepath.Join(expected, "memory")
+	if info, err := d.probe.stat(memory); err != nil || !info.IsDir() {
+		return
+	}
+	if load := d.in.LoadProjectBindings; load != nil {
+		d.in.ProjectBindings, d.bindingErr = load()
+		d.in.LoadProjectBindings = nil
+		if d.bindingErr != nil {
+			return
+		}
+	}
 	bound := false
 	for path, project := range d.in.ProjectBindings {
 		if !sameNativePath(path, expected) {
@@ -168,10 +179,6 @@ func (d *discovery) claudeBindings(base string) {
 			return
 		}
 		bound = true
-	}
-	memory := filepath.Join(expected, "memory")
-	if info, err := d.probe.stat(memory); err != nil || !info.IsDir() {
-		return
 	}
 	if d.claudeRegistryAllows(base, bound) {
 		d.candidate(memory, "项目自动记忆", true, false)

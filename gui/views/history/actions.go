@@ -38,6 +38,10 @@ func (p *page) actionButton() {
 		Disabled(func() bool { return p.actions.Get().SourceStatus == "" }).
 		PopoverMenuButton(func(menu *ui.Menu) {
 			t, a := p.selected.Peek(), p.actions.Peek()
+			if app.SourceBase(t.Host) == "codex" {
+				menu.Item("查看关联原生记忆").OnClick(func() { p.openNative(t) })
+				menu.Separator()
+			}
 			if app.HistoryToolsSupported(t.Host) {
 				menu.Item("查看工具摘要").OnClick(func() { p.toolSummary(t) })
 				menu.Separator()

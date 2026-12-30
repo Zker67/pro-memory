@@ -182,6 +182,14 @@ func (d *discovery) profiles(in DiscoveryInput, useEnv bool) {
 	}
 	base := filepath.Join(home, layout.home)
 	profiles := d.accountRoots(in, useEnv, layout, base)
+	if d.agent == "codex" && in.CurrentOnly && useEnv && os.Getenv("CODEX_HOME") != "" {
+		override := os.Getenv("CODEX_HOME")
+		if !safeBase(override) {
+			d.page.CodexStatus = "unavailable"
+			return
+		}
+		profiles = []string{filepath.Clean(override)}
+	}
 	visited := map[string]bool{}
 	defaults := suggestedLocations(d.agent, home, "", false).Choices
 	for _, p := range profiles {
@@ -190,8 +198,16 @@ func (d *discovery) profiles(in DiscoveryInput, useEnv bool) {
 		}
 		visited[p] = true
 		for _, loc := range defaults {
+			// Grok chooses one storage mode for both global and project memory.
+			// Do not add the file picker's legacy shortcut before that choice.
+			if d.agent == "grok" {
+				continue
+			}
 			rel, err := filepath.Rel(base, loc.Path)
 			if err != nil || !filepath.IsLocal(rel) {
+				continue
+			}
+			if d.agent == "codex" && in.CurrentOnly && (rel == "memories" || rel == "memories_1.sqlite") {
 				continue
 			}
 			if d.agent == "hermes" && rel != "memories" {
@@ -299,9 +315,14 @@ func (d *discovery) profile(base string, personal bool) {
 		}
 		d.children(base, func(dir string) { d.subfolders(filepath.Join(dir, "projects"), "MEMORY.md", "项目记忆", true) })
 	case "codex":
+		if d.in.CurrentOnly {
+			d.codexProfile(base)
+			return
+		}
 		add("memories_v2_1.sqlite", "新版全局线程记忆库")
 		add("memories_v2/memory_summary.md", "新版记忆摘要")
 		add("memories_v2/rollout_summaries", "新版会话记忆摘要")
+		add("memories_v2/extensions/ad_hoc/notes", "新版补充记忆")
 		add("memories/rollout_summaries", "会话记忆摘要")
 		add("memories/extensions/ad_hoc/notes", "补充记忆")
 	case "codebuddy", "qoder":
@@ -329,14 +350,8 @@ func (d *discovery) profile(base string, personal bool) {
 	case "zcode":
 		d.subfolders(filepath.Join(base, "cli/memories/projects"), "memory", "项目记忆", true)
 	case "grok":
-		if id := d.grokIdentity(base); id != "" {
-			d.candidate(filepath.Join(base, "memory-v2/workspaces", id, "MEMORY.md"), "项目记忆索引", true, false)
-			d.candidate(filepath.Join(base, "memory", id, "MEMORY.md"), "项目记忆", true, false)
-		}
-		add("memory-v2/global/MEMORY.md", "个人记忆索引")
-		d.subfolders(filepath.Join(base, "memory-v2/workspaces"), "MEMORY.md", "项目记忆索引", true)
 		add("AGENTS.md", "个人 AGENTS.md")
-		d.subfolders(filepath.Join(base, "memory"), "MEMORY.md", "项目记忆", true)
+		d.grokMemories(base)
 	case "hermes":
 		add("SOUL.md", "助手指令")
 		d.children(filepath.Join(base, "profiles"), func(dir string) {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -17,19 +18,30 @@ import (
 type DiscoveryInput struct {
 	Agent, Home, ProjectRoot string
 	AutoOnly, ProjectOnly    bool
+	// CurrentOnly restricts the library to the client's active store. Raw
+	// format inventories can still enumerate compatible layouts in tests.
+	CurrentOnly bool
+	// CodexHistoryRoots contains only active, explicitly authorized profile
+	// or session roots. Ordinary discovery hints never permit history reads.
+	CodexHistoryRoots []string
 	// LocationsOnly proves each directory has a readable entry, without
 	// counting every file. Detailed discovery keeps exact counts.
 	LocationsOnly bool
 	// ProjectBindings maps exact client folders to a unique history owner.
 	// An empty owner explicitly blocks fallback to a client registry.
 	ProjectBindings map[string]string
-	Roots           map[string]string
-	ExtraRoots      map[string][]string
+	// LoadProjectBindings defers the history ownership query until a Claude
+	// memory directory has actually been found. An error blocks discovery.
+	LoadProjectBindings func() (map[string]string, error) `json:"-"`
+	Roots               map[string]string
+	ExtraRoots          map[string][]string
 }
 
 type DiscoveryPage struct {
-	Items   []Candidate `json:"items"`
-	Skipped int         `json:"skipped,omitempty"`
+	CodexStatus string      `json:"codex_status,omitempty"`
+	GrokStatus  string      `json:"grok_status,omitempty"`
+	Items       []Candidate `json:"items"`
+	Skipped     int         `json:"skipped,omitempty"`
 }
 
 // Path is local to the confirmation UI. Never serialize account paths to agents.
@@ -53,6 +65,7 @@ type discovery struct {
 	local       bool
 	useEnv      bool
 	seen, tried map[string]bool
+	bindingErr  error
 }
 
 func Discover(ctx context.Context, in DiscoveryInput) (DiscoveryPage, error) {
@@ -84,7 +97,14 @@ func discover(ctx context.Context, in DiscoveryInput, parentLimit int) (Discover
 	if in.ProjectRoot != "" {
 		if st, err := localStat(in.ProjectRoot); err == nil && st.IsDir() {
 			d.project = filepath.Clean(in.ProjectRoot)
+		} else {
+			d.page.Skipped++
 		}
+	}
+	// Other projects already run in parallel. Split only the initial,
+	// all-client inventory; explicit discovery retains its single pass.
+	if in.Agent == "" && in.AutoOnly && in.LocationsOnly && in.CurrentOnly && !in.ProjectOnly && parentLimit >= 96 {
+		return d.clientInventory()
 	}
 	for _, agent := range agents {
 		if err := ctx.Err(); err != nil {
@@ -95,9 +115,68 @@ func discover(ctx context.Context, in DiscoveryInput, parentLimit int) (Discover
 		}
 		d.agent = agent
 		d.locations(in, useEnv)
+		if d.bindingErr != nil {
+			return DiscoveryPage{}, d.bindingErr
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return DiscoveryPage{}, err
+	}
+	return d.page, nil
+}
+
+// Local filesystem probes dominate an inventory. Give each worker its own
+// checked parent handles within the original budget. Results are merged in
+// registration order, even when an alias or an unavailable client is faster.
+func (d *discovery) clientInventory() (DiscoveryPage, error) {
+	const workers = 3
+	parts := make([]DiscoveryPage, len(agents))
+	var failures [workers]error
+	var wg sync.WaitGroup
+	for start := range workers {
+		wg.Go(func() {
+			probe := discovery{ctx: d.ctx, in: d.in, project: d.project, useEnv: d.useEnv, seen: map[string]bool{}, tried: map[string]bool{}}
+			probe.probe.limit = d.probe.limit / workers
+			defer probe.probe.close()
+			for i := start; i < len(agents) && probe.ctx.Err() == nil; i += workers {
+				probe.agent = agents[i]
+				probe.page = DiscoveryPage{}
+				probe.locations(probe.in, probe.useEnv)
+				if probe.bindingErr != nil {
+					failures[start] = probe.bindingErr
+					return
+				}
+				parts[i] = probe.page
+			}
+		})
+	}
+	wg.Wait()
+	if err := d.ctx.Err(); err != nil {
+		return DiscoveryPage{}, err
+	}
+	for _, err := range failures {
+		if err != nil {
+			return DiscoveryPage{}, err
+		}
+	}
+	for _, part := range parts {
+		if part.CodexStatus != "" {
+			d.page.CodexStatus = part.CodexStatus
+		}
+		if part.GrokStatus != "" {
+			d.page.GrokStatus = part.GrokStatus
+		}
+		d.page.Skipped += part.Skipped
+		for _, c := range part.Items {
+			if c.Kind == "instruction" {
+				key := (Grant{}).localKey(c.Path, "")
+				if d.seen[key] && !sharedInstructionAlias(c) {
+					continue
+				}
+				d.seen[key] = true
+			}
+			d.page.Items = append(d.page.Items, c)
+		}
 	}
 	return d.page, nil
 }
@@ -146,11 +225,18 @@ func (d *discovery) candidate(path, caption string, project, manual bool) {
 	if project || d.agent == "claude" && strings.EqualFold(filepath.Base(filepath.Dir(path)), "agent-memory") {
 		g.ProjectKey = "candidate"
 	}
+	// Generic project files can be advertised by a dozen clients. Once an
+	// instruction is already represented in this pass, skip only duplicates
+	// that could not produce a separate source. All emitted grants are still
+	// validated individually, including per-client aliases.
+	c := Candidate{Agent: d.agent, Path: path, Label: caption, ProjectOnly: project, ManualOnly: manual, Count: 1}
+	if d.seen[key] && !info.IsDir() && !(d.in.AutoOnly && sharedInstructionAlias(c)) && fileKind(g, path) == "instruction" {
+		return
+	}
 	if _, err = validatePath(g); err != nil {
 		d.page.Skipped++
 		return
 	}
-	c := Candidate{Agent: d.agent, Path: path, Label: caption, ProjectOnly: project, ManualOnly: manual, Count: 1}
 	if info.IsDir() {
 		if directoryKind(g, path) == "" {
 			return

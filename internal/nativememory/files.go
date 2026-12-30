@@ -257,7 +257,17 @@ func (s *selection) inventory(ctx context.Context, g Grant, discovery bool) erro
 		if s.ref != "" && g.reference(name) != s.ref {
 			continue
 		}
-		child, err := root.Lstat(name)
+		var child os.FileInfo
+		// On Windows ReadDir already returned the no-follow metadata (including
+		// reparse attributes) from this verified directory handle. A plain
+		// listing never opens bodies. Don't issue a second syscall per row.
+		// Discovery, searching and reading still use the root-relative probe,
+		// and each new request starts with a new directory enumeration.
+		if runtime.GOOS == "windows" && !discovery && s.ref == "" && s.term == "" {
+			child, err = entry.Info()
+		} else {
+			child, err = root.Lstat(name)
+		}
 		if err != nil {
 			if s.ref != "" {
 				return err

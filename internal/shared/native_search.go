@@ -1,7 +1,6 @@
 package shared
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"path/filepath"
@@ -46,6 +45,17 @@ func checkAgent(id string) error {
 	return nil
 }
 
+func (in NativeInput) query() nativememory.Query {
+	return nativememory.Query{AnchorRef: in.AnchorRef, Kind: in.Kind, Sort: in.Sort, Days: in.Days, Query: in.Query, Offset: in.Offset, ScanOffset: in.ScanOffset, Limit: in.Limit}
+}
+
+func (in NativeInput) checked(page NativePage) (NativePage, error) {
+	if in.Revision != "" && in.Revision != page.Revision {
+		return NativePage{}, errors.New("原生资料已变化，请刷新后重新查看")
+	}
+	return page, nil
+}
+
 func (s *Service) NativeList(ctx context.Context, in NativeInput) (NativePage, error) {
 	scope, err := s.nativeRange(in.Scope)
 	if err != nil {
@@ -59,6 +69,10 @@ func (s *Service) NativeList(ctx context.Context, in NativeInput) (NativePage, e
 	if err := checkAgent(in.Agent); err != nil {
 		return NativePage{}, err
 	}
+	q := in.query()
+	if !q.ValidFilters() {
+		return NativePage{}, errRange
+	}
 	if in.ScanOffset < 0 || (in.ScanOffset > 0 && in.Grant == "") {
 		return NativePage{}, errors.New("继续扫描需要指定原来的来源与有效扫描位置")
 	}
@@ -70,7 +84,8 @@ func (s *Service) NativeList(ctx context.Context, in NativeInput) (NativePage, e
 		if in.Agent != "" && g.Agent != in.Agent {
 			return NativePage{}, errSource
 		}
-		page, err := nativememory.List(ctx, g, nativememory.Query{Query: in.Query, Limit: limit, Offset: in.Offset, ScanOffset: in.ScanOffset})
+		q.Limit = limit
+		page, err := nativememory.List(ctx, g, q)
 		if err != nil {
 			return NativePage{}, err
 		}
@@ -80,7 +95,7 @@ func (s *Service) NativeList(ctx context.Context, in NativeInput) (NativePage, e
 		for i := range page.Items {
 			s.editFlags(g, &page.Items[i])
 		}
-		return page, nil
+		return in.checked(page)
 	}
 	if in.Query != "" && (strings.TrimSpace(in.Query) == "" || !utf8.ValidString(in.Query) || utf8.RuneCountInString(in.Query) > 256 || strings.IndexByte(in.Query, 0) >= 0) {
 		return NativePage{}, errRange
@@ -88,7 +103,7 @@ func (s *Service) NativeList(ctx context.Context, in NativeInput) (NativePage, e
 	if _, err := s.config(); err != nil {
 		return NativePage{}, err
 	}
-	matches, err := s.nativeMatches(ctx, in.Agent, in.Query)
+	matches, err := s.nativeMatches(ctx, in.Agent, q)
 	if err != nil {
 		return NativePage{}, err
 	}
@@ -96,23 +111,10 @@ func (s *Service) NativeList(ctx context.Context, in NativeInput) (NativePage, e
 		return NativePage{}, err
 	}
 	out := matches.NativePage
-	start := min(in.Offset, len(out.Items))
-	end := min(start+limit, len(out.Items))
-	out.Items = out.Items[start:end:end]
-	if end < out.Total {
-		out.NextOffset = end
+	if err := out.Paginate(in.Offset, limit, in.AnchorRef); err != nil {
+		return NativePage{}, err
 	}
-	return out, nil
-}
-
-func nativeOrder(a, b NativeItem) int {
-	if c := cmp.Compare(b.UpdatedAt, a.UpdatedAt); c != 0 {
-		return c
-	}
-	if c := strings.Compare(a.Agent, b.Agent); c != 0 {
-		return c
-	}
-	return strings.Compare(a.Ref, b.Ref)
+	return in.checked(out)
 }
 
 // Keep one source snapshot until the caller is ready to send the page. A
@@ -140,7 +142,7 @@ func (m *nativeSnapshot) verify(ctx context.Context, s *Service) error {
 }
 
 // A temporarily missing path must not hide matches from other clients.
-func (s *Service) nativeMatches(ctx context.Context, agent, query string) (nativeSnapshot, error) {
+func (s *Service) nativeMatches(ctx context.Context, agent string, q nativememory.Query) (nativeSnapshot, error) {
 	out := nativeSnapshot{NativePage: NativePage{Items: []NativeItem{}}, agent: agent}
 	state, err := s.nativeSettings(ctx, agent)
 	if err != nil {
@@ -148,6 +150,9 @@ func (s *Service) nativeMatches(ctx context.Context, agent, query string) (nativ
 	}
 	// Keep source order stable even if the disk finishes out of order.
 	out.grants = state.Grants
+	out.CodexStatus = state.CodexStatus
+	out.GrokStatus = state.GrokStatus
+	out.DiscoveryIncomplete = state.DiscoveryIncomplete
 	grants := state.Grants
 	results := make([]NativePage, len(grants))
 	jobs := make(chan int, len(grants))
@@ -162,7 +167,7 @@ func (s *Service) nativeMatches(ctx context.Context, agent, query string) (nativ
 				if ctx.Err() != nil {
 					return
 				}
-				page, err := nativememory.Scan(ctx, grants[i], query)
+				page, err := nativememory.Scan(ctx, grants[i], q.Query)
 				if err != nil {
 					results[i].Unavailable = 1
 					continue
@@ -195,7 +200,6 @@ func (s *Service) nativeMatches(ctx context.Context, agent, query string) (nativ
 			out.Items = append(out.Items, item)
 		}
 	}
-	slices.SortFunc(out.Items, nativeOrder)
-	out.Total = len(out.Items)
+	out.Filter(q)
 	return out, nil
 }

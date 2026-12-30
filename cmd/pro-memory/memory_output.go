@@ -84,6 +84,7 @@ func printMemory(w io.Writer, result any) error {
 	next := 0
 	switch v := result.(type) {
 	case shared.FindPage:
+		printNativeStatus(out, v.CodexStatus, v.GrokStatus, v.DiscoveryIncomplete)
 		fmt.Fprintf(out, "本页 %d 条匹配 · 历史与原生读取范围 %s\n", len(v.Items), memoryText(v.Scope))
 		for _, hit := range v.Items {
 			printFindHit(out, hit, v.Scope)
@@ -141,6 +142,7 @@ func printMemory(w io.Writer, result any) error {
 		fmt.Fprintf(out, "已采纳到 %s · id=%s · version=%s\n", memoryText(v.Scope), memoryText(v.ID), memoryText(v.Version))
 		memoryBody(out, v.Content)
 	case shared.DiscoveryPage:
+		printNativeStatus(out, v.CodexStatus, v.GrokStatus, false)
 		fmt.Fprintf(out, "共 %d 个候选位置，可读来源见 memory sources\n", v.Total)
 		for _, item := range v.Items {
 			printCandidate(out, item)
@@ -157,6 +159,7 @@ func printMemory(w io.Writer, result any) error {
 			fmt.Fprintf(out, "  backup=%s · %s\n", memoryText(item.ID), history.LocalTime(item.CreatedAt).Format("2006-01-02 15:04:05"))
 		}
 	case shared.SourcePage:
+		printNativeStatus(out, v.CodexStatus, v.GrokStatus, v.DiscoveryIncomplete)
 		fmt.Fprintf(out, "共 %d 个原生记忆来源\n", len(v.Items))
 		for _, source := range v.Items {
 			printMemorySource(out, source)
@@ -165,7 +168,11 @@ func printMemory(w io.Writer, result any) error {
 		fmt.Fprint(out, "当前来源 ")
 		printMemorySource(out, v)
 	case shared.NativePage:
+		printNativeStatus(out, v.CodexStatus, v.GrokStatus, v.DiscoveryIncomplete)
 		fmt.Fprintf(out, "本批 %d 条原生来源条目\n", v.Total)
+		if c := v.Counts; c != nil {
+			fmt.Fprintf(out, "  本批全部类型合计 %d 项 · 记忆 %d · 摘要 %d · 指令 %d · 文档 %d（混合项合计一次）\n", c["all"], c["memory"], c["summary"], c["instruction"], c["document"])
+		}
 		for _, item := range v.Items {
 			printMemoryItem(out, item)
 		}
@@ -177,6 +184,9 @@ func printMemory(w io.Writer, result any) error {
 		}
 		if v.NextOffset == 0 && v.NextScanOffset > 0 {
 			fmt.Fprintf(out, "如需下一批，请保留 --grant 和原查询条件，去掉 --offset，使用 --scan-offset %d\n", v.NextScanOffset)
+		}
+		if v.NextOffset > 0 && v.Revision != "" {
+			fmt.Fprintln(out, "核对本批顺序可加 --revision "+memoryText(v.Revision))
 		}
 		next = v.NextOffset
 	case shared.NativeDetail:
@@ -243,12 +253,29 @@ func printNativeRetry(out io.Writer, gaps []shared.NativeGap) {
 	fmt.Fprintln(out, "  可用 memory sources 核对来源，再用 memory native-list --grant <来源ID> 单独查询。")
 }
 
+func printNativeStatus(out io.Writer, codex, grok string, incomplete bool) {
+	if incomplete {
+		fmt.Fprintln(out, "部分原生来源未能确认，请核实后刷新")
+	}
+	for _, source := range []struct{ name, status string }{{"Codex", codex}, {"Grok", grok}} {
+		switch source.status {
+		case "uncertain":
+			fmt.Fprintf(out, "%s 当前记忆来源待核实\n", source.name)
+		case "unavailable":
+			fmt.Fprintf(out, "%s 当前记忆来源暂不可用\n", source.name)
+		}
+	}
+}
+
 func printFindHit(out io.Writer, hit shared.FindHit, scope string) {
 	fmt.Fprintf(out, "[%s] %s", memoryText(hit.Source), memoryText(hit.Title))
 	for _, label := range []string{hit.Agent, hit.ProjectKey, hit.Kind} {
 		if label != "" {
 			fmt.Fprint(out, " · "+memoryText(label))
 		}
+	}
+	if hit.Kind == "summary" && hit.HasMemory {
+		fmt.Fprint(out, " · 含原生记忆")
 	}
 	if hit.Relaxed {
 		fmt.Fprint(out, " · 宽松匹配，请核对原话")
@@ -298,6 +325,12 @@ func printLinkOffset(out io.Writer, offset int) {
 
 func printMemoryItem(out io.Writer, item shared.NativeItem) {
 	fmt.Fprintf(out, "[%s/%s] %s", memoryText(item.Agent), memoryText(item.Kind), memoryText(item.Title))
+	if item.Kind == "summary" && item.HasMemory {
+		fmt.Fprint(out, " · 含原生记忆")
+		if item.MemoryOffset > 0 {
+			fmt.Fprintf(out, "（记忆段 --char-offset %d）", item.MemoryOffset)
+		}
+	}
 	if item.ProjectKey != "" {
 		fmt.Fprint(out, " · 项目 "+memoryText(item.ProjectKey))
 	} else {

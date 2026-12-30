@@ -16,8 +16,11 @@ func TestSuggestedLocationsDoNotProbeOrGrant(t *testing.T) {
 	if n := len(SuggestedLocations("claude", home, "").Choices); n != 1 {
 		t.Fatal("offered project paths without a selection")
 	}
-	if loc := SuggestedLocations("codex", home, ""); len(loc.Choices) != 4 || filepath.Base(loc.Choices[2].Path) != "memories_1.sqlite" || loc.Choices[3].Path != filepath.Join(home, ".codex", "AGENTS.md") {
+	if loc := SuggestedLocations("codex", home, ""); loc.Start != filepath.Join(home, ".codex") || len(loc.Choices) != 2 || loc.Choices[0].Path != filepath.Join(loc.Start, "rules") || loc.Choices[1].Path != filepath.Join(loc.Start, "AGENTS.md") {
 		t.Fatalf("Codex hint %+v", loc)
+	}
+	if loc := SuggestedLocations("grok", home, ""); loc.Start != filepath.Join(home, ".grok") || len(loc.Choices) != 0 {
+		t.Fatalf("Grok hint %+v", loc)
 	}
 	if files, err := os.ReadDir(home); err != nil || len(files) > 0 {
 		t.Fatal("created client files")

@@ -1,6 +1,8 @@
 package nativememory
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -81,5 +83,62 @@ func TestDiscoveryAutoInstructionAliases(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestDiscoveryProbeBoundsHandlesAndMissingProfiles(t *testing.T) {
+	base := t.TempDir()
+	p := discoveryProbe{limit: 32}
+	defer p.close()
+	for i := range 40 {
+		_, err := p.stat(filepath.Join(base, fmt.Sprintf("absent-%d", i)))
+		if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Join(base, "visible")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	name := writeFixture(t, dir, "MEMORY.md", "ok")
+	if _, err := p.stat(name); err != nil || p.dirs[dir].root == nil {
+		t.Fatalf("missing profiles displaced checked parent: %v", err)
+	}
+	for i := range 150 {
+		_, _ = p.stat(filepath.Join(base, fmt.Sprintf("missing-%d", i)))
+	}
+	if p.opened > p.limit || len(p.dirs) > 4*p.limit {
+		t.Fatalf("probe limit exceeded: %d, %d", p.opened, len(p.dirs))
+	}
+	if _, err := p.stat(name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClientInventoryOrderAndVisibility(t *testing.T) {
+	home := t.TempDir()
+	project := filepath.Join(home, "alpha")
+	for _, rel := range []string{
+		"alpha/AGENTS.md", "alpha/.cursor/rules/shared.mdc", "alpha/GEMINI.md", "alpha/CODEBUDDY.md",
+		".hermes/memories/USER.md", ".codex/memories/MEMORY.md", ".codex/memories_v2/memory_summary.md",
+		".grok/memory/MEMORY.md", ".openclaw/workspace/USER.md",
+	} {
+		writeFixture(t, home, rel, "fixture")
+	}
+	in := DiscoveryInput{Home: home, ProjectRoot: project, CurrentOnly: true, AutoOnly: true, LocationsOnly: true}
+	serial, err := discover(t.Context(), in, 0)
+	if err != nil || serial.CodexStatus != "uncertain" || len(serial.Items) < 5 {
+		t.Fatal(serial, err)
+	}
+	for range 4 {
+		got, err := Discover(t.Context(), in)
+		if err != nil || !reflect.DeepEqual(serial, got) {
+			t.Fatalf("inventory differs from serial: %+v vs %+v: %v", got, serial, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if page, err := Discover(ctx, in); err != context.Canceled || len(page.Items) > 0 {
+		t.Fatal("canceled inventory returned data")
 	}
 }

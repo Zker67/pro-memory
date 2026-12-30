@@ -115,7 +115,8 @@ func TestSharedAllClientsAndMultipleSources(t *testing.T) {
 		}
 	}
 	clickOK(t, tt, "原生记忆")
-	awaitShared(t, tt, "全部 2 个来源")
+	awaitShared(t, tt, "其他类型有 2 项")
+	clickOK(t, tt, "查看自选文档")
 	awaitShared(t, tt, "选择一条查看详情")
 	want(t, tt, "a.md", "b.md", "自选文档")
 	for _, source := range app.Sources() {
@@ -152,6 +153,8 @@ func TestSharedKeyboardRouteAndProjectTemplate(t *testing.T) {
 	want(t, tt, "当前项目会话", "生效事实")
 	clickOK(t, tt, "原生记忆")
 	awaitShared(t, tt, "添加自定义来源")
+	clickOK(t, tt, "Codex")
+	awaitShared(t, tt, "未发现 Codex")
 	clickOK(t, tt, "添加自定义来源")
 	awaitShared(t, tt, "使用项目相对路径")
 	clickOK(t, tt, "使用项目相对路径")
@@ -165,6 +168,8 @@ func TestSharedKeyboardRouteAndProjectTemplate(t *testing.T) {
 	clickOK(t, tt, "添加来源")
 	want(t, tt, "仅以下项目可见", "alpha · "+f.Alpha.Root, "beta · "+f.Beta.Root)
 	clickOK(t, tt, "确认添加")
+	awaitShared(t, tt, "查看自选文档")
+	clickOK(t, tt, "查看自选文档")
 	awaitShared(t, tt, "context.md")
 	// The granted path can appear before the list request has released
 	// its database and temporary files.
@@ -203,16 +208,16 @@ func TestSharedNativeContinueAfterEmptyBatch(t *testing.T) {
 	}
 	clickOK(t, tt, "原生记忆")
 	awaitShared(t, tt, "z.md")
-	if tt.Focus("搜索此来源的记忆") != nil {
+	if tt.Focus("搜索原生记忆") != nil {
 		t.Fatal("missing input")
 	}
 	tt.Type("后续命中")
-	clickOK(t, tt, "搜索此来源的记忆并查询")
-	awaitShared(t, tt, "继续扫描")
+	clickOK(t, tt, "搜索原生记忆并查询")
+	awaitShared(t, tt, "继续扫描 Codex · 记忆目录")
 	if tt.HasText("z.md") {
 		t.Fatal("unfiltered stale results")
 	}
-	clickOK(t, tt, "继续扫描")
+	clickOK(t, tt, "继续扫描 Codex · 记忆目录")
 	awaitShared(t, tt, "第 2 批 · 本批匹配 1 条")
 	want(t, tt, "z.md")
 	clickOK(t, tt, "上一批")

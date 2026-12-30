@@ -20,11 +20,12 @@ type Locations struct {
 }
 
 // SuggestedLocations constructs paths without probing any client files.
+// Version-specific stores require the authorized local discovery result.
 func SuggestedLocations(agent, home, project string) Locations {
 	return suggestedLocations(agent, home, project, true)
 }
 
-func suggestedLocations(agent, home, project string, useEnv bool) Locations {
+func suggestedLocations(agent, home, project string, picker bool) Locations {
 	out := Locations{Start: project}
 	add := func(label, base, rel string) {
 		if base != "" {
@@ -39,10 +40,14 @@ func suggestedLocations(agent, home, project string, useEnv bool) Locations {
 	switch agent {
 	case "codex":
 		start(".codex")
-		add("默认记忆目录", home, ".codex/memories")
+		// Only the raw format inventory needs legacy candidates. Discovery
+		// replaces them with the active profile for the local library.
+		if !picker {
+			add("默认记忆目录", home, ".codex/memories")
+		}
 		add("默认规则目录", home, ".codex/rules")
 		add("项目 AGENTS.md", project, "AGENTS.md")
-		if project == "" {
+		if !picker && project == "" {
 			add("全局线程记忆库", home, ".codex/memories_1.sqlite")
 		}
 		add("个人 AGENTS.md", home, ".codex/AGENTS.md")
@@ -83,7 +88,7 @@ func suggestedLocations(agent, home, project string, useEnv bool) Locations {
 		add("记忆目录", home, ".hermes/memories")
 		add("长期记忆", home, ".hermes/memories/MEMORY.md")
 		add("用户偏好", home, ".hermes/memories/USER.md")
-		if useEnv && runtime.GOOS == "windows" && home != "" {
+		if picker && runtime.GOOS == "windows" && home != "" {
 			if current, err := os.UserHomeDir(); err == nil && strings.EqualFold(home, current) {
 				if base := os.Getenv("LOCALAPPDATA"); filepath.IsAbs(base) {
 					add("Windows 本地记忆", base, "hermes/memories")
@@ -111,8 +116,7 @@ func suggestedLocations(agent, home, project string, useEnv bool) Locations {
 		add("项目 AGENTS.md", project, "AGENTS.md")
 		add("项目 CLAUDE.md", project, "CLAUDE.md")
 	case "grok":
-		start(".grok/memory")
-		add("个人 MEMORY.md", home, ".grok/memory/MEMORY.md")
+		start(".grok")
 		add("项目 AGENTS.md", project, "AGENTS.md")
 	case "devin":
 		add("个人 AGENTS.md", home, ".config/devin/AGENTS.md")

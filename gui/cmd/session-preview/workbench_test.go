@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -55,6 +56,7 @@ func TestWorkbenchRoundTrip(t *testing.T) {
 	capture := func(name string) {
 		t.Helper()
 		if dir := os.Getenv("PRO_MEMORY_WORKBENCH_PREVIEW"); dir != "" {
+			tt.MoveTo(ui.Point{X: 5, Y: 5})
 			uitest.Settle(tt)
 			f, err := os.Create(filepath.Join(dir, name+".png"))
 			if err != nil {
@@ -145,8 +147,14 @@ func TestWorkbenchRoundTrip(t *testing.T) {
 		t.Fatal("history did not restore the selected search result")
 	}
 	click("原生记忆")
-	wait("按客户端")
+	wait("选择一条查看详情")
+	wait("时区与日期字段约定")
+	if tt.HasText("保留原始时间戳") || tt.HasText("timestamps.rules") {
+		t.Fatal("initial memory view disclosed a body or included a rule")
+	}
+	capture("native-list")
 	click("Cursor IDE")
+	click("指令")
 	click("export.mdc")
 	wait("日期列统一使用 UTC，保留空值。")
 	if tt.HasText("授权管理") || tt.HasText("选择文件或目录，或粘贴本机路径") {
@@ -154,22 +162,83 @@ func TestWorkbenchRoundTrip(t *testing.T) {
 	}
 	capture("cursor")
 	click("Codex")
-	click("MEMORY.md")
-	wait("导出字段保留原始时间，避免跨时区排序出错。")
-	wait("查看发现详情")
+	click("时区与日期字段约定")
+	wait("查看原会话")
+	wait("写入规则")
+	if !tt.Checked("原生记忆段") || tt.HasText("讨论了跨设备排序") {
+		t.Fatal("mixed thread opened at the wrong section")
+	}
 	capture("native")
+	click("会话摘要")
+	wait("讨论了跨设备排序")
+	capture("native-summary")
+	click("原生记忆段")
+	wait("写入规则")
+	click("查看原会话")
+	wait("返回原生记忆")
+	wait("给我一个能直接复用的 Go 函数，导出结果要带时区。")
+	if m.Nav.Peek().Item != nav.Item {
+		t.Fatal("did not reach the original transcript")
+	}
+	capture("native-history")
+	click("返回原生记忆")
+	wait("查看原会话")
+	wait("写入规则")
+	click("全屏阅读")
+	wait("退出全屏")
+	capture("native-fullscreen")
+	tt.Key(0, ui.KeyEscape)
+	wait("全屏阅读")
+	click("文档目录")
+	wait("文档开头")
+	capture("native-outline")
+	tt.Key(0, ui.KeyEscape)
+	uitest.Settle(tt)
+	for _, sc := range []float32{1.25, 1.5} {
+		tt.SetScale(sc)
+		uitest.Settle(tt)
+		if _, ok := tt.Find("关闭原文"); !ok {
+			t.Fatal("scaled reader is missing the close command")
+		}
+		capture(fmt.Sprintf("native-scale-%.2f", sc))
+	}
+	tt.SetScale(1)
 	m.Mode.Set(theme.ModeDark)
+	capture("native-dark")
+	m.Mode.Set(theme.ModeLight)
 	tt.Resize(920, 600)
 	uitest.Settle(tt)
-	wait("导出字段保留原始时间，避免跨时区排序出错。")
+	capture("native-small-light")
+	m.Mode.Set(theme.ModeDark)
+	uitest.Settle(tt)
+	wait("写入规则")
 	capture("native-small")
+	click("目录")
+	wait("Hermes")
+	capture("native-drawer")
+	click("Hermes")
+	click("MEMORY.md")
+	wait("导出完成后，先核对记录总数，再抽查正文。")
+	click("目录")
+	click("Codex")
+	wait("写入规则")
 	tt.Key(0, ui.KeyEscape)
 	wait("选择一条查看详情")
 	if m.MemoryView.Peek() != "native" {
 		t.Fatal("Escape should close only the reader")
 	}
-	click("MEMORY.md")
-	wait("第 1 段")
+	click("工作区验收手册")
+	wait("在文档中查找")
+	tt.Key(ui.Cmd, ui.KeyF)
+	uitest.Settle(tt)
+	if !tt.Focused("在文档中查找") {
+		t.Fatal("Ctrl+F did not focus the reader")
+	}
+	tt.Type("末段定位成功")
+	tt.Key(0, ui.KeyEnter)
+	wait("1 / 1")
+	wait("核对阅读位置是否保留")
+	capture("native-find-last")
 	click("搜索或跳转")
 	tt.Type("导出")
 	click("筛选：原生记忆")

@@ -39,7 +39,7 @@ func (s *Service) Enable(ctx context.Context, enabled bool) error {
 	return safeError(st.SetSharedEnabled(ctx, enabled))
 }
 
-func (s *Service) validatedGrant(agent, path, scope string) (Grant, error) {
+func (s *Service) validatedGrant(ctx context.Context, agent, path, scope string) (Grant, error) {
 	g := Grant{ID: uuid.NewString(), Agent: agent, Path: path}
 	switch scope {
 	case "", store.ScopeProject:
@@ -56,11 +56,20 @@ func (s *Service) validatedGrant(agent, path, scope string) (Grant, error) {
 		return Grant{}, err
 	}
 	g.Path = path
+	if agent == "codex" || agent == "grok" {
+		cfg, err := s.config()
+		if err != nil {
+			return Grant{}, err
+		}
+		if !currentStorage(ctx, g, s.nativeHints(agent, cfg)) {
+			return Grant{}, errSource
+		}
+	}
 	return nativememory.Validate(g)
 }
 
 func (s *Service) Grant(ctx context.Context, agent, path, scope string) (Grant, error) {
-	g, err := s.validatedGrant(agent, path, scope)
+	g, err := s.validatedGrant(ctx, agent, path, scope)
 	if err != nil {
 		return Grant{}, err
 	}
@@ -154,6 +163,8 @@ func (s *Service) NativeSources(ctx context.Context, in SourceInput) (SourcePage
 	if err != nil {
 		return out, err
 	}
+	out.CodexStatus, out.GrokStatus = state.CodexStatus, state.GrokStatus
+	out.DiscoveryIncomplete = state.DiscoveryIncomplete
 	for _, g := range state.Grants {
 		out.Items = append(out.Items, Source{ID: g.ID, Agent: g.Agent, ProjectKey: g.ProjectKey, Writable: g.Writable, Automatic: AutomaticSource(g.ID)})
 	}
@@ -196,12 +207,17 @@ func lookupGrant(state Settings, id string, err error) (Grant, error) {
 }
 
 func (s *Service) grant(ctx context.Context, id string) (Grant, error) {
-	if _, err := s.config(); err != nil {
+	cfg, err := s.config()
+	if err != nil {
 		return Grant{}, err
 	}
 	if !AutomaticSource(id) {
 		state, err := s.storedSettings(ctx)
-		return lookupGrant(state, id, err)
+		g, err := lookupGrant(state, id, err)
+		if err == nil && (g.Agent == "codex" || g.Agent == "grok") && !currentStorage(ctx, g, s.nativeHints(g.Agent, cfg)) {
+			return Grant{}, errSource
+		}
+		return g, err
 	}
 	// The client portion is a performance hint only. Accept only an exact
 	// match against an ID recomputed for the live path, owner and generation.

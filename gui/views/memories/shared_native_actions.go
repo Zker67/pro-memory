@@ -12,15 +12,11 @@ import (
 )
 
 func (w *sharedScope) nativeActions(g app.SharedGrant, doc app.SharedNativeDetail, suggestions bool) {
-	ui.Row().Style(kit.Line, s.Padding(0, 12, 10), s.Wrap(true), s.Gap(6)).Children(func() {
+	ui.Row().Style(kit.Line, s.Padding(0, 12, 10), s.Gap(5)).Children(func() {
 		if g.ProjectKey != "" && g.ProjectKey != w.key {
 			ui.Text("跨项目只读 · 请切换到 "+w.projectName(g.ProjectKey)+" 操作").Style(kit.Small, kit.Fill)
 			if doc.Reference != "" {
-				const tip = "仅供标注来源。CLI 与 MCP 精确读取仍需 grant 和 ref。"
-				kit.Button("复制引用", func() {
-					w.c.WriteClipboard(doc.Reference)
-					kit.Note(w.c, "已复制来源引用", tip)
-				}, kit.ButtonOptions{Small: true, Icon: "Copy"}).Tooltip(tip)
+				w.nativeCitation(g, doc.Item)
 			}
 			return
 		}
@@ -34,6 +30,7 @@ func (w *sharedScope) nativeActions(g app.SharedGrant, doc app.SharedNativeDetai
 		case "memory", "summary":
 			if w.key != "" {
 				w.nativeConclusion(g, doc, false)
+				w.nativeAdoptions(g, doc)
 				if suggestions {
 					w.nativeConclusion(g, doc, true)
 				}
@@ -45,10 +42,29 @@ func (w *sharedScope) nativeActions(g app.SharedGrant, doc app.SharedNativeDetai
 			if doc.CanEdit && doc.Version != "" && w.nativeLocalAccess(g) {
 				w.nativeEditor(g, doc)
 			} else {
-				ui.Text("原件仅供查看").Style(kit.Small)
+				ui.Text("原件仅供查看").Style(kit.Small, kit.OneLine, kit.Fill)
 			}
 		}
 	})
+}
+
+// A citation identifies the document, not the current folder. Never place the
+// absolute path or a body excerpt on the clipboard as part of the reference.
+func (w *sharedScope) nativeCitation(g app.SharedGrant, item app.SharedNativeItem) {
+	if g.ID == "" || item.Ref == "" || item.Version == "" {
+		return
+	}
+	label := "复制引用"
+	value := "grant=" + g.ID + " ref=" + item.Ref
+	tip := "复制 grant 和 ref。读取时仍需核实当前权限。"
+	if item.Reference != "" {
+		value = item.Reference
+		tip = "仅供标注跨项目来源。精确读取仍需 grant 和 ref。"
+	}
+	kit.Button(label, func() {
+		w.c.WriteClipboard(value)
+		kit.Note(w.c, "已复制来源引用", tip)
+	}, kit.ButtonOptions{Small: true, Variant: kit.Ghost, Icon: "Copy", Tip: tip})
 }
 
 // The desktop preview can deliberately restrict changes to its own samples.
@@ -96,6 +112,7 @@ func (w *sharedScope) nativeConclusion(g app.SharedGrant, doc app.SharedNativeDe
 	draft := ui.NewSignal("")
 	scope := ui.NewSignal("当前项目")
 	category := ui.NewSignal("事实")
+	w.guardNativeDraft(open, func() bool { return draft.Peek() != "" }, func() { draft.Set("") })
 	kit.Dialog(open, kit.DialogOptions{Title: label, Description: description, Width: 520, Body: func() {
 		kit.ClientMeta(g.Agent, w.grantName(g)+" · "+doc.Title)
 		if !proposal {
@@ -134,10 +151,57 @@ func (w *sharedScope) nativeConclusion(g app.SharedGrant, doc app.SharedNativeDe
 			return w.busy.Get() || strings.TrimSpace(draft.Get()) == "" || len([]rune(draft.Get())) > app.MaxFactRunes
 		})
 	}})
-	opts := kit.ButtonOptions{Small: true, Icon: "Brain", Variant: kit.Primary}
 	if proposal {
-		opts.Icon = "ListChecks"
-		opts.Variant = kit.Ghost
+		kit.IconButton("ListChecks", label, func() { open.Set(true) }, kit.ButtonOptions{Small: true, Variant: kit.Ghost}).Disabled(w.busy.Get)
+		return
 	}
-	kit.Button(label, func() { open.Set(true) }, opts).Disabled(w.busy.Get)
+	kit.Button(label, func() { open.Set(true) }, kit.ButtonOptions{Small: true, Icon: "Brain", Variant: kit.Primary}).Disabled(w.busy.Get)
+}
+
+// Keep the reader mounted underneath the lookup. Returning to the source must
+// leave its current search match, position and selection untouched.
+func (w *sharedScope) nativeAdoptions(g app.SharedGrant, doc app.SharedNativeDetail) {
+	open := ui.NewSignal(false)
+	kit.Button("采纳记录", func() { open.Set(true) }, kit.ButtonOptions{Small: true, Variant: kit.Ghost, Tip: "查看以这份原文为依据的生效记忆"}).Disabled(w.busy.Get)
+	kit.Dialog(open, kit.DialogOptions{
+		Title: "采纳记录", Width: 560,
+		Description: "仅显示从当前项目核实、仍以这份原文为依据的生效记忆。",
+		Body: func() {
+			kit.ClientMeta(g.Agent, w.grantName(g)+" · "+doc.Title)
+			offset := ui.NewSignal(0)
+			sharedLoad(offset.Get, func(ctx context.Context, start int) (app.SharedFactPage, error) {
+				return w.api.NativeConclusions(ctx, g.ID, doc.Ref, doc.Version, sharedLimit, start)
+			}, func(page app.SharedFactPage) {
+				if page.Total == 0 {
+					ui.Text("当前原文暂无已采纳的结论").Style(kit.Small)
+					return
+				}
+				for _, f := range page.Items {
+					sharedBlock(w.scopeLabel(f.Scope)+" · "+CategoryName(f.Category)+" · "+sharedTime(f.UpdatedAt), f.Content)
+				}
+				sharedPager(offset, page.Total)
+			})
+		},
+		Footer: func() { kit.Button("返回原文", func() { open.Set(false) }) },
+	})
+}
+
+// Apply the same close policy to the cancel button, Escape and the window's X.
+// Closing the confirmation itself leaves the owner's draft intact.
+func (w *sharedScope) guardNativeDraft(open *ui.Signal[bool], dirty func() bool, discard func()) {
+	confirm := ui.NewSignal(false)
+	ui.Watch(open.Get, func(next, prev bool) {
+		if !next && prev && dirty() && !w.busy.Peek() {
+			confirm.Set(true)
+		}
+	})
+	ui.Watch(confirm.Get, func(next, prev bool) {
+		if !next && prev && dirty() {
+			open.Set(true)
+		}
+	})
+	kit.Dialog(confirm, kit.DialogOptions{Title: "放弃未保存的修改？", Description: "草稿只在当前编辑窗口中保留。", Footer: func() {
+		kit.Button("继续编辑", func() { confirm.Set(false) }).Focus()
+		kit.Button("放弃草稿", func() { discard(); confirm.Set(false) }, kit.ButtonOptions{Variant: kit.Danger})
+	}})
 }

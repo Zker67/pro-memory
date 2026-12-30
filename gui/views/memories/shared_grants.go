@@ -13,11 +13,17 @@ import (
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
-func clientName(agent string) string {
+var clientLabels = func() map[string]string {
+	names := make(map[string]string)
 	for _, v := range app.ListMemoryClients() {
-		if v.Agent == agent {
-			return v.Label
-		}
+		names[v.Agent] = v.Label
+	}
+	return names
+}()
+
+func clientName(agent string) string {
+	if label := clientLabels[agent]; label != "" {
+		return label
 	}
 	return agent
 }
@@ -142,7 +148,7 @@ func (w *sharedScope) sourceRow(g app.SharedGrant, status sourceStatus) {
 		action := func() {
 			w.change(label, func(ctx context.Context) error { return w.api.Revoke(ctx, g.ID) }, func() {
 				w.nativeView = nil
-				w.grantID.Set("")
+				w.nativeBookmark = nil
 				w.reader = nil
 				w.resumeNative = app.SharedNativeInput{}
 				w.findSelection = app.SharedFindHit{}
@@ -163,16 +169,25 @@ func (w *sharedScope) grantForm(client app.MemoryClient) {
 		ui.Text("添加自定义来源 · " + client.Label).Style(kit.Heading)
 		ui.Text(client.Hint).Style(kit.Small, s.Width(s.Fill))
 		ui.Text("可选单个 Markdown 文件或专用目录的直属 Markdown 文档。").Style(kit.Small, s.Width(s.Fill))
-		locations := app.NativeLocations(client.Agent, w.root)
-		ui.Row().Style(kit.Line, s.Wrap(true)).Children(func() {
-			for _, loc := range locations.Choices {
-				kit.Button(loc.Label, func() { path.Set(loc.Path) }, kit.ButtonOptions{Small: true, Icon: "FolderOpen"})
+		api, root := w.api, w.root
+		startDir := root
+		sharedLoad(nil, func(ctx context.Context, _ int) (app.NativeLocationHints, error) {
+			return app.NativePickerLocations(ctx, api, client.Agent, root)
+		}, func(locations app.NativeLocationHints) {
+			startDir = locations.Start
+			if len(locations.Choices) == 0 {
+				return
 			}
+			ui.Row().Style(kit.Line, s.Wrap(true)).Children(func() {
+				for _, loc := range locations.Choices {
+					kit.Button(loc.Label, func() { path.Set(loc.Path) }, kit.ButtonOptions{Small: true, Icon: "FolderOpen", Tip: loc.Path})
+				}
+			})
 		})
 		pick := func(directory bool) {
-			start := w.root
+			start := root
 			if directory {
-				start = locations.Start
+				start = startDir
 			}
 			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: "选择原生记忆来源", ButtonLabel: "选择", Directory: directory, DefaultPath: start, ShowHiddenFiles: true})
 			if err != nil {
@@ -255,7 +270,9 @@ func (w *sharedScope) grantForm(client app.MemoryClient) {
 				_, err := w.api.Grant(ctx, client.Agent, path, access)
 				return err
 			}, func() {
-				w.grantID.Set("")
+				if w.nativeView != nil {
+					delete(w.nativeView.positions, w.libraryScope+"/"+client.Agent)
+				}
 				w.agent.Set(client.Agent)
 			})
 		}})

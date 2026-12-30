@@ -35,6 +35,9 @@ type sharedPanel struct {
 	findRequest     *ui.Signal[int]
 	focusFind       *ui.Signal[int]
 	reader          *nativeReaderBack
+	nativeBack      func() bool
+	nativeTarget    *app.SharedNativeItem
+	fromSession     string
 }
 
 type sharedScope struct {
@@ -42,10 +45,11 @@ type sharedScope struct {
 	key, name, root string
 	api             *app.SharedMemory
 	*searchPosition
-	agent, grantID *ui.Signal[string]
-	nativeView     *nativeViewState
-	resumeNative   app.SharedNativeInput
-	libraryScope   string
+	agent        *ui.Signal[string]
+	nativeView   *nativeViewState
+	nativeUI     *nativeWorkbench
+	resumeNative app.SharedNativeInput
+	libraryScope string
 }
 
 func canShare(pr app.ProjectInfo) bool {

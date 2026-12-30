@@ -34,6 +34,10 @@ func fixture(t *testing.T) (*Service, *Service, *store.Store) {
 	profile := t.TempDir()
 	t.Setenv("USERPROFILE", profile)
 	t.Setenv("HOME", profile)
+	// Windows discovery also checks roaming and local application data.
+	// Never mix the developer's real profiles into an isolated fixture.
+	t.Setenv("APPDATA", filepath.Join(profile, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(profile, "AppData", "Local"))
 	home := t.TempDir()
 	t.Setenv(config.EnvHome, home)
 	cfg := config.Default()

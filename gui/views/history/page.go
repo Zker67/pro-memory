@@ -25,17 +25,17 @@ const (
 )
 
 type page struct {
-	m                          *model.Model
-	c                          *ui.Context
-	drawer, full, raw, prompts *ui.Signal[bool]
-	visibleRows                func() (first, last int)
-	flash                      *ui.Signal[int64]
-	clearFlash                 func()
-	actions                    *ui.Signal[app.HistoryActions]
-	actionTask, copyTask       task
-	seek                       *ui.Signal[model.Target]
-	jump                       app.HistoryThread
-	passage                    struct {
+	m                                *model.Model
+	c                                *ui.Context
+	drawer, full, raw, prompts       *ui.Signal[bool]
+	visibleRows                      func() (first, last int)
+	flash                            *ui.Signal[int64]
+	clearFlash                       func()
+	actions                          *ui.Signal[app.HistoryActions]
+	actionTask, copyTask, nativeTask task
+	seek                             *ui.Signal[model.Target]
+	jump                             app.HistoryThread
+	passage                          struct {
 		id     int64
 		offset int
 	}
@@ -127,6 +127,13 @@ func View(m *model.Model) {
 	}
 	p.clients = ui.NewMemoFunc(p.groupClients, nil)
 	p.relations.items = ui.NewSignalFunc([]app.HistoryRelation(nil), nil)
+	ui.Show(func() bool { return m.Nav.Get().Page == model.PageHistory && m.Nav.Get().View == "from-native" }, func() {
+		ui.Row().Style(kit.Line, s.Padding(6, 14), s.BorderWidth(0, 0, 1, 0), s.BorderColor(theme.Line)).Children(func() {
+			kit.LinkButton("Undo2", "返回原生记忆", func() {
+				m.Navigate(model.Target{Page: model.PageMemories, View: "native", Project: m.Nav.Peek().Project})
+			})
+		})
+	})
 	// A transcript opened at a specific hit has a way back even when the source becomes unavailable.
 	ui.Show(func() bool { return m.Nav.Get().Page == model.PageHistory && m.Nav.Get().View == "from-unified" }, func() {
 		ui.Row().Style(kit.Line, s.Padding(6, 14), s.Gap(12), s.BorderWidth(0, 0, 1, 0), s.BorderColor(theme.Line)).Children(func() {
@@ -148,6 +155,7 @@ func View(m *model.Model) {
 		p.readTask.stop()
 		p.actionTask.stop()
 		p.copyTask.stop()
+		p.nativeTask.stop()
 		p.stopFlash()
 		p.flagTask.stop()
 		if p.refreshCancel != nil {
@@ -164,6 +172,14 @@ func View(m *model.Model) {
 		}
 	})
 	ui.Watch(m.Nav.Get, func(t, _ model.Target) {
+		if t.Page != model.PageHistory {
+			p.nativeTask.stop()
+		}
+		if t.Page == model.PageHistory && t.View == "resume-history" && t.Item != "" && app.HistoryReference(p.selected.Peek()) == t.Item {
+			// The history page stays mounted. Preserve its query, selection
+			// and scroll anchor while the normal visibility refresh runs.
+			return
+		}
 		if t.Page == model.PageHistory && t.Item != "" {
 			p.clear()
 			p.full.Set(false)

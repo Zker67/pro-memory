@@ -48,6 +48,30 @@ func TestIsolatedPreview(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Check the source layout independently of the workbench. A mixed
+		// thread belongs in both filtered sets and only once in the union.
+		all, err := shared.NativeList(t.Context(), app.SharedNativeInput{Agent: "codex", Limit: 20})
+		if err != nil || all.Total != 1028 || len(all.Items) != 20 {
+			t.Fatalf("unexpected synthetic inventory: %d %v", all.Total, err)
+		}
+		top := map[string]int{}
+		for _, row := range all.Items {
+			top[row.Kind]++
+			if row.Snippet != "" {
+				t.Fatal("unfiltered inventory loaded an excerpt")
+			}
+		}
+		if top["summary"] != 19 || top["instruction"] != 1 {
+			t.Fatalf("preview no longer reproduces summary-heavy first page: %v", top)
+		}
+		hidden, err := shared.Find(t.Context(), app.SharedFindInput{Source: "native", Query: "未启用的补充笔记"})
+		if err != nil || len(hidden.Items) != 0 {
+			t.Fatal("search exposed a residual memory from a different store", err)
+		}
+		only, err := shared.NativeList(t.Context(), app.SharedNativeInput{Agent: "codex", Kind: "memory", Limit: 1})
+		if err != nil || only.Total < 250 || len(only.Items) != 1 || only.Items[0].Title != "时区与日期字段约定" || !only.Items[0].HasMemory {
+			t.Fatalf("missing mixed thread on first memory page: %d %v", only.Total, err)
+		}
 		discovered, err := shared.Discover(t.Context(), app.SharedDiscoveryInput{})
 		if err != nil || discovered.Total < 2 {
 			t.Fatal("missing isolated memory discovery samples", err)

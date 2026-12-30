@@ -1,7 +1,9 @@
 package app
 
 import (
+	"context"
 	"os"
+	"path/filepath"
 
 	"github.com/Zker67/pro-memory/internal/nativememory"
 	"github.com/Zker67/pro-memory/internal/shared"
@@ -19,6 +21,29 @@ func NativeSourceCanWrite(g SharedGrant) bool { return nativememory.CanWriteSour
 func NativeLocations(agent, root string) NativeLocationHints {
 	home, _ := os.UserHomeDir()
 	return nativememory.SuggestedLocations(agent, home, root)
+}
+
+// NativePickerLocations resolves versioned stores through the same account,
+// visibility and project checks as the library. Run it off the UI thread.
+func NativePickerLocations(ctx context.Context, api *SharedMemory, agent, root string) (NativeLocationHints, error) {
+	if agent != "codex" && agent != "grok" {
+		return NativeLocations(agent, root), nil
+	}
+	out := NativeLocationHints{Start: root}
+	page, err := api.Discover(ctx, SharedDiscoveryInput{Agent: agent, Limit: 100})
+	if err != nil {
+		return out, err
+	}
+	for _, item := range page.Items {
+		if item.Grant == "" || item.Hidden || item.ManualOnly || item.ProjectOnly && root == "" || item.GlobalOnly && root != "" {
+			continue
+		}
+		if len(out.Choices) == 0 {
+			out.Start = filepath.Dir(item.Path)
+		}
+		out.Choices = append(out.Choices, nativememory.Location{Label: item.Label, Path: item.Path})
+	}
+	return out, nil
 }
 
 type (

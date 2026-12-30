@@ -30,7 +30,7 @@ func ListMemoryClients() []MemoryClient {
 		hint := "选择记忆 Markdown 文件或专用目录"
 		switch spec.ID {
 		case "codex":
-			hint = "可选 memories、rules 目录、AGENTS.md 或全局 memories_1.sqlite"
+			hint = "自动识别当前记忆、补充笔记、摘要和线程库。规则与 AGENTS.md 单独列出"
 		case "claude", "zcode":
 			hint = "自动记忆请先选择项目，再核对 memory 目录"
 		case "gemini":
@@ -40,7 +40,9 @@ func ListMemoryClients() []MemoryClient {
 		case "openclaw":
 			hint = "可选工作区 MEMORY.md 或每日记忆目录"
 		case "grok":
-			hint = "可选 .grok/memory 中的 MEMORY.md 或具体项目记忆文件"
+			hint = "可选当前个人记忆或具体项目的 MEMORY.md"
+		case "grok_bot", "doubao":
+			hint = "尚未确认本地记忆格式，可手动添加只读文档"
 		case "cursor", "cursor_ide":
 			hint = "项目规则可选 .cursor/rules 目录或 .cursorrules"
 		case "kiro":

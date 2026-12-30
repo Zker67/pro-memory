@@ -2,20 +2,21 @@ package nativememory
 
 import (
 	"crypto/sha256"
-	"strings"
+	"encoding/binary"
 	"sync"
 	"time"
-	"unicode/utf8"
 )
 
 // The source is still opened and validated on every query. Only skip
 // normalization and redaction for identical bytes in the same authorized
 // document. Neither queries nor plaintext documents are stored in the key.
 type matchResult struct {
-	snippet string
-	offset  int
-	found   bool
-	expires time.Time
+	snippet      string
+	offset       int
+	found        bool
+	sections     *sectionHits
+	memoryOffset int
+	expires      time.Time
 }
 
 // Keep several searches across large inventories without discarding every
@@ -62,31 +63,22 @@ func (m *matchWindow) remember(key [32]byte, result matchResult) {
 }
 
 func cachedMatch(item Item, raw, term string) (string, int, bool) {
-	if item.sections && (strings.Contains(summaryHeading, term) || strings.Contains(memoryHeading, term)) {
-		// Exclude display-only headings, but retain positions in the actual
-		// sanitized detail for exact, bounded read-back.
-		body := safeText(raw)
-		text := strings.TrimPrefix(body, summaryHeading)
-		a, b, split := strings.Cut(text, memoryHeading)
-		for _, part := range []string{a, b} {
-			lower := strings.ToLower(part)
-			if pos := strings.Index(lower, term); pos >= 0 {
-				at := utf8.RuneCountInString(body[:len(body)-len(text)]) + utf8.RuneCountInString(lower[:pos])
-				snippet, offset := excerpt(body, at)
-				return snippet, offset, true
-			}
-			if !split {
-				break
-			}
-			text = b
-		}
-		return "", 0, false
-	}
+	hit := cachedResult(item, raw, term, func() matchResult {
+		snippet, offset, found := matchText(raw, term)
+		return matchResult{snippet: snippet, offset: offset, found: found}
+	})
+	return hit.snippet, hit.offset, hit.found
+}
+
+func cachedResult(item Item, raw, term string, match func() matchResult) matchResult {
 	if len(raw) < 256 {
-		return matchText(raw, term)
+		return match()
 	}
 	h := sha256.New()
 	h.Write([]byte(item.Ref))
+	// The same rendered text can have a different section boundary if the
+	// user entered a heading that looks like the synthetic separator.
+	h.Write(binary.LittleEndian.AppendUint64(nil, uint64(item.summaryBytes)))
 	h.Write([]byte{0})
 	h.Write([]byte(term))
 	h.Write([]byte{0})
@@ -94,10 +86,10 @@ func cachedMatch(item Item, raw, term string) (string, int, bool) {
 	var key [32]byte
 	h.Sum(key[:0])
 	if hit, ok := matchCache.lookup(key); ok {
-		return hit.snippet, hit.offset, hit.found
+		return hit
 	}
-	snippet, offset, found := matchText(raw, term)
+	hit := match()
 	// excerpt returns a detached, bounded copy of the sanitized body.
-	matchCache.remember(key, matchResult{snippet: snippet, offset: offset, found: found})
-	return snippet, offset, found
+	matchCache.remember(key, hit)
+	return hit
 }

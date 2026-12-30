@@ -4,7 +4,7 @@
 
 ## 一层入口
 
-- [v0.4.0 发布说明](./releases/v0.4.0.md)
+- [v0.4.1 发布说明](./releases/v0.4.1.md)
 - [架构索引](./architecture/README.md)
 - [设计初衷与核心原则](./architecture/design-principles.md)
 - [单一信息源说明](./architecture/source-of-truth.md)

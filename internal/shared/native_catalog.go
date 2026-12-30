@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/nativememory"
@@ -38,6 +39,23 @@ func sourceLocation(g Grant) string {
 	return project.RootID(g.Path)
 }
 
+func (s *Service) nativeHints(agent string, cfg config.Config) nativememory.DiscoveryInput {
+	in := nativememory.DiscoveryInput{
+		Home: s.discoveryHome, Agent: agent, ProjectRoot: s.current.Root,
+		Roots: cfg.Collector.Roots, ExtraRoots: cfg.Collector.ExtraRoots, CurrentOnly: true,
+	}
+	if cfg.Service.Enabled && (agent == "" || agent == "codex") {
+		if root := cfg.Collector.ActiveRoots()["codex"]; root != "" {
+			in.CodexHistoryRoots = []string{root}
+		}
+	}
+	return in
+}
+
+func currentStorage(ctx context.Context, g Grant, hints nativememory.DiscoveryInput) bool {
+	return nativememory.CurrentCodexGrant(ctx, g, hints) && nativememory.CurrentGrokGrant(g, hints)
+}
+
 func (s *Service) catalog(ctx context.Context, agent string, inventory bool) (Settings, DiscoveryPage, error) {
 	var page DiscoveryPage
 	scope, err := s.nativeRange("")
@@ -57,16 +75,23 @@ func (s *Service) catalog(ctx context.Context, agent string, inventory bool) (Se
 		pinned:   map[string]Grant{},
 		hidden:   map[string]bool{},
 		removed:  map[string]Grant{},
-		hints: nativememory.DiscoveryInput{
-			Home: s.discoveryHome, Agent: agent, ProjectRoot: s.current.Root, AutoOnly: !inventory, LocationsOnly: !inventory,
-			Roots: cfg.Collector.Roots, ExtraRoots: cfg.Collector.ExtraRoots,
-		},
+		hints:    s.nativeHints(agent, cfg),
 	}
-	if err := c.load(ctx, s, scope, cfg); err != nil {
+	c.hints.AutoOnly, c.hints.LocationsOnly = !inventory, !inventory
+	st, err := s.reader()
+	if err != nil {
 		return Settings{}, page, err
 	}
+	if st != nil {
+		defer st.Close()
+		if err := c.load(ctx, s, scope, cfg, st); err != nil {
+			return Settings{}, page, err
+		}
+	}
 	if cfg.Service.Enabled {
-		if err := c.scan(ctx, s, s.current, inventory, &page); err != nil {
+		here := nativeProbe{owner: s.current, hints: c.hints}
+		here.run(ctx)
+		if err := c.collect(ctx, s, here, inventory, &page); err != nil {
 			return Settings{}, page, err
 		}
 		if scope != "project" {
@@ -105,12 +130,7 @@ func (s *Service) catalog(ctx context.Context, agent string, inventory bool) (Se
 	return c.Settings, page, ctx.Err()
 }
 
-func (c *nativeCatalog) load(ctx context.Context, s *Service, scope string, cfg config.Config) error {
-	st, err := s.reader()
-	if err != nil || st == nil {
-		return err
-	}
-	defer st.Close()
+func (c *nativeCatalog) load(ctx context.Context, s *Service, scope string, cfg config.Config, st *store.Store) error {
 	enabled, saved, err := st.NativeSettings(ctx, s.current.Key, scope)
 	if err != nil {
 		return safeError(err)
@@ -124,7 +144,11 @@ func (c *nativeCatalog) load(ctx context.Context, s *Service, scope string, cfg 
 			}
 		} else {
 			if matches {
-				c.Grants = append(c.Grants, Grant(g))
+				if currentStorage(ctx, Grant(g), c.hints) {
+					c.Grants = append(c.Grants, Grant(g))
+				} else {
+					c.Disconnected = append(c.Disconnected, Grant(g))
+				}
 			}
 			loc := sourceLocation(Grant(g))
 			if _, ok := c.custom[loc]; !ok {
@@ -174,10 +198,15 @@ func (c *nativeCatalog) load(ctx context.Context, s *Service, scope string, cfg 
 			}
 		}
 		if claude[0] != "" || len(claude) > 1 {
-			c.hints.ProjectBindings, err = st.NativeProjectBindingsForDiscovery(ctx, claude)
-			if err != nil {
-				return safeError(err)
-			}
+			// A lazy, request-scoped result shared only among this pass's
+			// project probes. Delivery always verifies against a fresh pass.
+			c.hints.LoadProjectBindings = sync.OnceValues(func() (map[string]string, error) {
+				owners, err := st.NativeProjectBindingsForDiscovery(ctx, claude)
+				if err != nil {
+					return nil, errStore
+				}
+				return owners, nil
+			})
 		}
 	}
 	return ctx.Err()
@@ -185,6 +214,18 @@ func (c *nativeCatalog) load(ctx context.Context, s *Service, scope string, cfg 
 
 func activeNativeProject(p store.ProjectRecord) bool {
 	return p.Status == project.StatusActive && (p.Role == project.RoleProject || p.Role == project.RoleHub) && p.Root != "" && project.FromRoot(p.Root).Key == p.Key
+}
+
+// Metadata for one registered workspace. Never retained across requests.
+type nativeProbe struct {
+	owner   project.Identity
+	hints   nativememory.DiscoveryInput
+	sources nativememory.DiscoveryPage
+	err     error
+}
+
+func (p *nativeProbe) run(ctx context.Context) {
+	p.sources, p.err = nativememory.Discover(ctx, p.hints)
 }
 
 func (c *nativeCatalog) otherProjects(ctx context.Context, s *Service, scope string) error {
@@ -196,40 +237,60 @@ func (c *nativeCatalog) otherProjects(ctx context.Context, s *Service, scope str
 		}
 		realm = c.projects[i].Realm
 	}
-	for _, p := range c.projects {
+	// Probe a bounded number of independent project roots concurrently.
+	// Apply in registry order on the caller: visibility, custom sources and
+	// pinned permissions are intentionally not shared with the workers.
+	for batch := range slices.Chunk(c.projects, 4) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if p.Key == s.current.Key || !activeNativeProject(p) || scope == "realm" && !store.AllowsCrossProjectRealm(realm, p.Realm) {
-			continue
+		probes := make([]nativeProbe, len(batch))
+		var wg sync.WaitGroup
+		for i, p := range batch {
+			if p.Key == s.current.Key || !activeNativeProject(p) || scope == "realm" && !store.AllowsCrossProjectRealm(realm, p.Realm) {
+				continue
+			}
+			probe := &probes[i]
+			probe.owner, probe.hints = p.Identity(), c.hints
+			probe.hints.ProjectRoot, probe.hints.ProjectOnly = p.Root, true
+			wg.Go(func() {
+				if info, err := os.Stat(p.Root); err == nil && info.IsDir() && project.Resolve(p.Root).Key == p.Key {
+					probe.run(ctx)
+				} else {
+					probe.err = errProject
+				}
+			})
 		}
-		if info, err := os.Stat(p.Root); err != nil || !info.IsDir() || project.Resolve(p.Root).Key != p.Key {
-			continue
-		}
-		if err := c.scan(ctx, s, p.Identity(), false, nil); err != nil {
-			return err
+		wg.Wait()
+		for _, probe := range probes {
+			if err := c.collect(ctx, s, probe, false, nil); err != nil {
+				return err
+			}
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
-func (c *nativeCatalog) scan(ctx context.Context, s *Service, owner project.Identity, inventory bool, page *DiscoveryPage) error {
-	hints := c.hints
-	if owner.Key != s.current.Key {
-		hints.ProjectRoot, hints.ProjectOnly = owner.Root, true
+func (c *nativeCatalog) collect(ctx context.Context, s *Service, p nativeProbe, inventory bool, page *DiscoveryPage) error {
+	owner, hints, sources, err := p.owner, p.hints, p.sources, p.err
+	// A partial scan does not imply an empty library. No path or count of
+	// inaccessible candidates is exposed to tools.
+	if err != nil || sources.Skipped > 0 {
+		c.DiscoveryIncomplete = true
 	}
-	sources, err := nativememory.Discover(ctx, hints)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if inventory {
+		if inventory || errors.Is(err, errStore) {
 			return err
 		}
 		// An unavailable profile must not disable explicitly selected files.
 		return nil
 	}
 	if page != nil {
+		c.CodexStatus, c.GrokStatus = sources.CodexStatus, sources.GrokStatus
+		page.CodexStatus, page.GrokStatus = sources.CodexStatus, sources.GrokStatus
 		page.Skipped += sources.Skipped
 	}
 	for _, src := range sources.Items {

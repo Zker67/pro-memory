@@ -261,12 +261,15 @@ func (f *sqlFilter) addListFilters(q FactQuery, now int64) (string, error) {
 
 // QueryFacts returns one page of facts matching q.
 func (s *Store) QueryFacts(ctx context.Context, q FactQuery) (FactPage, error) {
+	return s.queryFacts(ctx, q, sqlFilter{})
+}
+
+func (s *Store) queryFacts(ctx context.Context, q FactQuery, f sqlFilter) (FactPage, error) {
 	view, err := q.view()
 	if err != nil {
 		return FactPage{}, err
 	}
 	now := q.now()
-	var f sqlFilter
 	f.addView(view, q.TombstoneDays, now)
 	f.addProjects(q.Projects)
 	f.addRealm(q.Realm, q.Projects)

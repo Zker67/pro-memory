@@ -52,7 +52,11 @@ pro-memory memory profile --char-offset <next_char> --chars 600 --json
 
 多个客户端共用的项目指令在总览中只显示一次。按客户端核对时，用 `pro-memory memory sources --agent grok --json` 或在 `memory_sources` 传 `agent`，即可取得和该客户端检索结果一致的来源 ID。
 
-在顶栏「原生记忆」选择客户端图标，按关键词搜索，点开一条分段阅读。默认查看当前项目及全局，也可切换[同场域或全部项目](#跨项目只读检索)。只选全局时，默认只显示全局来源。历史会话目录仍需单独授权，开启或停用会话采集不会代替原生记忆来源管理。
+在顶栏打开「原生记忆」，中栏默认只列「记忆」。左栏可按客户端筛选，窄窗先点「目录」。摘要、指令、自选文档和全部资料分别查看。右侧概览统计同一检索范围内的各类资料，尚未选择条目时不预读正文。按 `/` 聚焦搜索，回车提交。可以筛选来源、时间或按标题和更新时间排序。看到「已找到」或 `≥` 时，核对未完成的来源，可逐个继续扫描，再返回全部结果。
+
+打开一条后，用 `Ctrl+F` 在该文档中查找。可跳到标题、前后命中和原始命中位置，切换原文或全屏阅读。「复制本段」只复制当前段落。混合记录保留一个条目，可以直接切换记忆与摘要。仅当 Codex 线程的来源和会话授权都能核实时，提供「查看原会话」及返回入口。按词检索会话只用于找线索。返回时重新核对授权、引用和原文版本。
+
+默认查看当前项目及全局，也可切换[同场域或全部项目](#跨项目只读检索)。只选全局时，默认只显示全局来源。历史会话目录仍需单独授权，开启或停用会话采集不会代替原生记忆来源管理。
 
 在项目目录可以直接使用以下命令。前两条都能独立运行，不必先执行 `discover` 或 `grant`。读取正文时使用同一条结果中的 `ref` 和 `grant`。`grant` 是来源标识，自动识别的来源也有这个字段。
 
@@ -106,6 +110,27 @@ pro-memory memory grant codebuddy "<project>/.codebuddy/rules" --project "<主�
 
 列表省略关键词时只列元数据，指定关键词才检索标题和正文并提供短片段。事实搜索和原生列表默认每页 10 条，`--limit` 最多 50 条。需要下一页时将 `next_offset` 传给 `--offset`。正文默认 1000 字、最多 4096 字，按需将 `next_char` 传给 `--char-offset`。若 `version` 已变化，重新核对当前内容。
 
+### 按类型和更新时间查找
+
+只查最近七天的客户端记忆，按标题排序。下方第二条在统一检索中限定原生来源。
+
+```sh
+pro-memory memory native-list --agent codex --kind memory --days 7 --sort title --limit 3 --json
+pro-memory memory find "导出" --source native --kind memory --days 7 --sort title --limit 3 --json
+```
+
+| CLI / MCP | 取值与用途 |
+|---|---|
+| `--kind` / `kind` | `memory` 记忆、`summary` 摘要、`instruction` 指令、`document` 自选文档。省略时合查 |
+| `--days` / `days` | 1 至 36500。按最近 N × 24 小时限制更新时间，排除时间未知的记录。省略时不限日期 |
+| `--sort` / `sort` | `updated` 最新在前（默认）、`oldest` 最早在前、`title` 按标题。先排完整批次，再分页 |
+
+这些条件适用于 `native-list` 和 `memory_native_list`。在 `find` 或 `memory_find` 中使用时需明确指定 `source=native`。例如向 `memory_native_list` 传入 `{"agent":"codex","kind":"memory","days":7,"sort":"title","limit":3}`。
+
+原生列表中的 `counts` 是当前批次按所选范围、关键词和时间统计的各类型数量，`counts.all` 是合计。`agent_counts` 和 `total` 已应用类型筛选。一个同时包含摘要和原生记忆的线程保留 `kind=summary`，并带有 `has_memory=true`。两个类型都能查到该线程，合计只算一项。正文检索按命中的章节计数。读回时可用非零的 `memory_offset` 作为 `char_offset` 跳到记忆段。
+
+同批翻页可把 `revision` 传给 `--revision` 或 MCP 的 `revision`。结果顺序或记录变化导致校验失败时，去掉该值及 `offset` 重新查第一页。更换条件或进入下一扫描批次也应移除该值。它用于核对列表顺序，正文仍用 `version` 校验。
+
 ### 跨项目只读检索
 
 `sources`、`native-list`、`native-read` 和 `find` 均接受 `--scope project|realm|all`。跨项目查询时，后续读取保留同一范围。根据返回的 `project_key` 核对归属，引用其他项目的内容时保留 `reference`，读取仍使用 `grant` 和 `ref`。跨项目读取权限不扩大建议、审核、采纳、写回和备份访问范围。
@@ -118,7 +143,7 @@ pro-memory memory native-read <条目引用> --grant <来源ID> --all --chars 40
 
 ### 大来源分批检索
 
-单个来源超出一次读取预算时，`total` 仅统计本批命中。一次查询可能没有命中，但仍有下一批。
+单个来源超出一次读取预算时，`total` 仅统计本批命中。一次查询可能没有命中，但仍有下一批。`discovery_incomplete=true` 表示部分来源未能确认，核实当前客户端、账号和项目后刷新。不要把局部零结果当成整个客户端没有记忆。
 
 1. 本批还有命中时，保留筛选条件和原来的 `scan_offset`，把 `next_offset` 传给 `offset`（CLI 用 `--offset`）。
 2. 本批已翻完且仍需更多证据时，保留原来的 `grant` 和关键词，去掉 `offset`，把 `next_scan_offset` 传给 `scan_offset`（CLI 用 `--scan-offset`）。该参数仅用于单个可读来源，必须为正整数。列元数据时保持不传关键词。
@@ -136,7 +161,7 @@ pro-memory memory native-list "导出" --grant <来源ID> --scan-offset 8 --limi
 
 | 客户端 ID | 支持的来源 | 范围限制 |
 | --- | --- | --- |
-| `codex` | `memories/`、`extensions/ad_hoc/notes/`、`rollout_summaries/`、`memories_v2/memory_summary.md`、`AGENTS.md` 和 `rules/*.rules` | `memories_1.sqlite` 和 `memories_v2_1.sqlite` 仅限全局，可能含多个项目 |
+| `codex` | 当前 `memories/` 或 `memories_v2/` 下的摘要、`extensions/ad_hoc/notes/` 补充笔记和 `rollout_summaries/`，另有 `AGENTS.md` 和 `rules/*.rules` | 当前线程库仅限全局，可能含多个项目。两代资料不混用 |
 | `claude` | `projects/<项目>/memory/`、`agent-memory/<代理>/`、`CLAUDE.md`、`CLAUDE.local.md` 和 `.claude/rules/` | 项目自动记忆与本地指令限项目。另有个人规则和个人子代理记忆 |
 | `alma` | 工作区和助手的 `MEMORY.md`、`memory/` 与 `chat_threads.db` | 数据库只读且仅限全局，须符合已识别的记忆表结构 |
 | `zcode` | `memory/` 下的 Markdown、单个 `MEMORY.md` | 仅项目 |
@@ -156,7 +181,13 @@ pro-memory memory native-list "导出" --grant <来源ID> --scan-offset 8 --limi
 | `kiro` | `.kiro/steering/` 下的 `*.md` 和 `memories/` 下的个人、账号 Markdown 文档 | 项目指导限项目，账号文档按文档读取 |
 | `copilot` | `.github/copilot-instructions.md`、`.github/instructions/` 和 `.copilot/` 下的相应个人指令 | 项目指令限项目 |
 
-Claude Code 会优先核对已启用的本机会话归属，也可以使用同一账号登记的项目路径。若多个项目压缩成相同名称，或已有历史归属与登记冲突，需手动核实。Grok 会核对工作区路径或受支持的 GitHub 仓库身份。识别失败时仍可在工作台核对位置并手动添加，不必为了查看原生记忆开启会话提炼。
+Codex 优先核对 `CODEX_HOME` 和本机 `config.toml` 中的 `[memories] version`。未指定版本且明确关闭 `dual_write` 时遵循旧管线的选择。若只有一代资料，就读取该代。两代共存时，只有已授权完整配置目录的本机会话来源才可通过只读索引核验最近一次 Codex Desktop 主会话的启动版本和宿主指定的记忆路径。仅授权 `sessions` 不会扩大到上级目录。检测不根据用户消息、资料数量或最后修改时间选库。
+
+无法核实时返回 `codex_status=uncertain`，已选来源缺失时返回 `unavailable`。原生列表、统一检索和按引用读取都遵循当前选择。旧来源的写权限不迁移，独立授权的普通文档与规则仍可查看。
+
+Claude Code 会优先核对已启用的本机会话归属，也可以使用同一账号登记的项目路径。若多个项目压缩成相同名称，或已有历史归属与登记冲突，需手动核实。Grok 会核对工作区路径或受支持的 GitHub 仓库身份。项目归属无法确认时可在工作台核对位置，不必为了查看原生记忆开启会话提炼。
+
+Grok Build 的个人记忆和项目记忆共用一套存储选择。工作台会检查本机配置中的 `[memory_v2] enabled`，只展示选中的目录。没有显式选择且只有一个可识别目录时，使用该目录。两代共存又无法确认时返回 `grok_status=uncertain`，仍可查看指令。不会凭目录更新时间、旧的远程配置缓存或条目数猜测。当前目录为空、已禁用或不可用时不会回退到另一份，原来授予的写权限也不会随之转移。
 
 工作台可填入常用路径。Claude Code 的「项目自动记忆」按所选项目推算，多种路径可能对应同名目录，确认前请核对账号和完整路径。快捷填入本身不会新增自定义来源。
 
@@ -175,7 +206,7 @@ pro-memory memory native-adopt --grant <来源ID> --ref <条目引用> --version
 pro-memory memory search --id <返回的事实ID> --json
 ```
 
-采纳只改变 pro-memory 的生效事实，无须开启原生写权限或建议开关。MCP 没有采纳工具。通过 MCP 希望保存到 pro-memory 时，可按[建议审核流程](#可选的跨客户端建议与审核)提供依据，等待本机审核。
+原生条目的「采纳记录」可查看以该来源为依据、在当前范围仍生效的结论。修改原件不会自动更新结论。采纳只改变 pro-memory 的生效事实，无须开启原生写权限或建议开关。MCP 没有采纳工具。通过 MCP 希望保存到 pro-memory 时，可按[建议审核流程](#可选的跨客户端建议与审核)提供依据，等待本机审核。
 
 ## 写回原客户端
 
@@ -254,7 +285,7 @@ pro-memory memory search --id <事实ID> --json
 | `memory_discover` | `{"agent":"claude","limit":5}` | 另需 `--discover`。仅候选元数据，无路径、标签和正文。每页最多 50 条 |
 | `memory_native_edit` | `{"grant":"<来源ID>","ref":"<条目引用>","version":"<当前版本>","action":"append","text":"导出记录使用 UTC。"}` | 另需 `--native-write`。仅预览，用户核准后原参数加 `confirm`。替换和恢复按[写回流程](#写回原客户端)处理 |
 | `memory_native_backups` | `{"grant":"<来源ID>","ref":"<条目引用>"}` | 另需 `--native-write`。仅限可写来源，返回备份 ID 和时间 |
-| `memory_native_list` | `{"agent":"claude","query":"导出","limit":3}` | 省略 `agent` 合查，也可用 `grant` 指定一个来源[分批检索](#大来源分批检索)。无关键词只返回元数据 |
+| `memory_native_list` | `{"agent":"claude","kind":"memory","query":"导出","limit":3}` | 可[按类型和更新时间查找](#按类型和更新时间查找)，或用 `grant` 指定一个来源[分批检索](#大来源分批检索)。无关键词只返回元数据 |
 | `memory_native_read` | `{"grant":"<来源ID>","ref":"<条目引用>","chars":600}` | 一次取一条的一段，必要时带上 `char_offset` 续读 |
 | `memory_suggest` | `{"content":"导出文件使用 UTC","category":"decision","agent":"codex","evidence":"这个项目的导出文件使用 UTC"}` | 仅提交待审建议。结果含 `id` 和 `status`，证据与更正参数见下文 |
 

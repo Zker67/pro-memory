@@ -204,8 +204,16 @@ func (s *selection) threads(ctx context.Context, g Grant, tx *sql.Tx) error {
 			title = "Codex 线程记忆"
 		}
 		item := g.item(id, kind, title, generatedAt(generated.String))
+		if s.ref != "" {
+			item.threadKey = id
+		}
 		item.placeholder = title == "Codex 线程记忆" || item.Title == "原生记忆"
-		item.sections = n > 0 && m > 0
+		if n > 0 && m > 0 {
+			item.HasMemory = true
+			// The driver returns UTF-8 even when SQLite's storage encoding
+			// differs. Metadata-only queries deliberately return no text.
+			item.summaryBytes = len(summary.String)
+		}
 		item.dedupe = g.localKey(g.Path, id)
 		if s.term != "" {
 			// Never fetch both bodies for a metadata-only inventory. During
