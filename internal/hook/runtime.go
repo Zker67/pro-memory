@@ -296,6 +296,9 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 	}
 
 	cwd := payload.ResolveCWDForHost(host, fallbackCWD)
+	if cfg.FolderMode(cwd) != "normal" {
+		return failOpenOutput(host, event), nil
+	}
 	switch event {
 	case EventSessionStart:
 		return formatOutput(host, event, buildSessionStartContext(homeDir, cfg, project.Resolve(cwd)))

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -64,6 +65,28 @@ func (e *ConfigKeyError) Unwrap() error { return e.Err }
 
 var ErrGrantDraftChanged = errors.New("其他窗口已修改来源目录或提炼设置，请点击还原并重新编辑")
 
+type FolderRule = config.FolderRule
+
+func (s *Service) FolderRules() []FolderRule { return s.Config().FolderRules }
+
+func folderRulesValue(rules []FolderRule) string {
+	if len(rules) == 0 {
+		return "[]"
+	}
+	raw, _ := json.Marshal(rules)
+	return string(raw)
+}
+
+func (s *Service) SetFolderRulesFrom(rules, base []FolderRule) error {
+	_, err := s.SetConfigsFrom([][2]string{{"folder_rules", folderRulesValue(rules)}},
+		map[string]string{"folder_rules": folderRulesValue(base)})
+	return err
+}
+
+func (s *Service) SetFolderRules(rules []FolderRule) error {
+	return s.SetFolderRulesFrom(rules, s.FolderRules())
+}
+
 // SetConfigs sets several keys as `pro-memory config set` does, all or none: each value is validated on
 // the latest config.json and the file is saved once, only when every one passed. A rejected value
 // returns a *ConfigKeyError and writes nothing.
@@ -87,6 +110,11 @@ func (s *Service) SetConfigsFrom(changes [][2]string, base map[string]string) (C
 		for _, ch := range changes {
 			var saved string
 			switch {
+			case ch[0] == "folder_rules":
+				if folderRulesValue(cfg.FolderRules) != base[ch[0]] {
+					return s.Config(), errors.New("其他窗口已修改排除目录，请重新加载后再编辑")
+				}
+				continue
 			case strings.HasPrefix(ch[0], "collector.extract."):
 				id := strings.TrimPrefix(ch[0], "collector.extract.")
 				if cfg.Collector.Roots[id] != base["collector.root."+id] ||

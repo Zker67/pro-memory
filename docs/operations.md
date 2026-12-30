@@ -56,7 +56,7 @@ python -B scripts/check_recall.py --exe $exe
 
 ## 本机安装
 
-[Windows x64 二进制安装与升级](releases/v0.4.1.md)提供完整压缩包和独立桌面安装程序。下列命令从源码构建。主模块需要 Go 1.26.0+，桌面模块需要 Go 1.27.4+。离线环境需预先缓存依赖及工具链，只有主模块依赖时可在 Windows 安装命令后加 `-SkipGui`。
+[Windows x64 二进制安装与升级](releases/v0.4.2.md)提供完整压缩包和独立桌面安装程序。下列命令从源码构建。主模块需要 Go 1.26.0+，桌面模块需要 Go 1.27.4+。离线环境需预先缓存依赖及工具链，只有主模块依赖时可在 Windows 安装命令后加 `-SkipGui`。
 
 - Windows PowerShell: `.\install\install.ps1`
 - macOS / Linux: `bash install/install.sh`
@@ -107,6 +107,26 @@ Windows 脚本会先备齐所选组件，在替换前检查进程。保留脚本
 3. 运行 `pro-memory config set collector.root.codex "$HOME/.codex/sessions"` 或指定实际会话目录。只授权需要的宿主和目录，避免将整个用户目录作为来源。先运行 `pro-memory sync --scan-only`，再用 `pro-memory doctor` 查看 `collector_native` 的扫描状态。扫描会写入本地状态库。请保护好该目录和备份。
 4. 运行 `pro-memory sync` 补扫并整理。模型可能接收到过滤后的会话内容。`--dry-run` 只预览待处理任务，不补扫，仍可能调用模型。桌面工作台驻留时负责监听和定期补扫，退出后可手动同步，或等下次启动补扫尚存的文件。
 5. 运行 `pro-memory config set collector.mode off` 暂停所有原生采集。撤销主目录时将对应的 `collector.root.<host>` 设为空字符串。另有账号时，也需将 `collector.extra_roots.<host>` 设为 `[]` 才能全部撤销。重新授权或恢复采集时从新的时间边界开始整理。关闭采集不会清空已有记忆或卸载 Hook。
+
+### 按工作目录控制记忆
+
+打开「设置 → 排除目录 → 添加目录」，选择项目或它的父文件夹，点击「保存设置」。新规则默认「仅保留历史」并开启「包含子目录」。取消勾选后只匹配该目录本身。多个规则同时匹配时，路径最具体的规则优先，列表顺序无关。
+
+| 模式 | 新会话收录 | 自动提炼 | 开场注入与动态召回 |
+| --- | --- | --- | --- |
+| 仅保留历史 `history` | 沿用来源设置 | 关闭 | 关闭 |
+| 完全关闭 `off` | 关闭 | 关闭 | 关闭 |
+| 正常使用 `normal` | 沿用原设置 | 沿用原设置 | 沿用原设置 |
+
+规则在本机跨客户端生效，按客户端报告的工作目录匹配，不向上折叠到 Git 根目录。只在别处的会话中提到该路径、编辑该目录的文件，或来源未提供可识别的工作目录，都不能据此匹配。目录规则不会开启原本关闭的服务、来源或 Hook。
+
+保存后，新的 Hook 调用和后台采集、提炼使用这些限制。已注入的上下文和已发出的请求无法撤回。完全关闭仍需解析已授权的客户端日志来识别工作目录、记录扫描进度。已有历史和记忆保留，手动查询不受影响。移除规则后恢复上级规则或原设置，之前的待处理消息可能重新参与提炼，全量重读的来源也可能重新收录停用期间的消息。
+
+CLI 用 `config list` 查看 `folder_rules`，用 `config set` **整体替换**规则数组。使用本机绝对路径，省略 `recursive` 时默认开启。以下示例让游戏目录只保留历史，其中的工具项目照常使用。
+
+```powershell
+pro-memory config set folder_rules '[{"path":"C:/Dev/Games","mode":"history"},{"path":"C:/Dev/Games/Tools","mode":"normal"}]'
+```
 
 ### 会话目录和可识别格式
 

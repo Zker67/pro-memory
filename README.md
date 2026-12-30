@@ -68,7 +68,7 @@
 
 ### 1. 安装
 
-Windows x64 使用 [v0.4.1 完整压缩包](https://github.com/Zker67/pro-memory/releases/tag/v0.4.1) 时，解压到固定位置后打开 `Pro Memory.exe`。同目录包含主 CLI、独立历史命令和 Skill。桌面安装程序只更新工作台，后台整理和宿主 Hook 还需要同版本主 CLI。详见[发布说明](docs/releases/v0.4.1.md)。
+Windows x64 使用 [v0.4.2 完整压缩包](https://github.com/Zker67/pro-memory/releases/tag/v0.4.2) 时，解压到固定位置后打开 `Pro Memory.exe`。同目录包含主 CLI、独立历史命令和 Skill。桌面安装程序只更新工作台，后台整理和宿主 Hook 还需要同版本主 CLI。详见[发布说明](docs/releases/v0.4.2.md)。
 
 从源码构建命令行需要 Go 1.26.0 或更高版本。Windows 默认同时构建桌面版，需要 Go 1.27.4 或更高版本。仅安装命令行与 Skill 可用 `-SkipGui`。离线构建需提前备好对应工具链和依赖。
 
@@ -142,6 +142,8 @@ pro-memory doctor
 ### 4. 按需开启自动注入
 
 新装时各宿主的注入与召回默认关闭，升级保留原开关。安装 Hook 和启用注入是两步。只开启需要的宿主，不影响会话采集与提炼。
+
+想让某个工作文件夹在所有客户端中只保留历史或完全关闭自动记忆，可在「设置 → [排除目录](docs/operations.md#按工作目录控制记忆)」添加它。默认包含子目录，可为个别子目录恢复正常使用。
 
 ```bash
 # 先预览目标路径

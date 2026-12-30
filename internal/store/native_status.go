@@ -1,15 +1,20 @@
 package store
 
+import "github.com/Zker67/pro-memory/internal/config"
+
 // Only count rows eligible for this grant. The same partial-file guard is
 // shared with NativeBatch so a job cannot be advertised before it is durable.
 type SourceCounts struct{ Pending, Unassigned int64 }
 
-func (s *Store) SourceCounts(roots map[string]string) (map[string]SourceCounts, error) {
+func (s *Store) SourceCounts(roots map[string]string, rules ...config.FolderRule) (map[string]SourceCounts, error) {
 	counts := make(map[string]SourceCounts)
 	if len(roots) == 0 {
 		return counts, nil
 	}
-	scope, args := nativeDispatchScope(roots)
+	scope, args, err := s.pendingScope(roots, rules)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.db.Query(`SELECT host,count(*) FILTER (WHERE status='pending'),count(*) FILTER (WHERE status='unassigned')
  FROM native_messages WHERE status IN ('pending','unassigned') AND `+scope+` AND
  (status='unassigned' OR (`+nativeDispatchable+`)) GROUP BY host`, args...)

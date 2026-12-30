@@ -16,7 +16,11 @@ import (
 )
 
 var pickSourceDir = func(host string) (string, error) {
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: "选择 " + host + " 会话目录", ButtonLabel: "选择", Directory: true})
+	return pickDirectory("选择 " + host + " 会话目录")
+}
+
+func pickDirectory(title string) (string, error) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: title, ButtonLabel: "选择", Directory: true})
 	if err != nil || len(paths) == 0 {
 		return "", err
 	}

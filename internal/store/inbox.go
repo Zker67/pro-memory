@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/Zker67/pro-memory/internal/config"
@@ -82,26 +83,26 @@ func (s *Store) ListSyncJobs(limit int) ([]SyncJobInfo, error) {
 // CLI previews and deletion receipts have no caller-provided grant snapshot.
 // Check both sides of the read just as the workbench does for ListSyncJobsFor.
 func (s *Store) currentSyncJobs(limit int, id *int64) ([]SyncJobInfo, error) {
-	grants := func() (map[string]string, error) {
+	grants := func() (map[string]string, []config.FolderRule, error) {
 		cfg, err := config.Load(s.HomeDir())
 		if err != nil || !cfg.Service.Enabled {
-			return nil, err
+			return nil, nil, err
 		}
-		return cfg.Collector.ActiveRoots(), nil
+		return cfg.Collector.ActiveRoots(), cfg.FolderRules, nil
 	}
-	roots, err := grants()
+	roots, rules, err := grants()
 	if err != nil {
 		return nil, err
 	}
-	out, err := s.listSyncJobs(roots, limit, id, nil)
+	out, err := s.listSyncJobs(roots, limit, id, nil, rules...)
 	if err != nil {
 		return nil, err
 	}
-	live, err := grants()
+	live, liveRules, err := grants()
 	if err != nil {
 		return nil, err
 	}
-	if !maps.Equal(roots, live) {
+	if !maps.Equal(roots, live) || !slices.Equal(rules, liveRules) {
 		return nil, ErrHistoryUnavailable
 	}
 	return out, nil
@@ -111,11 +112,11 @@ func (s *Store) currentSyncJobs(limit int, id *int64) ([]SyncJobInfo, error) {
 // and project are hidden. Never include message text or log details.
 type FailureLookup func(source, project string, cursor int64, count int) string
 
-func (s *Store) ListSyncJobsWithDiagnostics(roots map[string]string, limit int, lookup FailureLookup) ([]SyncJobInfo, error) {
-	return s.listSyncJobs(roots, limit, nil, lookup)
+func (s *Store) ListSyncJobsWithDiagnostics(roots map[string]string, limit int, lookup FailureLookup, rules ...config.FolderRule) ([]SyncJobInfo, error) {
+	return s.listSyncJobs(roots, limit, nil, lookup, rules...)
 }
 
-func (s *Store) listSyncJobs(roots map[string]string, limit int, id *int64, lookup FailureLookup) ([]SyncJobInfo, error) {
+func (s *Store) listSyncJobs(roots map[string]string, limit int, id *int64, lookup FailureLookup, rules ...config.FolderRule) ([]SyncJobInfo, error) {
 	if limit <= 0 {
 		limit = 200
 	}
@@ -132,7 +133,7 @@ func (s *Store) listSyncJobs(roots map[string]string, limit int, id *int64, look
 	defer rows.Close()
 	var out []SyncJobInfo
 	for rows.Next() {
-		j, err := scanSyncJobInfo(rows, roots, lookup)
+		j, err := scanSyncJobInfo(rows, roots, lookup, config.Config{FolderRules: rules})
 		if err != nil {
 			return nil, err
 		}
@@ -150,6 +151,13 @@ func (s *Store) listSyncJobs(roots map[string]string, limit int, id *int64, look
 	if err != nil {
 		return nil, err
 	}
+	blocked, err := s.RestrictedNativeGroups(groups, rules)
+	if err != nil {
+		return nil, err
+	}
+	for i := range blocked {
+		out[i].hide("目录已关闭提炼，内容已隐藏")
+	}
 	for i := range changed {
 		out[i].hide("会话已撤回或变更，内容已隐藏")
 	}
@@ -164,7 +172,7 @@ func (j *SyncJobInfo) hide(reason string) {
 	j.nativeRows = nil
 }
 
-func scanSyncJobInfo(row interface{ Scan(...any) error }, roots map[string]string, lookup FailureLookup) (SyncJobInfo, error) {
+func scanSyncJobInfo(row interface{ Scan(...any) error }, roots map[string]string, lookup FailureLookup, cfg config.Config) (SyncJobInfo, error) {
 	var j SyncJobInfo
 	var blob []byte
 	if err := row.Scan(&j.ID, &j.Source, &blob, &j.Failures, &j.RetryAt); err != nil {
@@ -207,6 +215,10 @@ func scanSyncJobInfo(row interface{ Scan(...any) error }, roots map[string]strin
 			}
 			if m.Source == "native" {
 				j.nativeRows = append(j.nativeRows, nativeclaim.Sources(m.NativeRows, m.CursorID, m.Host, m.Root, m.Session, m.Project.Root, m.Role, m.Text)...)
+			}
+			if m.Source != "native" && cfg.FolderMode(m.Project.Root) != "normal" {
+				j.hide("目录已关闭提炼，内容已隐藏")
+				return j, nil
 			}
 			name := m.Project.Name
 			if name == "" {

@@ -71,7 +71,7 @@ func RunWithHooks(homeDir string, cfg config.Config, hosts []hook.HostStatus) Re
 	} else {
 		defer st.Close()
 		hasStore = true
-		stats, _ = st.Stats("")
+		stats, _ = st.StatsForConfig("", cfg)
 		lastErrMsg, lastErrAt, _ = st.GetWatermarkWithTime(syncer.LastSyncErrorKey)
 		hygiene, hygieneErr := tidy.Inspect(st, tidy.Options{IncludeGlobal: true})
 		rep.Checks = append(rep.Checks, Check{

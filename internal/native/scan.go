@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +43,7 @@ func realPath(path string) bool {
 func Granted(home string, cfg config.Config, host, root string) bool {
 	live, err := config.Load(home)
 	return err == nil && live.Service.Enabled && live.Collector.ActiveRoots()[host] == root &&
+		slices.Equal(live.FolderRules, cfg.FolderRules) &&
 		live.Collector.ExtractEnabled(host) == cfg.Collector.ExtractEnabled(host) &&
 		live.Collector.Since[host] == cfg.Collector.Since[host] && live.Collector.History == cfg.Collector.History &&
 		live.Collector.SkipSubagents == cfg.Collector.SkipSubagents && live.Collector.MaxMessageAgeDays == cfg.Collector.MaxMessageAgeDays

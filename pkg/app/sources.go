@@ -35,7 +35,7 @@ func (s *Service) sourceStatus(status *SyncStatus) error {
 	if !cfg.Service.Enabled {
 		roots = nil
 	}
-	counts, err := s.st.SourceCounts(roots)
+	counts, err := s.st.SourceCounts(roots, cfg.FolderRules...)
 	if err != nil {
 		return err
 	}

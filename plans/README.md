@@ -46,6 +46,7 @@ plans/
 
 | 计划 | 状态 | 说明 |
 | --- | --- | --- |
+| [按工作目录控制记忆](./2026-12-30-folder-rules/00-overview.md) | `[done]` | 跨客户端按目录控制收录、提炼和注入，默认包含子目录 |
 | [2026-12-30 原生记忆工作台重构](./2026-12-30-native-workbench/00-overview.md) | `[done]` | [实现与实测](./2026-12-30-native-workbench/09-implementation-report.md) · [差距审查](./2026-12-30-native-workbench/01-audit.md) · [界面与交互](./2026-12-30-native-workbench/02-experience.md) · [四阶段实施与验收](./2026-12-30-native-workbench/03-delivery.md)。识别本机正在使用的记忆、重构阅读界面、验证检索可靠性、完善纠错和采纳 |
 | [2026-12-30 v0.4.0 发布](./2026-12-30-codex-background/02-release.md) | `[done]` | 统一版本，完成 Windows x64 发布准备与回归检查 |
 | [2026-12-30 日常召回验收](./2026-12-30-codex-background/01-recall-check.md) | `[done]` | 核对在用候选版，日常测 1、2、4 路，多开测 8、16 路，最高 16 路 |

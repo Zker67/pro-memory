@@ -182,7 +182,7 @@ func (s *Service) claimPending(st *store.Store, cfg config.Config) *exec.Cmd {
 	if !cfg.Service.Enabled || len(roots) == 0 {
 		return nil
 	}
-	count, err := st.NativePendingFor(roots)
+	count, err := st.NativePendingFor(roots, cfg.FolderRules...)
 	if err != nil {
 		return nil
 	}

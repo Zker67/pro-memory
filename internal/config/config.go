@@ -42,20 +42,22 @@ const (
 // Config defines persistent local configuration stored in ~/.pro-memory/config.json.
 // Secrets should be provided via environment variables referenced by APIKeyEnv.
 type Config struct {
-	Version   int             `json:"version"`
-	Service   ServiceConfig   `json:"service"`
-	Hosts     HostsConfig     `json:"hosts"`
-	Collector CollectorConfig `json:"collector"`
-	LLM       LLMConfig       `json:"llm"`
-	Recall    RecallConfig    `json:"recall"`
-	Limits    LimitsConfig    `json:"limits"`
-	Injection InjectionConfig `json:"injection"`
-	Sync      SyncConfig      `json:"sync"`
+	Version     int             `json:"version"`
+	Service     ServiceConfig   `json:"service"`
+	Hosts       HostsConfig     `json:"hosts"`
+	FolderRules []FolderRule    `json:"folder_rules,omitempty"`
+	Collector   CollectorConfig `json:"collector"`
+	LLM         LLMConfig       `json:"llm"`
+	Recall      RecallConfig    `json:"recall"`
+	Limits      LimitsConfig    `json:"limits"`
+	Injection   InjectionConfig `json:"injection"`
+	Sync        SyncConfig      `json:"sync"`
 }
 
 // Clone detaches mutable settings, including permissions to read native files.
 func (c Config) Clone() Config {
 	c.Hosts.Disabled = slices.Clone(c.Hosts.Disabled)
+	c.FolderRules = slices.Clone(c.FolderRules)
 	c.Collector.Roots = maps.Clone(c.Collector.Roots)
 	c.Collector.ExtraRoots = cloneExtraRoots(c.Collector.ExtraRoots)
 	c.Collector.ExtractDisabled = slices.Clone(c.Collector.ExtractDisabled)
@@ -297,6 +299,9 @@ func Load(homeDir string) (Config, error) {
 }
 
 func Save(homeDir string, cfg Config) error {
+	if err := cfg.validateFolderRules(); err != nil {
+		return err
+	}
 	cfg.Normalize()
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return fmt.Errorf("create home dir %s: %w", homeDir, err)
@@ -536,6 +541,16 @@ func (c *Config) SetKey(key, value string) error {
 		return c.Collector.setExtractEnabled(host, value)
 	}
 	switch key {
+	case "folder_rules":
+		var rules []FolderRule
+		if err := json.Unmarshal([]byte(value), &rules); err != nil || rules == nil {
+			return errors.New("folder_rules requires a JSON array of path, mode and optional recursive")
+		}
+		next := Config{FolderRules: rules}
+		if err := next.validateFolderRules(); err != nil {
+			return err
+		}
+		c.FolderRules = next.FolderRules
 	case "collector.mode":
 		if value != "native" && value != "off" {
 			return fmt.Errorf("collector.mode requires native or off; authorize a directory with collector.root.<host>")
@@ -941,9 +956,10 @@ func (c Config) SanitizedMap(homeDir string) map[string]any {
 		}
 	}
 	return map[string]any{
-		"version": c.Version,
-		"service": c.Service,
-		"hosts":   c.Hosts,
+		"version":      c.Version,
+		"service":      c.Service,
+		"hosts":        c.Hosts,
+		"folder_rules": slices.Clone(c.FolderRules),
 		"collector": map[string]any{
 			"mode":                 c.Collector.Mode,
 			"roots":                maps.Clone(c.Collector.Roots),

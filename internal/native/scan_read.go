@@ -134,6 +134,8 @@ type fileRead struct {
 	ctx                   context.Context
 	host, root, path, tag string
 	firstSession          string
+	excludedUIDs          []string
+	trackExcluded         bool
 	info                  fs.FileInfo
 	lines                 bool
 	replay                bool
@@ -297,6 +299,7 @@ func (r *fileRead) collect(f *store.NativeFile, start Cursor) (bool, error) {
 	// union at the last successfully parsed boundary. A crash leaves the
 	// source upgrade marker unset and all prior claims intact.
 	reconcile := r.authoritativeSnapshot() || r.replay || r.host == "factory" && start.Offset == 0 && f.Revision > 0
+	r.trackExcluded = reconcile || dbDelta
 	var visible []string
 	if reconcile {
 		visible = make([]string, 0)
@@ -325,6 +328,9 @@ func (r *fileRead) collect(f *store.NativeFile, start Cursor) (bool, error) {
 			reconcile = true
 		}
 		if reconcile {
+			// Excluding a folder must not withdraw previously captured turns.
+			// The snapshot uses these identities only to check existing rows.
+			visible = append(visible, r.excludedUIDs...)
 			for i := range batch {
 				visible = append(visible, batch[i].UID)
 			}
@@ -427,6 +433,19 @@ func (r *fileRead) section(start Cursor) (Cursor, []store.NativeMessage, bool, e
 			if r.host == "cursor" && rec.CWD == "" && !sqliteFile(r.path) {
 				rec.CWD = cursorProjectFor(r.cursorProjects, r.path)
 			}
+			switch r.cfg.FolderMode(rec.CWD) {
+			case "off":
+				if r.trackExcluded {
+					r.excludedUIDs = append(r.excludedUIDs, nativeMessageUID(r.host, canonical(r.root), rec))
+				}
+				if r.metadata.excluded == nil {
+					r.metadata.excluded = make(map[string]bool)
+				}
+				r.metadata.excluded[rec.Session] = true
+				return r.ctx.Err()
+			case "history":
+				rec.HistoryOnly = true
+			}
 			if r.firstSession == "" {
 				r.firstSession = rec.Session
 			}
@@ -439,6 +458,7 @@ func (r *fileRead) section(start Cursor) (Cursor, []store.NativeMessage, bool, e
 	}
 	for {
 		batch = batch[:0]
+		r.excludedUIDs = r.excludedUIDs[:0]
 		next, err := r.parse(start, end, emit)
 		complete := end >= r.info.Size()
 		if err != nil || complete || next.Offset > start.Offset {

@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/Zker67/pro-memory/internal/collector"
+	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/hook"
 	"github.com/Zker67/pro-memory/internal/hostprompt"
 	"github.com/Zker67/pro-memory/internal/llm"
+	"github.com/Zker67/pro-memory/internal/nativeclaim"
 	"github.com/Zker67/pro-memory/internal/redact"
 	"github.com/Zker67/pro-memory/internal/store"
 	"github.com/Zker67/pro-memory/internal/syncer"
@@ -36,6 +38,7 @@ type syncWorker struct {
 	messages           int
 	splits             int
 	sizeSplits         int
+	folderRules        []config.FolderRule
 	scheduled          collector.ScheduledPrompts
 	authorize          func([]collector.Message) bool
 	filtered           int
@@ -101,8 +104,16 @@ func (w *syncWorker) process(job store.SyncJob) error {
 		return fmt.Errorf("invalid sync job %d", job.ID)
 	}
 	// Jobs persisted before filtering was enabled bypass the source collectors.
+	blocked, err := w.restrictedFolders(group)
+	if err != nil {
+		return err
+	}
 	kept := group[:0]
-	for _, msg := range group {
+	for i, msg := range group {
+		if blocked[i] {
+			w.filtered++
+			continue
+		}
 		session := msg.SessionKey
 		if msg.Source == "wake" { // Legacy queued jobs used a host prefix.
 			session = strings.TrimPrefix(session, msg.AgentID+":")
@@ -122,6 +133,34 @@ func (w *syncWorker) process(job store.SyncJob) error {
 	}
 	w.messages += len(group)
 	return w.processGroup(job, group)
+}
+
+// Existing normalized turns can span several folders. Keep a whole turn
+// private if any of its inputs is excluded, without dropping sibling turns.
+func (w *syncWorker) restrictedFolders(group []collector.Message) (map[int]bool, error) {
+	if len(w.folderRules) == 0 {
+		return nil, nil
+	}
+	refs := make([][]nativeclaim.Row, len(group))
+	for i, msg := range group {
+		if msg.Source == "native" {
+			refs[i] = nativeclaim.Sources(msg.NativeRows, msg.CursorID, msg.AgentID, msg.OriginRoot, msg.SessionKey, msg.Project.Root, msg.Role, msg.Text)
+		}
+	}
+	blocked, err := w.st.RestrictedNativeGroups(refs, w.folderRules)
+	if err != nil {
+		return nil, err
+	}
+	cfg := config.Config{FolderRules: w.folderRules}
+	for i, msg := range group {
+		if msg.Source != "native" && cfg.FolderMode(msg.Project.Root) != "normal" {
+			if blocked == nil {
+				blocked = map[int]bool{}
+			}
+			blocked[i] = true
+		}
+	}
+	return blocked, nil
 }
 
 func (w *syncWorker) processGroup(job store.SyncJob, group []collector.Message) error {

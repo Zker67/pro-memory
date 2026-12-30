@@ -18,6 +18,7 @@ type scanMetadata struct {
 	marker, previous, stamp string
 	backfill, retry         bool
 	newSessions             map[string]bool
+	excluded                map[string]bool
 	alma                    []almaHeaders
 }
 
@@ -220,12 +221,21 @@ func (s *scanner) flushMetadata(host, root string, pending metadataSet, file sto
 	remaining := len(pending)
 	for _, row := range pending {
 		remaining--
-		batch = append(batch, row)
-		if len(batch) == cap(batch) || remaining == 0 {
+		if !s.metadata.excluded[row.Session] {
+			batch = append(batch, row)
+		}
+		if len(batch) == cap(batch) || remaining == 0 && len(batch) > 0 {
+			var err error
+			batch, err = s.st.FilterHistoryMetadata(s.ctx, host, root, batch, s.cfg)
+			if err != nil {
+				return err
+			}
+			if len(batch) == 0 {
+				continue
+			}
 			if !Granted(s.st.HomeDir(), s.cfg, host, root) {
 				return errGrant
 			}
-			var err error
 			if host == "alma" {
 				err = s.st.SaveAlmaMetadata(s.ctx, root, file, batch)
 			} else {

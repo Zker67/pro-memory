@@ -95,6 +95,25 @@ func findGitRoot(start string, gitDirs map[string]bool) string {
 	}
 }
 
+// WorkingDir normalizes a reported workspace without walking up to a Git root.
+func WorkingDir(raw string) string {
+	s := normalizeInputPath(raw)
+	if runtime.GOOS == "windows" {
+		s = filepath.FromSlash(s)
+		if rest, ok := strings.CutPrefix(s, `\\?\`); ok {
+			if strings.HasPrefix(strings.ToUpper(rest), `UNC\`) {
+				s = `\\` + rest[4:]
+			} else {
+				s = rest
+			}
+		}
+	}
+	if !filepath.IsAbs(s) {
+		return ""
+	}
+	return filepath.Clean(s)
+}
+
 func normalizeInputPath(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {

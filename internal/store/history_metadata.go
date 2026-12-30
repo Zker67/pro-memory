@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/redact"
 )
 
@@ -14,6 +16,39 @@ type SessionMetadata struct {
 	Session, Title, Model, GitBranch, Source string
 	ParentSession, Relation                  string
 	Tokens                                   int64
+}
+
+// FilterHistoryMetadata removes blocked sessions from one scanner batch in
+// place. A title-only index change may arrive without a new transcript turn,
+// in which case the only available working directory is the captured one.
+func (s *Store) FilterHistoryMetadata(ctx context.Context, host, root string, batch []SessionMetadata, cfg config.Config) ([]SessionMetadata, error) {
+	if len(batch) == 0 || !slices.ContainsFunc(cfg.FolderRules, func(rule config.FolderRule) bool { return rule.Mode == "off" }) {
+		return batch, nil
+	}
+	args := []any{host, root}
+	for _, row := range batch {
+		args = append(args, row.Session)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT session,cwd FROM native_messages
+ WHERE host=? AND root=? AND session IN (`+placeholders(len(batch))+`) AND status<>'withdrawn'`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	blocked := make(map[string]bool)
+	for rows.Next() {
+		var session, cwd string
+		if err := rows.Scan(&session, &cwd); err != nil {
+			return nil, err
+		}
+		if cfg.FolderMode(cwd) == "off" {
+			blocked[session] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(batch, func(row SessionMetadata) bool { return blocked[row.Session] }), nil
 }
 
 func metadataText(value string, limit int) string {

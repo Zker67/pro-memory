@@ -25,7 +25,7 @@ type syncInputs struct {
 
 func (in syncInputs) fetch() ([]collector.Message, []store.NativeMessage, error) {
 	roots := in.cfg.Collector.ExtractRoots()
-	rows, err := in.st.NativeBatch(roots, in.limit, in.graceSec)
+	rows, err := in.st.NativeBatch(roots, in.limit, in.graceSec, in.cfg.FolderRules...)
 	if err != nil {
 		return nil, nil, err
 	}

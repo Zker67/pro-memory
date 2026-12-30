@@ -42,6 +42,7 @@ const (
 	SettingsModels = iota
 	SettingsServiceHooks
 	SettingsSources
+	SettingsFolders
 	SettingsPolicy
 	SettingsDoctor
 )

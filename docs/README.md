@@ -4,12 +4,13 @@
 
 ## 一层入口
 
+- [v0.4.2 发布说明](./releases/v0.4.2.md)
 - [v0.4.1 发布说明](./releases/v0.4.1.md)
 - [架构索引](./architecture/README.md)
 - [设计初衷与核心原则](./architecture/design-principles.md)
 - [单一信息源说明](./architecture/source-of-truth.md)
 - [项目结构总览](./architecture/project-structure.md)
-- [运行与部署说明](./operations.md) · [版本核对与日常召回验收](./operations.md#版本核对与日常召回验收)
+- [运行与部署说明](./operations.md) · [按工作目录控制记忆](./operations.md#按工作目录控制记忆) · [版本核对与日常召回验收](./operations.md#版本核对与日常召回验收)
 - [API 与接口说明](./api.md)
 - [按需查历史 · CLI、MCP 接入与 Skill](./history.md)
 - [共享记忆 · 发现、统一检索、原生记忆写回与采纳](./shared-memory.md)

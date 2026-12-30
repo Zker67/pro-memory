@@ -113,8 +113,8 @@ func (s *scanner) refreshDroidSettings(root, path string, forced bool) error {
 	if f.Failed || f.Stamp == "" || f.Stamp == "partial" {
 		return nil
 	}
-	var state struct{ Session, SettingsStamp string }
-	if json.Unmarshal([]byte(f.State), &state) != nil || state.Session == "" {
+	var state struct{ Session, SettingsStamp, CWD string }
+	if json.Unmarshal([]byte(f.State), &state) != nil || state.Session == "" || s.cfg.FolderMode(state.CWD) == "off" {
 		return nil
 	}
 	info, err := os.Lstat(path)

@@ -49,7 +49,9 @@ func (s *Service) Projects() ([]ProjectInfo, error) {
 func (s *Service) ActiveGlobalCount() (int64, error) { return s.st.ActiveGlobalCount() }
 
 // Stats counts facts, queues and recall attribution (projectKey "" for all projects).
-func (s *Service) Stats(projectKey string) (Stats, error) { return s.st.Stats(projectKey) }
+func (s *Service) Stats(projectKey string) (Stats, error) {
+	return s.st.StatsForConfig(projectKey, s.Config())
+}
 
 func (s *Service) identity(key string) (project.Identity, error) {
 	if key == "" || key == GlobalKey {

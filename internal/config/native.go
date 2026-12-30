@@ -19,6 +19,9 @@ func (c *Config) decode(data []byte) error {
 		return err
 	}
 	c.Normalize()
+	if err := c.validateFolderRules(); err != nil {
+		return err
+	}
 	if c.Collector.LegacyMode == "" && bytes.Contains(data, []byte(`"wake_db_path"`)) {
 		var legacy struct {
 			Collector struct {

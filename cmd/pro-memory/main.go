@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -110,7 +111,7 @@ func run(args []string) error {
 	case "service":
 		return cmdService(homeDir, cfg, rest)
 	case "status":
-		return cmdStatus(homeDir, rest)
+		return cmdStatus(homeDir, cfg, rest)
 	case "usage":
 		return cmdUsage(homeDir, rest)
 	case "doctor":
@@ -887,7 +888,7 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		}
 		if *scanOnly {
 			if !*background {
-				count, err := st.NativePendingFor(extractRoots)
+				count, err := st.NativePendingFor(extractRoots, cfg.FolderRules...)
 				if err != nil {
 					return err
 				}
@@ -931,12 +932,12 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	}
 
 	worker := syncWorker{
-		st: st, cons: cons, lock: lock, background: *background, dryRun: *dryRun, cooldown: cfg.Sync.CooldownSeconds,
+		folderRules: cfg.FolderRules, st: st, cons: cons, lock: lock, background: *background, dryRun: *dryRun, cooldown: cfg.Sync.CooldownSeconds,
 	}
 	totalQueueDrained := 0
 	worker.authorize = func(group []collector.Message) bool {
 		live, err := config.Load(homeDir)
-		if err != nil || !live.Service.Enabled || live.Collector.Mode != "native" {
+		if err != nil || !live.Service.Enabled || live.Collector.Mode != "native" || !slices.Equal(live.FolderRules, cfg.FolderRules) {
 			return false
 		}
 		liveRoots := live.Collector.ExtractRoots()
@@ -1024,7 +1025,7 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 					}
 					latest, err := config.Load(homeDir)
 					return err != nil || !latest.Service.Enabled || latest.Collector.Mode != "native" ||
-						!latest.Sync.AutoTrigger && cfg.Sync.AutoTrigger || !maps.Equal(latest.Collector.ExtractRoots(), extractRoots)
+						!latest.Sync.AutoTrigger && cfg.Sync.AutoTrigger || !maps.Equal(latest.Collector.ExtractRoots(), extractRoots) || !slices.Equal(latest.FolderRules, cfg.FolderRules)
 				}
 			}
 			if *waitIdle {
@@ -1455,7 +1456,7 @@ func cmdService(homeDir string, cfg config.Config, args []string) error {
 	}
 }
 
-func cmdStatus(homeDir string, args []string) error {
+func cmdStatus(homeDir string, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	projDir := fs.String("project", "", "Project directory (defaults to CWD)")
 	if err := fs.Parse(args); err != nil {
@@ -1473,7 +1474,7 @@ func cmdStatus(homeDir string, args []string) error {
 	}
 	defer st.Close()
 
-	stats, err := st.Stats(proj.Key)
+	stats, err := st.StatsForConfig(proj.Key, cfg)
 	if err != nil {
 		return err
 	}

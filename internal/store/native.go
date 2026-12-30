@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 )
 
@@ -188,8 +189,11 @@ func (s *Store) ListNativePending(limit int) ([]PendingCapture, error) {
 	return s.listNativePending(limit, "1", nil)
 }
 
-func (s *Store) ListNativePendingFor(roots map[string]string, limit int) ([]PendingCapture, error) {
-	scope, args := nativeDispatchScope(roots)
+func (s *Store) ListNativePendingFor(roots map[string]string, limit int, rules ...config.FolderRule) ([]PendingCapture, error) {
+	scope, args, err := s.pendingScope(roots, rules)
+	if err != nil {
+		return nil, err
+	}
 	return s.listNativePending(limit, scope, args)
 }
 
@@ -250,15 +254,21 @@ func nativeScope(roots map[string]string) (string, []any) {
 	return "(" + strings.Join(parts, " OR ") + ")", args
 }
 
-func (s *Store) NativePendingFor(roots map[string]string) (int64, error) {
-	scope, args := nativeDispatchScope(roots)
+func (s *Store) NativePendingFor(roots map[string]string, rules ...config.FolderRule) (int64, error) {
+	scope, args, err := s.pendingScope(roots, rules)
+	if err != nil {
+		return 0, err
+	}
 	var n int64
-	err := s.db.QueryRow(`SELECT count(*) FROM native_messages WHERE `+nativeDispatchable+` AND `+scope, args...).Scan(&n)
+	err = s.db.QueryRow(`SELECT count(*) FROM native_messages WHERE `+nativeDispatchable+` AND `+scope, args...).Scan(&n)
 	return n, err
 }
 
-func (s *Store) NativeBatch(roots map[string]string, limit, grace int) ([]NativeMessage, error) {
-	scope, args := nativeDispatchScope(roots)
+func (s *Store) NativeBatch(roots map[string]string, limit, grace int, rules ...config.FolderRule) ([]NativeMessage, error) {
+	scope, args, err := s.pendingScope(roots, rules)
+	if err != nil {
+		return nil, err
+	}
 	cutoff := time.Now().Unix() - int64(grace)
 	args = append(args, cutoff, cutoff, limit)
 	rows, err := s.db.Query(`SELECT id,revision,host,root,session,ts,cwd,role,body,files,subagent FROM native_messages

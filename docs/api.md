@@ -91,6 +91,7 @@
 ### 原生会话采集和整理
 
 - 全新配置首次运行 `setup` 或启动工作台时，启用检测到的标准目录。旧配置用 `setup --enable-local-sources` 显式补齐。每个来源默认参与提炼。`config set collector.extract.<host> false|true` 单独控制该来源及附加账号的提炼，配置存为 `collector.extract_disabled`。关闭提炼保留历史查询。
+- [工作目录规则](operations.md#按工作目录控制记忆)使用 `folder_rules` 数组，每项含绝对路径 `path`、模式 `mode` 和可选布尔值 `recursive`。默认无规则，传入 `[]` 清空。重复路径、相对路径或非法模式会拒绝整次修改。
 - 新装时所有宿主的 Hook 默认关闭。用 `hooks enable --host <host>` 或 `hooks disable --host <host>` 单独切换注入和召回。迁移保留已保存的 `hosts.disabled`。Codex 明确声明由应用生成且并非用户撰写的后台请求跳过召回和提炼。
 
 - `collector.mode` 可选 `native` 或 `off`。使用 `config set collector.root.<host> <绝对会话目录>` 单独授权宿主。未配置目录时不会采集。`collector.history` 默认关闭，决定首次授权时是否允许整理近期历史。[升级与采集设置](operations.md)说明旧配置的处理方式。

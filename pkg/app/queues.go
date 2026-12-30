@@ -2,6 +2,7 @@ package app
 
 import (
 	"maps"
+	"slices"
 
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/ops"
@@ -17,29 +18,29 @@ type (
 	SyncJobInfo    = store.SyncJobInfo
 )
 
-func extractionRoots(home string) (map[string]string, error) {
+func extractionRoots(home string) (map[string]string, []config.FolderRule, error) {
 	cfg, err := config.Load(home)
 	if err != nil || !cfg.Service.Enabled {
-		return nil, err
+		return nil, nil, err
 	}
-	return cfg.Collector.ExtractRoots(), nil
+	return cfg.Collector.ExtractRoots(), cfg.FolderRules, nil
 }
 
 // PendingCaptures lists the captures waiting for the next sync, newest first (read only).
 func (s *Service) PendingCaptures(limit int) ([]PendingCapture, error) {
-	roots, err := extractionRoots(s.home)
+	roots, rules, err := extractionRoots(s.home)
 	if err != nil || len(roots) == 0 {
 		return nil, err
 	}
-	rows, err := s.st.ListNativePendingFor(roots, limit)
+	rows, err := s.st.ListNativePendingFor(roots, limit, rules...)
 	if err != nil {
 		return nil, err
 	}
-	live, err := extractionRoots(s.home)
+	live, liveRules, err := extractionRoots(s.home)
 	if err != nil {
 		return nil, err
 	}
-	if !maps.Equal(live, roots) {
+	if !maps.Equal(live, roots) || !slices.Equal(rules, liveRules) {
 		return nil, ErrHistoryUnavailable
 	}
 	return rows, nil
@@ -47,7 +48,7 @@ func (s *Service) PendingCaptures(limit int) ([]PendingCapture, error) {
 
 // SyncJobs lists the staged consolidation batches, paused first (read only).
 func (s *Service) SyncJobs(limit int) ([]SyncJobInfo, error) {
-	roots, err := extractionRoots(s.home)
+	roots, rules, err := extractionRoots(s.home)
 	if err != nil {
 		return nil, err
 	}
@@ -57,15 +58,15 @@ func (s *Service) SyncJobs(limit int) ([]SyncJobInfo, error) {
 			kinds = syncer.RecentFailureKinds(s.home)
 		}
 		return kinds[syncer.FailureTarget{Source: source, ProjectKey: project, CursorID: cursor, Messages: count}]
-	})
+	}, rules...)
 	if err != nil {
 		return nil, err
 	}
-	live, err := extractionRoots(s.home)
+	live, liveRules, err := extractionRoots(s.home)
 	if err != nil {
 		return nil, err
 	}
-	if !maps.Equal(live, roots) {
+	if !maps.Equal(live, roots) || !slices.Equal(rules, liveRules) {
 		return nil, ErrHistoryUnavailable
 	}
 	return jobs, nil
