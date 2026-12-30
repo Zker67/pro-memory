@@ -193,3 +193,67 @@ func TestQueuedPromptReceiptsReconcileOnRetryAndSync(t *testing.T) {
 		}
 	}
 }
+
+func TestReceiptSurvivesBusyRetry(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "state.db")
+	writer, err := Open(home, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	st, err := OpenForPrompt(home, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err = writer.db.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := st.BeginPrompt(t.Context(), "overlap", "hash")
+	if err != nil || turn == nil {
+		t.Fatal("missing reservation", err)
+	}
+	ok := turn.Publish(t.Context(), []string{"card"}, func(confirm func() bool) bool { return confirm() })
+	turn.Close()
+	if !ok || !turn.Deferred() {
+		t.Fatal("expected a durable receipt")
+	}
+	receipt := receiptPath(home, "overlap")
+	before, err := os.Stat(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A persistent writer must leave the original acknowledgment intact.
+	if retry, err := st.BeginPrompt(t.Context(), "overlap", "hash"); err != nil || retry != nil {
+		t.Fatal("duplicate admitted while busy", err)
+	}
+	after, err := os.Stat(receipt)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("replaced the only acknowledgment during contention", err)
+	}
+	// A brief competing write clears during this retry. No additional
+	// prompt, sync, or model request should be necessary.
+	released := make(chan error, 1)
+	time.AfterFunc(7*time.Millisecond, func() {
+		_, err := writer.db.Exec("ROLLBACK")
+		released <- err
+	})
+	retry, err := st.BeginPrompt(t.Context(), "overlap", "hash")
+	if releaseErr := <-released; releaseErr != nil {
+		t.Fatal(releaseErr)
+	}
+	if err != nil || retry != nil {
+		t.Fatal("duplicate after short lock", err)
+	}
+	if !st.GetInjectedFactIDs("overlap")["card"] {
+		t.Fatal("delivery not reconciled after short lock")
+	}
+	if _, err := os.Stat(receipt); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("receipt left behind", err)
+	}
+	var timeout int
+	if err := st.db.QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil || timeout != 4 {
+		t.Fatal("changed the prompt write policy", timeout, err)
+	}
+}

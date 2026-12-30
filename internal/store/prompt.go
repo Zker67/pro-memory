@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // A prompt competes with long-running imports on SQLite's single writer.
@@ -79,12 +80,37 @@ func (s *Store) BeginPrompt(ctx context.Context, session, hash string) (*PromptT
 	}
 	if prev == hash {
 		if t.pending != nil {
-			_ = t.Complete(ctx, nil)
+			t.reconcile(ctx)
 		}
 		t.Close()
 		return nil, nil
 	}
 	return t, nil
+}
+
+// A duplicate prompt already has a durable receipt. Other sessions may be
+// folding their receipts into the same WAL at the same instant. Retry just
+// that local write within the caller's budget. Never re-offer the response
+// or replace an acknowledged receipt while the database is still busy.
+func (t *PromptTurn) reconcile(ctx context.Context) {
+	// Only cap the backoff. An extra deadline interrupting SQLite after
+	// COMMIT can leave the already persisted receipt on disk.
+	until := time.Now().Add(30 * time.Millisecond)
+	r := t.pending
+	r.IDs = t.mergeIDs(nil)
+	for delay := time.Millisecond; ; delay = min(delay*2, 8*time.Millisecond) {
+		if err := t.commit(ctx, r, true); err != nil || t.pending == nil {
+			return
+		}
+		if time.Until(until) < delay {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
 }
 
 func (t *PromptTurn) Close() {
