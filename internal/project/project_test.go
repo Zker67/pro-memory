@@ -93,6 +93,9 @@ func TestIsSubPath(t *testing.T) {
 
 func TestResolveNormalizesWindowsURIAndDriveCase(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	base := Resolve(dir)
 
 	// Simulate URI-style "/C:/..." and lowercase drive "c:\..." forms observed in Wake/Antigravity.

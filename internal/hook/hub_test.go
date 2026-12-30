@@ -8,6 +8,7 @@ import (
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 type hubFixture struct {
@@ -20,12 +21,12 @@ type hubFixture struct {
 func newHubFixture(t *testing.T) hubFixture {
 	t.Helper()
 	home := t.TempDir()
-	hubDir := t.TempDir()
+	hubDir := testutil.TempProject(t)
 	fx := hubFixture{
 		home:     home,
 		hubDir:   hubDir,
-		childDir: filepath.Join(hubDir, "aigc-app"),
-		radarDir: filepath.Join(hubDir, "radar-app"),
+		childDir: testutil.ProjectDir(t, filepath.Join(hubDir, "aigc-app")),
+		radarDir: testutil.ProjectDir(t, filepath.Join(hubDir, "radar-app")),
 		cfg:      config.Default(),
 	}
 	fx.cfg.Injection.TimeoutMS = 1500

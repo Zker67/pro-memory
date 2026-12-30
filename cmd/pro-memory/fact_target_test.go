@@ -10,6 +10,7 @@ import (
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 func TestVerifyExportsTheFactsOwnProjectNotTheCWD(t *testing.T) {
@@ -20,7 +21,7 @@ func TestVerifyExportsTheFactsOwnProjectNotTheCWD(t *testing.T) {
 		t.Fatal(err)
 	}
 	newRepo := func(name string) project.Identity {
-		root := filepath.Join(home, name)
+		root := testutil.ProjectDir(t, filepath.Join(home, name))
 		if err := os.MkdirAll(store.RepoMemoryDir(root), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -61,7 +62,7 @@ func TestForgetRefreshesTheFactsOwnProjectNotTheCWD(t *testing.T) {
 		t.Fatal(err)
 	}
 	newRepo := func(name string) project.Identity {
-		root := filepath.Join(home, name)
+		root := testutil.ProjectDir(t, filepath.Join(home, name))
 		if err := os.MkdirAll(store.RepoMemoryDir(root), 0o755); err != nil {
 			t.Fatal(err)
 		}

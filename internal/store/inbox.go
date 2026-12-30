@@ -1,12 +1,13 @@
 package store
 
 import (
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
+	"github.com/Zker67/pro-memory/internal/config"
+	"github.com/Zker67/pro-memory/internal/nativeclaim"
 	"github.com/Zker67/pro-memory/internal/redact"
 )
 
@@ -62,32 +63,108 @@ type SyncJobInfo struct {
 	// The first message identifies its own stream, including within mixed-source jobs.
 	CursorSource  string `json:"-"`
 	CursorProject string `json:"-"`
+	nativeRows    []nativeclaim.Row
+	Hidden        bool   `json:"-"`
 	FailureKind   string `json:"failure_kind,omitempty"`
+}
+
+// ListSyncJobsFor masks content from withdrawn directories, while preserving
+// a durable batch ID so the owner can still identify and discard a paused job.
+func (s *Store) ListSyncJobsFor(roots map[string]string, limit int) ([]SyncJobInfo, error) {
+	return s.listSyncJobs(roots, limit, nil, nil)
 }
 
 // ListSyncJobs lists the staged batches, paused ones first, without touching them.
 func (s *Store) ListSyncJobs(limit int) ([]SyncJobInfo, error) {
+	return s.currentSyncJobs(limit, nil)
+}
+
+// CLI previews and deletion receipts have no caller-provided grant snapshot.
+// Check both sides of the read just as the workbench does for ListSyncJobsFor.
+func (s *Store) currentSyncJobs(limit int, id *int64) ([]SyncJobInfo, error) {
+	grants := func() (map[string]string, error) {
+		cfg, err := config.Load(s.HomeDir())
+		if err != nil || !cfg.Service.Enabled {
+			return nil, err
+		}
+		return cfg.Collector.ActiveRoots(), nil
+	}
+	roots, err := grants()
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.listSyncJobs(roots, limit, id, nil)
+	if err != nil {
+		return nil, err
+	}
+	live, err := grants()
+	if err != nil {
+		return nil, err
+	}
+	if !maps.Equal(roots, live) {
+		return nil, ErrHistoryUnavailable
+	}
+	return out, nil
+}
+
+// FailureLookup resolves a fixed diagnostic kind before the source cursor
+// and project are hidden. Never include message text or log details.
+type FailureLookup func(source, project string, cursor int64, count int) string
+
+func (s *Store) ListSyncJobsWithDiagnostics(roots map[string]string, limit int, lookup FailureLookup) ([]SyncJobInfo, error) {
+	return s.listSyncJobs(roots, limit, nil, lookup)
+}
+
+func (s *Store) listSyncJobs(roots map[string]string, limit int, id *int64, lookup FailureLookup) ([]SyncJobInfo, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := s.db.Query(`SELECT id, source, messages, failures, retry_at FROM sync_jobs
-		ORDER BY (retry_at < 0) DESC, id LIMIT ?`, limit)
+	query := "SELECT id, source, messages, failures, retry_at FROM sync_jobs"
+	var args []any
+	if id != nil {
+		query += " WHERE id = ?"
+		args = append(args, *id)
+	}
+	rows, err := s.db.Query(query+" ORDER BY (retry_at < 0) DESC, id LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("list sync jobs: %w", err)
 	}
 	defer rows.Close()
 	var out []SyncJobInfo
 	for rows.Next() {
-		j, err := scanSyncJobInfo(rows)
+		j, err := scanSyncJobInfo(rows, roots, lookup)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, j)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	groups := make([][]nativeclaim.Row, len(out))
+	for i := range out {
+		groups[i] = out[i].nativeRows
+		out[i].nativeRows = nil
+	}
+	changed, err := s.changedNativeJobs(groups)
+	if err != nil {
+		return nil, err
+	}
+	for i := range changed {
+		out[i].hide("会话已撤回或变更，内容已隐藏")
+	}
+	return out, nil
 }
 
-func scanSyncJobInfo(row interface{ Scan(...any) error }) (SyncJobInfo, error) {
+func (j *SyncJobInfo) hide(reason string) {
+	j.Projects = nil
+	j.Hidden = true
+	j.Preview = reason
+	j.CursorID, j.CursorSource, j.CursorProject = 0, "", ""
+	j.nativeRows = nil
+}
+
+func scanSyncJobInfo(row interface{ Scan(...any) error }, roots map[string]string, lookup FailureLookup) (SyncJobInfo, error) {
 	var j SyncJobInfo
 	var blob []byte
 	if err := row.Scan(&j.ID, &j.Source, &blob, &j.Failures, &j.RetryAt); err != nil {
@@ -95,18 +172,42 @@ func scanSyncJobInfo(row interface{ Scan(...any) error }) (SyncJobInfo, error) {
 	}
 	j.Paused = j.RetryAt < 0
 	var msgs []struct {
+		Host    string `json:"agent_id"`
+		Root    string `json:"origin_root"`
 		Project struct {
 			Name string `json:"name"`
 			Key  string `json:"key"`
+			Root string `json:"root"`
 		} `json:"project"`
-		Text     string `json:"text"`
-		CursorID int64  `json:"cursor_id"`
-		Source   string `json:"source"`
+		NativeRows []nativeclaim.Row `json:"native_rows,omitempty"`
+		Session    string            `json:"session_key"`
+		Role       string            `json:"role"`
+		Text       string            `json:"text"`
+		CursorID   int64             `json:"cursor_id"`
+		Source     string            `json:"source"`
 	}
 	if json.Unmarshal(blob, &msgs) == nil {
 		j.Messages = len(msgs)
+		if len(msgs) > 0 {
+			// Used only to match a paused batch with its diagnostic.
+			j.CursorID = msgs[0].CursorID
+			j.CursorSource = msgs[0].Source
+			j.CursorProject = msgs[0].Project.Key
+			if j.Paused && lookup != nil {
+				j.FailureKind = lookup(j.CursorSource, j.CursorProject, j.CursorID, j.Messages)
+			}
+		}
 		seen := map[string]bool{}
 		for _, m := range msgs {
+			// A staged batch may mix native and legacy streams. Apply the
+			// worker's account check to every message before showing any preview.
+			if _, ok := config.ResolveJobSource(roots, m.Source, m.Host, m.Root); !ok {
+				j.hide("来源已停用、撤权或归属不明，内容已隐藏")
+				return j, nil
+			}
+			if m.Source == "native" {
+				j.nativeRows = append(j.nativeRows, nativeclaim.Sources(m.NativeRows, m.CursorID, m.Host, m.Root, m.Session, m.Project.Root, m.Role, m.Text)...)
+			}
 			name := m.Project.Name
 			if name == "" {
 				name = m.Project.Key
@@ -118,9 +219,6 @@ func scanSyncJobInfo(row interface{ Scan(...any) error }) (SyncJobInfo, error) {
 		}
 		if len(msgs) > 0 {
 			j.Preview = syncJobPreview(msgs[0].Text)
-			j.CursorID = msgs[0].CursorID
-			j.CursorSource = msgs[0].Source
-			j.CursorProject = msgs[0].Project.Key
 		}
 	}
 	return j, nil
@@ -136,11 +234,14 @@ func syncJobPreview(text string) string {
 
 // GetSyncJob describes one staged batch without touching it.
 func (s *Store) GetSyncJob(id int64) (SyncJobInfo, error) {
-	j, err := scanSyncJobInfo(s.db.QueryRow(`SELECT id, source, messages, failures, retry_at FROM sync_jobs WHERE id = ?`, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return j, fmt.Errorf("sync job %d not found", id)
+	jobs, err := s.currentSyncJobs(1, &id)
+	if err != nil {
+		return SyncJobInfo{}, err
 	}
-	return j, err
+	if len(jobs) == 0 {
+		return SyncJobInfo{}, fmt.Errorf("sync job %d not found", id)
+	}
+	return jobs[0], nil
 }
 
 // DropPausedSyncJob deletes one paused batch and returns what it held. Queued

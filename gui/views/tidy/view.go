@@ -6,6 +6,7 @@ package tidy
 
 import (
 	"fmt"
+	"hash/maphash"
 	"slices"
 	"strings"
 	"time"
@@ -94,10 +95,9 @@ type page struct {
 	project *ui.Signal[string]
 	query   *ui.Signal[string]
 
-	captures *ui.Signal[[]app.PendingCapture]
-	jobs     *ui.Signal[[]app.SyncJobInfo]
-	logs     *ui.Signal[[]app.SyncLogEntry]
-	level    *ui.Signal[int]
+	queue   *ui.Signal[queuePage]
+	request uint64
+	level   *ui.Signal[int]
 	// handled hides findings already acted on until the next sweep drops them.
 	handled *ui.Signal[map[string]bool]
 
@@ -129,9 +129,7 @@ func View(m *model.Model) {
 		view:       ui.NewSignal(view),
 		project:    ui.NewSignal(""),
 		query:      ui.NewSignal(""),
-		captures:   ui.NewSignalFunc[[]app.PendingCapture](nil, nil),
-		jobs:       ui.NewSignalFunc[[]app.SyncJobInfo](nil, nil),
-		logs:       ui.NewSignalFunc[[]app.SyncLogEntry](nil, nil),
+		queue:      ui.NewSignalFunc(queuePage{}, nil),
 		level:      ui.NewSignal(0),
 		handled:    ui.NewSignalFunc(map[string]bool{}, nil),
 		cursor:     ui.NewSignal(""),
@@ -146,7 +144,7 @@ func View(m *model.Model) {
 	_, list := m.Panes().Panes(pageKey, true)
 	kit.Workbench{Label: "整理", List: p.listPane, Detail: p.detail, ListWidth: list, Fullscreen: p.fullscreen}.View()
 
-	ui.Watch(m.Revision.Get, func(_, _ int) { p.loadQueues() })
+	p.watchQueue()
 	// A new sweep shows the findings again as they are.
 	ui.Watch(func() time.Time { return m.Pending.Get().At }, func(_, _ time.Time) { p.handled.Set(map[string]bool{}) })
 	ui.Watch(func() string { return keysOf(p.items.Get()) }, func(_, _ string) { p.afterLoad() })
@@ -178,27 +176,6 @@ func keysOf(items []item) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
-}
-
-// loadQueues reads the captures, batches and log off the main thread.
-func (p *page) loadQueues() {
-	svc := p.m.Svc
-	type result struct {
-		caps []app.PendingCapture
-		jobs []app.SyncJobInfo
-		logs []app.SyncLogEntry
-	}
-	kit.Async(p.c, func() (result, error) {
-		var r result
-		r.caps, _ = svc.PendingCaptures(200)
-		r.jobs, _ = svc.SyncJobs(200)
-		r.logs, _ = svc.SyncLog(200)
-		return r, nil
-	}, func(r result, _ error) {
-		p.captures.Set(r.caps)
-		p.jobs.Set(r.jobs)
-		p.logs.Set(r.logs)
-	})
 }
 
 // findings are the findings shown (not yet handled, in the project filter).
@@ -238,20 +215,23 @@ func (p *page) build() []item {
 	var out []item
 	switch {
 	case v == viewCaptures:
-		for _, c := range p.captures.Get() {
+		for _, c := range p.queue.Get().caps {
 			if has(c.Text, c.ProjectName) {
-				out = append(out, item{Key: fmt.Sprintf("c:%d", c.ID), What: "capture", Capture: c})
+				key := fmt.Sprintf("c:%d:%x", c.ID, maphash.String(queueSeed, c.Text))
+				out = append(out, item{Key: key, What: "capture", Capture: c})
 			}
 		}
 	case v == viewJobs:
-		for _, j := range p.jobs.Get() {
+		for _, j := range p.queue.Get().jobs {
 			if has(strings.Join(j.Projects, " "), j.Source) {
-				out = append(out, item{Key: fmt.Sprintf("j:%d", j.ID), What: "job", Job: j})
+				// A queued job can transition to review without changing its DB id.
+				key := fmt.Sprintf("j:%d:%d:%d:%s:%x", j.ID, j.RetryAt, j.Failures, j.FailureKind, maphash.String(queueSeed, j.Preview))
+				out = append(out, item{Key: key, What: "job", Job: j})
 			}
 		}
 	case v == viewLog:
 		lv := p.level.Get()
-		for i, e := range p.logs.Get() {
+		for i, e := range p.queue.Get().logs {
 			if (lv == 1 && e.Level != "warn" && e.Level != "error") || (lv == 2 && e.Level != "error") {
 				continue
 			}
@@ -313,6 +293,15 @@ func (p *page) afterLoad() {
 	if p.editing.Peek() {
 		return
 	}
+	if current := p.subject.Peek(); current.What == "job" || current.What == "capture" {
+		for _, it := range items {
+			if it.What == current.What && (it.What == "job" && it.Job.ID == current.Job.ID ||
+				it.What == "capture" && it.Capture.ID == current.Capture.ID) {
+				p.choose(it)
+				return
+			}
+		}
+	}
 	if len(items) > 0 {
 		p.choose(items[0])
 		return
@@ -343,15 +332,11 @@ func (p *page) setView(v string) {
 	p.cursor.Set("")
 	p.chosen.Clear()
 	p.m.SaveView(pageKey, v, "")
-	if v == viewCaptures || v == viewJobs || v == viewLog {
-		p.loadQueues()
-	}
 }
 
 func (p *page) navigate(t model.Target) {
 	if t.View != "" {
 		p.view.Set(t.View)
-		p.loadQueues()
 	}
 	if t.AllProjects {
 		p.project.Set("")
@@ -462,8 +447,14 @@ func (p *page) listPane() {
 				if ss.PausedJobs > 0 {
 					return fmt.Sprintf("挂起 %d", ss.PausedJobs)
 				}
-				if q := ss.PendingCaptures + ss.PendingJobs; q > 0 {
-					return fmt.Sprint(q)
+				if ss.LoadError != "" {
+					return "读取失败"
+				}
+				if ss.PendingJobs > 0 {
+					return fmt.Sprintf("%d 批", ss.PendingJobs)
+				}
+				if ss.PendingCaptures > 0 {
+					return fmt.Sprintf("%d 条", ss.PendingCaptures)
 				}
 				return ""
 			}, Tone: func() s.Color {
@@ -488,6 +479,19 @@ func (p *page) listPane() {
 	ui.Column().Style(kit.Fill, s.Width(s.Fill)).Children(func() {
 		ui.Show(func() bool { return len(p.items.Get()) == 0 }, func() {
 			ui.Dynamic(func() {
+				if modeOf(p.view.Get()) == modeBackground {
+					q := p.queue.Get()
+					switch {
+					case q.loading || q.view != p.view.Get():
+						kit.Loading()
+						return
+					case q.failure != "":
+						kit.EmptyState("TriangleAlert", viewName(q.view)+"读取失败", func() {
+							kit.Button("重新读取", m.Reload, kit.ButtonOptions{Small: true})
+						})
+						return
+					}
+				}
 				switch p.view.Get() {
 				case viewCaptures:
 					kit.EmptyState("CircleDashed", "没有待整理的捕获", nil)
@@ -594,6 +598,12 @@ func (p *page) pendingHead() {
 // which of its lists shows.
 func (p *page) backgroundHead() {
 	m := p.m
+	count := func(n int64) string {
+		if m.SyncStatus.Get().LoadError != "" {
+			return "—"
+		}
+		return fmt.Sprint(n)
+	}
 	ui.Column().Style(s.Gap(10), s.Padding(12, 14), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0), s.BorderColor(theme.Line)).Children(func() {
 		ui.Row().Style(kit.Line, s.Gap(18), s.Wrap(true), s.GapY(6)).Children(func() {
 			stat := func(label string, v func() string, tone func() s.Color) {
@@ -603,21 +613,24 @@ func (p *page) backgroundHead() {
 				})
 			}
 			ink := func() s.Color { return theme.Ink }
-			stat("待整理捕获", func() string { return fmt.Sprint(m.SyncStatus.Get().PendingCaptures) }, ink)
-			stat("排队批次", func() string { return fmt.Sprint(m.SyncStatus.Get().PendingJobs) }, ink)
-			stat("挂起批次", func() string { return fmt.Sprint(m.SyncStatus.Get().PausedJobs) }, func() s.Color {
+			stat("待整理捕获", func() string { return count(m.SyncStatus.Get().PendingCaptures) }, ink)
+			stat("排队批次", func() string { return count(m.SyncStatus.Get().PendingJobs) }, ink)
+			stat("挂起批次", func() string { return count(m.SyncStatus.Get().PausedJobs) }, func() s.Color {
 				if m.SyncStatus.Get().PausedJobs > 0 {
 					return theme.Warning
 				}
 				return theme.Ink
 			})
 			stat("整理模型", func() string {
+				if m.SyncStatus.Get().LoadError != "" {
+					return "未知"
+				}
 				if m.SyncStatus.Get().LLMError != "" {
 					return "未就绪"
 				}
 				return "就绪"
 			}, func() s.Color {
-				if m.SyncStatus.Get().LLMError != "" {
+				if m.SyncStatus.Get().LoadError != "" || m.SyncStatus.Get().LLMError != "" {
 					return theme.Warning
 				}
 				return theme.Success
@@ -625,8 +638,8 @@ func (p *page) backgroundHead() {
 		})
 		ui.Row().Style(kit.Line, s.Gap(6)).Children(func() {
 			p.syncButton(false)
-			ui.Show(func() bool { return m.SyncStatus.Get().PausedJobs > 0 }, func() {
-				kit.Button("恢复挂起", func() { p.runSync(true) }, kit.ButtonOptions{Icon: "RotateCcw"}).Disabled(func() bool { return m.SyncBusy.Get() != "" })
+			ui.Show(func() bool { return m.SyncStatus.Get().RetryableJobs() > 0 }, func() {
+				kit.Button("恢复挂起", func() { p.runSync(true) }, kit.ButtonOptions{Icon: "RotateCcw"}).Disabled(func() bool { return m.SyncBlocked() }).Tooltip("恢复可重试的批次，跳过待核对批次")
 			})
 		})
 	})
@@ -645,13 +658,23 @@ func (p *page) backgroundHead() {
 		ss := m.SyncStatus.Get()
 		return []kit.ChipOption{
 			{Key: viewLog, Label: "整理日志"},
-			{Key: viewCaptures, Label: "待整理捕获", Count: func() string { return fmt.Sprint(ss.PendingCaptures) }},
-			{Key: viewJobs, Label: "整理批次", Count: func() string { return fmt.Sprint(ss.PendingJobs + ss.PausedJobs) }},
+			{Key: viewCaptures, Label: "待整理捕获", Count: func() string { return count(ss.PendingCaptures) }},
+			{Key: viewJobs, Label: "整理批次", Count: func() string { return count(ss.PendingJobs + ss.PausedJobs) }},
 		}
 	})
-	ui.Show(func() bool { return p.view.Get() == viewLog }, func() {
+	ui.Show(func() bool { return p.queue.Get().limited && p.view.Get() != viewLog }, func() {
 		kit.MetaRow(func() {
-			ui.Text(func() string { return fmt.Sprintf("%d 条记录", len(p.items.Get())) }).Style(kit.OneLine)
+			ui.Text(fmt.Sprintf("仅显示前 %d 项", queueLimit)).Style(kit.OneLine)
+		}, nil)
+	})
+	ui.Show(func() bool { return p.view.Get() == viewLog && p.queue.Get().failure == "" }, func() {
+		kit.MetaRow(func() {
+			ui.Text(func() string {
+				if p.queue.Get().limited {
+					return fmt.Sprintf("最近 %d 条中显示 %d 条", queueLimit, len(p.items.Get()))
+				}
+				return fmt.Sprintf("%d 条记录", len(p.items.Get()))
+			}).Style(kit.OneLine)
 		}, func() {
 			ui.Segmented(p.level, "全部", "警告", "错误").Label("日志级别")
 		})
@@ -700,7 +723,11 @@ func (p *page) row(it item, r ui.ListRow) {
 		icon, tone = "WandSparkles", theme.Info
 	}
 	ui.Row().Style(s.Align(s.Start), s.Gap(10), s.Width(s.Fill)).Children(func() {
-		kit.RowIcon(icon, tone)
+		if it.What == "capture" {
+			kit.RowPicture(kit.ClientImage(it.Capture.Host), icon, tone)
+		} else {
+			kit.RowIcon(icon, tone)
+		}
 		ui.Column().Style(kit.Fill, s.Gap(4)).Children(func() { p.rowBody(it, r, title, line2, muted) })
 	})
 }
@@ -719,15 +746,18 @@ func (p *page) rowBody(it item, r ui.ListRow, title func(string, string), line2 
 	case "capture":
 		c := it.Capture
 		title(clip(c.Text, 120), kit.Ago(time.Unix(c.CreatedAt, 0)))
-		line2("Folder", c.ProjectName+" · "+c.Host, theme.InkMuted)
+		role := "用户"
+		if c.Role == "assistant" {
+			role = "助手"
+		}
+		line2("Folder", c.ProjectName+" · "+c.Host+" · "+role, theme.InkMuted)
 	case "job":
 		j := it.Job
 		title(fmt.Sprintf("批次 #%d · %d 条消息", j.ID, j.Messages), "")
-		state := "排队中"
-		if j.Paused {
-			state = "已挂起"
-		}
-		line2("Layers", state+" · "+strings.Join(j.Projects, "、"), theme.Warning)
+		ui.Dynamic(func() {
+			state := jobState(j, p.m.SyncBlocked())
+			line2("Layers", state+" · "+strings.Join(j.Projects, "、"), theme.Warning)
+		})
 	case "log":
 		e := it.Log
 		title(kindName(e.Kind)+func() string {
@@ -889,7 +919,26 @@ func (p *page) detail() {
 		case "slim":
 			p.slimDetail(it.Scope)
 		default:
-			p.overview()
+			ui.Dynamic(func() {
+				if modeOf(p.view.Get()) == modeBackground {
+					q := p.queue.Get()
+					if q.failure != "" {
+						kit.Empty("TriangleAlert", "无法读取"+viewName(q.view), q.failure)
+					} else if q.loading {
+						kit.Loading()
+					} else {
+						kit.Empty("Layers", "没有选中的记录", "")
+					}
+					return
+				}
+				if p.m.SyncStatus.Get().LoadError != "" {
+					kit.EmptyState("TriangleAlert", "无法读取整理状态", func() {
+						kit.Button("重新读取", p.m.Reload, kit.ButtonOptions{Small: true})
+					})
+					return
+				}
+				p.overview()
+			})
 		}
 	})
 }

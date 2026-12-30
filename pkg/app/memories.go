@@ -45,6 +45,9 @@ func (s *Service) Projects() ([]ProjectInfo, error) {
 	return out, nil
 }
 
+// ActiveGlobalCount avoids a complete statistics pass when reloading the title bar.
+func (s *Service) ActiveGlobalCount() (int64, error) { return s.st.ActiveGlobalCount() }
+
 // Stats counts facts, queues and recall attribution (projectKey "" for all projects).
 func (s *Service) Stats(projectKey string) (Stats, error) { return s.st.Stats(projectKey) }
 

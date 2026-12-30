@@ -56,6 +56,15 @@ func configValues(cfg app.Config) map[string]string {
 	var root map[string]any
 	_ = json.Unmarshal(raw, &root)
 	out := map[string]string{}
+	for _, d := range app.Sources() {
+		out["collector.extract."+d.ID] = strconv.FormatBool(cfg.Collector.ExtractEnabled(d.ID))
+	}
+	for host, root := range cfg.Collector.Roots {
+		out["collector.root."+host] = root
+	}
+	for host, dirs := range cfg.Collector.ExtraRoots {
+		out["collector.extra_roots."+host] = app.ExtraRootsValue(dirs)
+	}
 	for section, v := range root {
 		obj, ok := v.(map[string]any)
 		if !ok {
@@ -166,7 +175,10 @@ func (f *form) dirty() bool {
 func (f *form) save(c *ui.Context) bool {
 	changes := f.changesFrom(f.base.Peek())
 	// All or none: a rejected value leaves config.json as it was and the form as the user left it.
-	if _, err := f.m.Svc.SetConfigs(changes); err != nil {
+	if _, err := f.m.Svc.SetConfigsFrom(changes, f.base.Peek()); err != nil {
+		if errors.Is(err, app.ErrGrantDraftChanged) {
+			f.m.Reload()
+		}
 		title := "保存失败"
 		var ke *app.ConfigKeyError
 		if errors.As(err, &ke) {

@@ -6,18 +6,18 @@ import (
 
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 func TestExecuteSkipsDisabledHostAndAllowsOthers(t *testing.T) {
 	home := t.TempDir()
-	work := t.TempDir()
+	work := testutil.TempProject(t)
 
 	if _, err := store.WriteBoundedMarkdown(store.GlobalProfilePath(home), "# Global Profile\n- prefers concise Chinese replies\n", 20); err != nil {
 		t.Fatal(err)
 	}
 
 	cfg := config.Default()
-	cfg.Collector.Mode = "hook"
 	cfg.Sync.AutoTrigger = false
 	if err := cfg.SetHostDisabled(HostClaude, true); err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestExecuteSkipsDisabledHostAndAllowsOthers(t *testing.T) {
 
 func TestExecuteServiceDisabledFailOpen(t *testing.T) {
 	home := t.TempDir()
-	work := t.TempDir()
+	work := testutil.TempProject(t)
 	if _, err := store.WriteBoundedMarkdown(store.GlobalProfilePath(home), "# Global Profile\n- should not inject when service disabled\n", 20); err != nil {
 		t.Fatal(err)
 	}

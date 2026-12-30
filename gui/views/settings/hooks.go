@@ -16,9 +16,13 @@ import (
 )
 
 // HostNames are the agent hosts as shown.
-var HostNames = map[string]string{
-	"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "gemini": "Gemini CLI", "cursor": "Cursor", "factory": "Factory Droid",
-}
+var HostNames = func() map[string]string {
+	names := map[string]string{}
+	for _, src := range app.Sources() {
+		names[src.ID] = src.Name
+	}
+	return names
+}()
 
 type hostState int
 
@@ -104,7 +108,7 @@ func hooks(m *model.Model) {
 			if enable {
 				kit.Done(c, "记忆服务已启动")
 			} else {
-				kit.Done(c, "记忆服务已关闭", "已暂停全部宿主注入与后台整理")
+				kit.Done(c, "记忆服务已关闭", "已暂停 Hook、会话采集与后台整理")
 			}
 		})
 	}
@@ -116,9 +120,9 @@ func hooks(m *model.Model) {
 		}
 		m.Reload()
 		if enable {
-			kit.Done(c, "已启用 "+HostNames[host])
+			kit.Done(c, "已开启 "+HostNames[host]+" Hook 开关", "需安装对应 Hook 才能注入与召回记忆")
 		} else {
-			kit.Done(c, "已停用 "+HostNames[host], "保留原配置，随时可重新开启")
+			kit.Done(c, "已停用 "+HostNames[host]+" Hook", "会话采集不受影响，可在「对话来源」中单独管理")
 		}
 	}
 
@@ -148,7 +152,7 @@ func hooks(m *model.Model) {
 					ui.Text(func() string {
 						st := m.ServiceStatus.Get()
 						if !st.Enabled {
-							return "已暂停所有宿主注入与后台整理"
+							return "已暂停 Hook、会话采集与后台整理"
 						}
 						if st.BackgroundRunning {
 							phase := "正在整理"
@@ -197,6 +201,10 @@ func hooks(m *model.Model) {
 		})
 
 		card("宿主接入", func() {
+			ui.Row().Style(kit.Line, s.Gap(8)).Children(func() {
+				ui.Text("新装默认关闭 Hook。安装后打开对应开关才会注入与召回记忆。会话采集单独管理。").Style(kit.Small, kit.Fill)
+				kit.Button("设置对话来源", func() { m.OpenSourceSettings("") }, kit.ButtonOptions{Small: true, Variant: kit.Ghost})
+			})
 			ui.Row().Style(kit.Line, kit.Well, s.Margin(4, 0, 8, 0)).Children(func() {
 				kit.Icon("Command", 14).Style(kit.Soft)
 				ui.Text(func() string {
@@ -224,6 +232,7 @@ func hooks(m *model.Model) {
 			}
 			p := cur
 			ui.Row().Style(kit.Line, s.NoShrink(true)).Children(func() {
+				kit.ClientIcon(p.host, 17)
 				ui.Text(HostNames[p.host]).Style(kit.Heading)
 				ui.Text(p.pv.Path).Style(kit.Meta, kit.OneLine, kit.Fill)
 				ui.Text(func() string { return kit.DiffStats(p.diff) }).Style(kit.Meta)
@@ -248,8 +257,12 @@ func hooks(m *model.Model) {
 					return
 				}
 				refresh()
-				if p.install && p.host == "codex" {
+				if p.install && p.host == "codex" && m.Svc.Config().IsHostDisabled(p.host) {
+					kit.Note(c, "Codex Hook 已安装，开关仍关闭", "如需注入，请开启对应 Hook 并在 Codex 的 /hooks 中审核信任后新建会话")
+				} else if p.install && p.host == "codex" {
 					kit.Note(c, "Codex Hook 配置已写入", "在 Codex 的 /hooks 中审核变更，确认信任后新建会话")
+				} else if p.install && m.Svc.Config().IsHostDisabled(p.host) {
+					kit.Note(c, HostNames[p.host]+" Hook 已安装", "开关仍关闭。如需记忆注入，请开启对应 Hook 并重启客户端")
 				} else if p.install {
 					kit.Done(c, HostNames[p.host]+" 已接入", "重启该 Agent 后生效")
 				} else {
@@ -273,33 +286,33 @@ func hostRow(h app.HostStatus, cliErr *ui.Signal[string], preview func(string, b
 	ui.Row().Style(rowStyle).Children(func() {
 		ui.Column().Style(labelCol).Children(func() {
 			ui.Row().Style(kit.Line, s.Gap(8)).Children(func() {
+				kit.ClientIcon(h.Host, 18)
 				ui.Text(HostNames[h.Host]).Style(s.FontSize(14), s.FontWeight(s.Medium))
 				if h.Disabled {
-					kit.Chip("已停用", theme.Warning)
-				} else {
-					switch st {
-					case hostInstalled:
-						kit.Chip("已安装", theme.Success)
-					case hostNeedsReview:
-						kit.Chip("需检查信任设置", theme.Warning)
-					case hostPartial:
-						kit.Chip("配置需更新", theme.Warning)
-					case hostBroken:
-						kit.Chip("配置无法解析", theme.Danger)
-					case hostNotInstalled:
-						kit.Chip("未安装", theme.InkSoft)
-					default:
-						kit.Chip("未检测到配置", theme.InkFaint)
-					}
+					kit.Chip("Hook 已停用", theme.InkSoft)
+				}
+				switch st {
+				case hostInstalled:
+					kit.Chip("已安装", theme.Success)
+				case hostNeedsReview:
+					kit.Chip("需检查信任设置", theme.Warning)
+				case hostPartial:
+					kit.Chip("配置需更新", theme.Warning)
+				case hostBroken:
+					kit.Chip("配置无法解析", theme.Danger)
+				case hostNotInstalled:
+					kit.Chip("未安装", theme.InkSoft)
+				default:
+					kit.Chip("未检测到配置", theme.InkFaint)
 				}
 			})
 			ui.Text(h.ConfigPath).Style(kit.Meta, kit.OneLine)
-			if !h.Disabled && (st == hostBroken || st == hostPartial || st == hostNeedsReview) {
+			if st == hostBroken || st == hostPartial || st == hostNeedsReview {
 				ui.Text(h.Detail).Style(kit.Small, s.TextColor(theme.Warning), s.MaxLines(2))
 			}
 		})
-		ui.Switch(enabledSig, "").Label("启用 " + HostNames[h.Host]).
-			Tooltip("关闭后该 Agent 立即停止记忆注入与采集，无需卸载 Hook").
+		ui.Switch(enabledSig, "").Label("启用 " + HostNames[h.Host] + " Hook").
+			Tooltip("关闭后停止通过 Hook 注入与召回记忆，不影响会话采集").
 			OnChange(func() {
 				toggleHost(h.Host, enabledSig.Peek())
 			})
@@ -373,7 +386,7 @@ func doctor(m *model.Model) {
 }
 
 var checkNames = map[string]string{
-	"config": "配置文件", "sqlite_store": "本地数据库", "memory_hygiene": "记忆体检", "collector_wake": "Wake 采集",
+	"config": "配置文件", "sqlite_store": "本地数据库", "memory_hygiene": "记忆体检", "collector_native": "原生会话采集",
 	"llm_consolidator": "整理模型", "recall_engine": "召回", "sync_pipeline": "后台整理", "host_coverage": "Hook 会话覆盖率",
 }
 

@@ -7,23 +7,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode"
 
-	"github.com/Zker67/pro-memory/internal/collector"
 	"github.com/Zker67/pro-memory/internal/config"
-	"github.com/Zker67/pro-memory/internal/llm"
+	"github.com/Zker67/pro-memory/internal/hostprompt"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/recall"
 	"github.com/Zker67/pro-memory/internal/redact"
 	"github.com/Zker67/pro-memory/internal/store"
-	"github.com/Zker67/pro-memory/internal/syncer"
 )
 
 const (
@@ -42,23 +39,8 @@ const (
 	LastSyncWatermarkKey  = "last_sync_at"
 	LastSpawnWatermarkKey = "last_spawn_at"
 
-	spawnGuardSeconds     = 15
-	catchupBudget         = 50 * time.Millisecond
-	catchupSpawnFinishCap = 1000 * time.Millisecond
-	pendingDeliveryTTL    = 30 * time.Minute
+	pendingDeliveryTTL = 30 * time.Minute
 )
-
-const (
-	catchupStateChecking int32 = iota
-	catchupStateSpawning
-	catchupStateTimedOut
-)
-
-// BackgroundSpawner is injectable for tests; defaults to detached immediate background sync (used for catch-up).
-var BackgroundSpawner = syncer.SpawnBackgroundSync
-
-// BackgroundIdleSpawner is injectable for tests; defaults to detached idle-debounce sync (used on Stop).
-var BackgroundIdleSpawner = syncer.SpawnIdleBackgroundSync
 
 // IncomingPayload unifies hook stdin JSON fields across Claude Code, Codex, Antigravity, Gemini CLI, Cursor, and Factory Droid.
 type IncomingPayload struct {
@@ -148,25 +130,18 @@ func Execute(homeDir string, cfg config.Config, host, event, fallbackCWD string,
 
 func ExecuteContext(parent context.Context, homeDir string, cfg config.Config, host, event, fallbackCWD string, stdin io.Reader) ([]byte, error) {
 	startedAt := time.Now()
-	if !cfg.Service.Enabled || cfg.IsHostDisabled(host) {
+	if !cfg.Service.Enabled || cfg.IsHostDisabled(host) || (!cfg.Injection.Enabled && event != EventStop) {
 		out := failOpenOutput(host, event)
-		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, nil, 0, IncomingPayload{}, out, nil)
+		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, nil, 0, IncomingPayload{}, out, nil, nil)
 		return out, nil
 	}
-	needPromptCapture := event == EventPrompt && cfg.Collector.Mode != "wake"
-	if !cfg.Injection.Enabled && event != EventStop && !needPromptCapture {
-		out := failOpenOutput(host, event)
-		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, nil, 0, IncomingPayload{}, out, nil)
-		return out, nil
-	}
-
 	raw, readErr := io.ReadAll(io.LimitReader(stdin, 256<<10))
 	var payload IncomingPayload
 	parseErr := json.Unmarshal(raw, &payload)
 	if host == HostCodex && (readErr != nil || parseErr != nil || strings.TrimSpace(string(raw)) == "null") {
 		// Never inject a fallback project's notes or act on a partially decoded prompt.
 		out := failOpenOutput(host, event)
-		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, fmt.Errorf("invalid Codex hook input"), len(raw), IncomingPayload{}, out, nil)
+		maybeWriteHookTrace(homeDir, host, event, 0, startedAt, false, fmt.Errorf("invalid Codex hook input"), len(raw), IncomingPayload{}, out, nil, nil)
 		return out, nil
 	}
 
@@ -195,53 +170,49 @@ func ExecuteContext(parent context.Context, homeDir string, cfg config.Config, h
 	defer cancel()
 
 	type result struct {
-		stats        recallStats
-		sessionStore *store.Store
-		out          []byte
-		err          error
+		stats recallStats
+		out   []byte
+		err   error
 	}
-	ch := make(chan result)
+	deadline, _ := ctx.Deadline()
+	timing := &hookTiming{start: startedAt, deadline: deadline}
+	ch := make(chan result, 1)
 	go func() {
 		var r result
-		if event == EventSessionStart {
-			proj := project.Resolve(payload.ResolveCWDForHost(host, fallbackCWD))
-			var header string
-			header, r.sessionStore = prepareSessionStart(homeDir, cfg, proj)
-			r.out, r.err = formatOutput(host, event, header)
-		} else {
-			r.out, r.err = executeInner(ctx, homeDir, cfg, host, event, fallbackCWD, payload, &r.stats)
-		}
-		select {
-		case ch <- r:
-		case <-ctx.Done():
-			_ = r.sessionStore.Close()
-		}
+		r.out, r.err = executeInner(ctx, homeDir, cfg, host, event, fallbackCWD, payload, &r.stats, timing)
+		timing.mark(stageDone)
+		ch <- r
 	}()
 
-	var out []byte
-	var innerErr error
-	var stats recallStats
-	timedOut := false
+	var r result
+	var expired bool
 	select {
-	case r := <-ch:
-		innerErr = r.err
-		stats = r.stats
-		if event == EventSessionStart {
-			runCatchupWithStore(homeDir, cfg, catchupBudget, r.sessionStore)
-		}
-		if r.err != nil || len(r.out) == 0 {
-			out = failOpenOutput(host, event)
-		} else {
-			out = r.out
-		}
+	case r = <-ch:
+		// Timers may run late on a busy host. In that case a worker can
+		// finish after the deadline before ctx.Done becomes readable.
+		expired = timing.finishedLate() || ctx.Err() != nil
 	case <-ctx.Done():
-		// Hard circuit breaker: fail open immediately.
-		timedOut = true
-		out = failOpenOutput(host, event)
-		maybeWriteHookTrace(homeDir, host, event, timeout, startedAt, timedOut, ctx.Err(), len(raw), payload, out, nil)
+		expired = true
+	}
+	if expired {
+		// Never wait for the delivery ledger or SQLite close to finish.
+		// Only a fully formatted response published in budget is usable.
+		out := failOpenOutput(host, event)
+		if ready := timing.finishDelivery(); ready != nil {
+			out = ready
+		}
+		err := ctx.Err()
+		if err == nil {
+			err = context.DeadlineExceeded
+		}
+		maybeWriteHookTrace(homeDir, host, event, timeout, startedAt, true, err, len(raw), payload, out, nil, timing)
 		return out, nil
 	}
-	maybeWriteHookTrace(homeDir, host, event, timeout, startedAt, timedOut, innerErr, len(raw), payload, out, &stats)
+	out := r.out
+	if r.err != nil || len(out) == 0 {
+		out = failOpenOutput(host, event)
+	}
+	maybeWriteHookTrace(homeDir, host, event, timeout, startedAt, false, r.err, len(raw), payload, out, &r.stats, timing)
 	return out, nil
 }
 
@@ -257,7 +228,7 @@ type recallStats struct {
 	Selected        int    `json:"selected"`
 }
 
-func maybeWriteHookTrace(homeDir, host, event string, timeout time.Duration, startedAt time.Time, timedOut bool, err error, stdinLen int, payload IncomingPayload, out []byte, stats *recallStats) {
+func maybeWriteHookTrace(homeDir, host, event string, timeout time.Duration, startedAt time.Time, timedOut bool, err error, stdinLen int, payload IncomingPayload, out []byte, stats *recallStats, timing *hookTiming) {
 	if homeDir == "" {
 		return
 	}
@@ -266,11 +237,13 @@ func maybeWriteHookTrace(homeDir, host, event string, timeout time.Duration, sta
 			return
 		}
 	}
+	// Do not charge platform timezone initialization or trace formatting to recall.
+	now := time.Now()
 	entry := map[string]any{
-		"ts":                     time.Now().Format(time.RFC3339Nano),
+		"ts":                     now.UTC().Format(time.RFC3339Nano),
 		"host":                   host,
 		"event":                  event,
-		"elapsed_ms":             time.Since(startedAt).Milliseconds(),
+		"elapsed_ms":             now.Sub(startedAt).Milliseconds(),
 		"timeout_ms":             timeout.Milliseconds(),
 		"timed_out":              timedOut,
 		"stdin_len":              stdinLen,
@@ -285,6 +258,11 @@ func maybeWriteHookTrace(homeDir, host, event string, timeout time.Duration, sta
 		"workspace_roots":        payload.WorkspaceRoots,
 		"out_len":                len(out),
 		"has_additional_context": strings.Contains(string(out), "additional_context") || strings.Contains(string(out), "additionalContext"),
+	}
+	if timing != nil {
+		entry["active_stage"], entry["stage_us"] = timing.snapshot()
+		entry["receipt_deferred"] = timing.deferred.Load()
+		entry["response_ready"] = timing.confirmed.Load()
 	}
 	if stats != nil && stats.Strategy != "" {
 		entry["recall"] = stats
@@ -304,92 +282,88 @@ func maybeWriteHookTrace(homeDir, host, event string, timeout time.Duration, sta
 	_, _ = f.Write(append(line, '\n'))
 }
 
-func shouldCapturePrompt(ctx context.Context, cfg config.CollectorConfig, sessionID, prompt string) bool {
-	if cfg.Mode == "wake" {
-		return false
-	}
-	clean, ok := collector.PrepareForConsolidation("user", prompt)
-	if !ok || sessionID == "" {
-		return ok
-	}
-	scheduled := collector.LoadScheduledPrompts(ctx, cfg.CodegDBPath, sessionID)
-	return !scheduled.Matches(sessionID, "user", clean)
-}
-
-func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, event, fallbackCWD string, payload IncomingPayload, stats *recallStats) ([]byte, error) {
-	cwd := payload.ResolveCWDForHost(host, fallbackCWD)
-	proj := project.Resolve(cwd)
-
-	switch event {
-	case EventPrompt:
-		if cfg.Sync.AutoTrigger && llm.NewClient(homeDir, cfg).Ready() == nil {
-			_ = syncer.TouchActivity(homeDir)
+func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, event, fallbackCWD string, payload IncomingPayload, stats *recallStats, timing *hookTiming) ([]byte, error) {
+	timing.mark(stageResolve)
+	// Only Cursor can have undelivered cards to discard at turn end.
+	if event == EventStop {
+		if host == HostCursor {
+			if st, err := store.OpenForHook(homeDir, config.StateDBPath(homeDir)); err == nil {
+				defer st.Close()
+				_ = st.ClearPendingDelivery(payload.ResolveSessionID(), payload.ResolveGenerationID())
+			}
 		}
+		return failOpenOutput(host, event), nil
+	}
+
+	cwd := payload.ResolveCWDForHost(host, fallbackCWD)
+	switch event {
+	case EventSessionStart:
+		return formatOutput(host, event, buildSessionStartContext(homeDir, cfg, project.Resolve(cwd)))
+	case EventPrompt:
 		promptText := redact.StripInjected(payload.ResolvePrompt())
+		// Composer predictions run as separate sessions. Ignore them before
+		// opening SQLite, recording delivery, or starting a Jev request.
+		if host == HostCodex && hostprompt.AppGenerated(promptText) {
+			return failOpenOutput(host, event), nil
+		}
 		sessionID := payload.ResolveSessionID()
 		generationID := payload.ResolveGenerationID()
 
-		shouldCaptureAtSubmit := shouldCapturePrompt(ctx, cfg.Collector, sessionID, promptText) && !project.IsEphemeralPath(proj.Root)
 		canRecall := cfg.Injection.Enabled && cfg.Injection.PromptRecall && !shouldSkipPromptRecall(promptText)
 		if host == HostCursor && (sessionID == "" || generationID == "") {
 			// Cursor deferred delivery is strictly scoped to (conversation_id, generation_id); skip dynamic staging if missing.
 			canRecall = false
 		}
-		if !shouldCaptureAtSubmit && !canRecall {
+		if !canRecall {
 			return failOpenOutput(host, event), nil
 		}
 
-		st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+		timing.mark(stageAdmission)
+		st, err := store.OpenForPromptObserved(ctx, homeDir, config.StateDBPath(homeDir), func() {
+			timing.mark(stageOpen)
+		})
 		if err != nil {
-			return failOpenOutput(host, event), nil
+			return failOpenOutput(host, event), fmt.Errorf("prompt database unavailable")
 		}
-		defer st.Close()
+		defer func() { timing.mark(stageClose); st.Close() }()
+		timing.mark(stageDedup)
 
-		// Deduplicate per session + turn/prompt so multi-step loops or retries only process once per user turn.
-		isNewPrompt := true
-		if sessionID != "" && strings.TrimSpace(promptText) != "" {
-			promptHash := computePromptHash(generationID, promptText)
-			if isNew, markErr := st.CheckAndMarkPrompt(sessionID, promptHash); markErr == nil {
-				isNewPrompt = isNew
-			}
+		turn, err := st.BeginPrompt(ctx, sessionID, computePromptHash(generationID, promptText))
+		if err != nil || turn == nil {
+			return failOpenOutput(host, event), err
 		}
-
-		// Capture every new substantive user prompt at submit time when hook collector is active
-		// so mid-turn interjections are never lost before Stop fires.
-		if shouldCaptureAtSubmit && isNewPrompt {
-			_ = st.EnqueueCapture(store.QueuedEvent{
-				Host:        host,
-				SessionID:   sessionID,
-				ProjectKey:  proj.Key,
-				ProjectName: proj.Name,
-				ProjectRoot: proj.Root,
-				Role:        "user",
-				Text:        promptText,
-			})
+		defer turn.Close()
+		ack := func(ids []string) {
+			_ = turn.Complete(ctx, ids)
+			timing.deferred.Store(turn.Deferred())
 		}
 
-		if !canRecall || !isNewPrompt {
-			return failOpenOutput(host, event), nil
+		// An acknowledged retry needs neither a workspace walk nor a repo
+		// probe. PullRepoIntoStore resolves the notes path even in local mode.
+		timing.mark(stageProject)
+		proj := project.Resolve(cwd)
+		if err := ctx.Err(); err != nil {
+			return failOpenOutput(host, event), err
 		}
+		timing.mark(stageRepo)
+		repo, _ := st.PullRepoIntoStore(proj)
 
-		if store.IsRepoSynced(proj) {
-			_, _ = st.PullRepoIntoStore(proj)
-		}
-
-		alreadyInjected := st.GetInjectedFactIDs(sessionID)
+		timing.mark(stageState)
+		alreadyInjected := turn.Injected
 		if host == HostCursor {
+			alreadyInjected = maps.Clone(turn.Injected)
 			// Exclude facts already staged for this (sessionID, generationID) so follow-up prompts
 			// in the same generation bring in distinct cards without prematurely marking them injected.
 			for id := range st.GetStagedFactIDs(sessionID, generationID) {
 				alreadyInjected[id] = true
 			}
 		}
+		timing.mark(stageStatic)
 		var hubRec store.ProjectRecord
 		hubLight := false
 		if cfg.Injection.HubLightHeader {
 			hubRec, hubLight = lookupHub(st, proj)
 		}
-		projNotesPath, _ := store.ResolveProjectNotesPath(homeDir, proj)
 		staticCache := ""
 		if gMD, _ := store.ReadMarkdown(store.GlobalProfilePath(homeDir)); gMD != "" {
 			staticCache += gMD + "\n"
@@ -397,24 +371,28 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		if hubLight {
 			// The hub's own notes were never injected under the light header; dedup only against mounted sub-project notes.
 			staticCache += mountedStaticCache(homeDir, st, alreadyInjected)
-		} else if pMD, _ := store.ReadMarkdown(projNotesPath); pMD != "" {
+		} else if pMD, _ := store.ReadMarkdown(repo.NotesPath); pMD != "" {
 			staticCache += pMD
 		}
 
+		timing.mark(stageRecall)
 		engine := recall.NewEngine(homeDir, cfg, st)
 		res, err := engine.Recall(ctx, proj.Key, promptText, cfg.Injection.RecallLimit, alreadyInjected, staticCache, "")
 		if tr := res.Trace; tr != nil {
 			*stats = recallStats{Strategy: tr.Strategy, Mode: res.ModeUsed, ElapsedMS: tr.ElapsedMS, RouteMS: tr.RouteElapsedMS, SharedRoutePass: tr.SharedRoutePass, Passes: tr.Passes, Selected: len(res.Facts)}
 		}
-		if err != nil {
+		if err != nil || ctx.Err() != nil {
 			return failOpenOutput(host, event), nil
 		}
+		timing.mark(stageFormat)
 		var mount hubMount
 		hasMount := false
 		if hubLight {
 			mount, hasMount = selectHubMount(homeDir, hubRec, res, alreadyInjected)
 		}
 		if len(res.Facts) == 0 && len(res.ReferenceHints) == 0 && !hasMount {
+			timing.mark(stageDeliver)
+			ack(nil)
 			return failOpenOutput(host, event), nil
 		}
 
@@ -477,14 +455,31 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		}
 		contextText := wrapContext(header, body)
 
+		timing.mark(stageDeliver)
 		// Cursor beforeSubmitPrompt cannot attach additional_context; stage cards for atomic first-tool delivery without marking injected yet.
 		if host == HostCursor {
-			_ = st.StagePendingDelivery(sessionID, generationID, HostCursor, proj.Key, newlyInjectedIDs, contextText, pendingDeliveryTTL)
+			if ctx.Err() == nil && st.StagePendingDelivery(sessionID, generationID, HostCursor, proj.Key, newlyInjectedIDs, contextText, pendingDeliveryTTL) == nil {
+				ack(nil)
+			}
 			return failOpenOutput(host, event), nil
 		}
 
-		_ = st.RecordInjectedFactIDs(sessionID, newlyInjectedIDs)
-		return formatOutput(host, event, contextText)
+		out, err := formatOutput(host, event, contextText)
+		if err != nil {
+			return failOpenOutput(host, event), err
+		}
+		sent := turn.Publish(ctx, newlyInjectedIDs, func(confirm func() bool) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			timing.deferred.Store(true)
+			return timing.publish(ctx, out, confirm)
+		})
+		timing.deferred.Store(turn.Deferred())
+		if !sent {
+			return failOpenOutput(host, event), fmt.Errorf("prompt delivery unavailable")
+		}
+		return out, nil
 
 	case EventToolResult:
 		if !cfg.Injection.Enabled {
@@ -501,12 +496,13 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		if sessionID == "" {
 			return failOpenOutput(host, event), nil
 		}
-		st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+		st, err := store.OpenForHook(homeDir, config.StateDBPath(homeDir))
 		if err != nil {
 			return failOpenOutput(host, event), nil
 		}
 		defer st.Close()
 
+		proj := project.Resolve(cwd)
 		var parts []string
 		// Cursor's sessionStart hook is fire-and-forget and its additional_context is not injected into
 		// model turns in current Cursor builds; atomically deliver the static header once on the first
@@ -531,107 +527,6 @@ func executeInner(ctx context.Context, homeDir string, cfg config.Config, host, 
 		}
 		return formatOutput(host, event, strings.Join(parts, "\n\n"))
 
-	case EventStop:
-		var st *store.Store
-		openStore := func() *store.Store {
-			if st != nil {
-				return st
-			}
-			if opened, err := store.Open(homeDir, config.StateDBPath(homeDir)); err == nil {
-				st = opened
-			}
-			return st
-		}
-		defer func() {
-			if st != nil {
-				_ = st.Close()
-			}
-		}()
-
-		// 0) Clear any undelivered staged cards for Cursor when the turn stops (without marking them injected).
-		if host == HostCursor {
-			if s := openStore(); s != nil {
-				_ = s.ClearPendingDelivery(payload.ResolveSessionID(), payload.ResolveGenerationID())
-			}
-		}
-
-		// 1) Fallback local enqueue on Stop for hosts/invocations where EventPrompt did not run,
-		// deduplicated against EventPrompt via CheckAndMarkPrompt so a turn is never captured twice.
-		if cfg.Collector.Mode != "wake" && host != HostCursor && host != HostFactory {
-			promptText := redact.StripInjected(payload.ResolvePrompt())
-			sessionID := payload.ResolveSessionID()
-			if shouldCapturePrompt(ctx, cfg.Collector, sessionID, promptText) {
-				if s := openStore(); s != nil {
-					shouldEnqueue := true
-					if sessionID != "" {
-						promptHash := computePromptHash(payload.ResolveGenerationID(), promptText)
-						if isNew, markErr := s.CheckAndMarkPrompt(sessionID, promptHash); markErr == nil {
-							shouldEnqueue = isNew
-						}
-					}
-					if shouldEnqueue {
-						_ = s.EnqueueCapture(store.QueuedEvent{
-							Host:        host,
-							SessionID:   sessionID,
-							ProjectKey:  proj.Key,
-							ProjectName: proj.Name,
-							ProjectRoot: proj.Root,
-							Role:        "user",
-							Text:        promptText,
-						})
-					}
-				}
-			}
-		}
-
-		// 2) Fast zero-cost short-circuit when auto-trigger is off or no consolidation LLM is configured.
-		if !cfg.Sync.AutoTrigger {
-			return []byte("{}"), nil
-		}
-		if err := llm.NewClient(homeDir, cfg).Ready(); err != nil {
-			// No model / no API key configured -> silently skip without spawning any background process.
-			return []byte("{}"), nil
-		}
-
-		// Always refresh activity marker so an already-running idle-debounce worker pushes back its idle timer.
-		_ = syncer.TouchActivity(homeDir)
-
-		if syncer.IsLocked(homeDir) {
-			return []byte("{}"), nil
-		}
-
-		if openStore() == nil {
-			return []byte("{}"), nil
-		}
-
-		// For hook-only mode (no Wake), verify queue already reached the configured threshold before spawning.
-		// When Wake is active, Wake may lag a few seconds flushing the latest turn, so spawn the idle-debounce
-		// worker and let it evaluate mature messages after idle_grace_seconds.
-		wake := collector.NewWakeAdapter(cfg.Collector)
-		useWake := cfg.Collector.Mode == "wake" || (cfg.Collector.Mode == "auto" && wake.Available())
-		if !useWake {
-			pending, err := st.PendingCaptureCount()
-			next, jobErr := st.NextSyncJob(cfg.Collector.Mode)
-			if err != nil || jobErr != nil || (pending < int64(cfg.Sync.MinNewMessages) && next < 0) {
-				return []byte("{}"), nil
-			}
-		}
-
-		if ctx.Err() != nil {
-			return []byte("{}"), nil
-		}
-
-		// Atomically claim the short anti-race window so rapid parallel Stop hooks cannot spawn duplicate workers
-		// before sync.lock is created.
-		now := time.Now().Unix()
-		claimed, claimErr := st.TryClaimSpawnWindow(LastSpawnWatermarkKey, now, spawnGuardSeconds)
-		if claimErr != nil || !claimed {
-			return []byte("{}"), nil
-		}
-		if exe, err := os.Executable(); err == nil && exe != "" {
-			_ = BackgroundIdleSpawner(exe)
-		}
-		return []byte("{}"), nil
 	default:
 		return []byte("{}"), nil
 	}
@@ -646,166 +541,23 @@ func computePromptHash(generationID, promptText string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func withinWindow(st *store.Store, key string, now int64, windowSec int) bool {
-	if windowSec <= 0 {
-		return false
-	}
-	lastStr, err := st.GetWatermark(key)
-	if err != nil || lastStr == "" {
-		return false
-	}
-	lastTs, err := strconv.ParseInt(lastStr, 10, 64)
-	if err != nil {
-		return false
-	}
-	return now-lastTs < int64(windowSec)
-}
-
-// runBoundedCatchup checks for mature unconsolidated backlog on SessionStart after static header output is built,
-// ensuring catch-up never delays or breaks SessionStart injection while guaranteeing that once a child process spawn
-// (CreateProcessW on Windows) has started, the parent waits for cmd.Start() to finish before exiting so no suspended
-// zombie child process can ever be leaked.
-func runBoundedCatchup(homeDir string, cfg config.Config, budget time.Duration) {
-	runCatchupWithStore(homeDir, cfg, budget, nil)
-}
-
-// Takes ownership of the header's open store. A slow check may still be
-// unwinding after the deadline, so only its worker may close the connection.
-func runCatchupWithStore(homeDir string, cfg config.Config, budget time.Duration, st *store.Store) {
-	if !cfg.Sync.AutoTrigger || syncer.IsLocked(homeDir) || llm.NewClient(homeDir, cfg).Ready() != nil {
-		_ = st.Close()
-		return
-	}
-	var state atomic.Int32
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if st == nil {
-			maybeSpawnCatchupSync(homeDir, cfg, &state)
-			return
-		}
-		defer st.Close()
-		checkCatchupStore(homeDir, cfg, &state, st)
-	}()
-	if budget <= 0 {
-		<-done
-		return
-	}
-	timer := time.NewTimer(budget)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return
-	case <-timer.C:
-		if state.CompareAndSwap(catchupStateChecking, catchupStateTimedOut) {
-			// Cancelled cleanly before spawn started; safe to return immediately.
-			return
-		}
-		// Goroutine already transitioned into catchupStateSpawning: wait for cmd.Start() to complete
-		// so Windows ExitProcess never aborts CreateProcessW before NtResumeThread.
-		finishTimer := time.NewTimer(catchupSpawnFinishCap)
-		defer finishTimer.Stop()
-		select {
-		case <-done:
-		case <-finishTimer.C:
-		}
-	}
-}
-
-func maybeSpawnCatchupSync(homeDir string, cfg config.Config, state *atomic.Int32) {
-	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
-	if err != nil {
-		return
-	}
-	defer st.Close()
-
-	checkCatchupStore(homeDir, cfg, state, st)
-}
-
-func checkCatchupStore(homeDir string, cfg config.Config, state *atomic.Int32, st *store.Store) {
-	now := time.Now().Unix()
-	if withinWindow(st, LastSpawnWatermarkKey, now, spawnGuardSeconds) {
-		return
-	}
-	if withinWindow(st, LastSyncWatermarkKey, now, cfg.Sync.CooldownSeconds) {
-		return
-	}
-	if withinWindow(st, syncer.LastSyncErrorAtKey, now, cfg.Sync.CooldownSeconds) {
-		return
-	}
-
-	minRequired := int64(cfg.Sync.MinNewMessages)
-	if minRequired < 1 {
-		minRequired = 1
-	}
-
-	var maturePending int64
-	if next, err := st.NextSyncJob(cfg.Collector.Mode); err == nil && next >= 0 {
-		maturePending = minRequired
-	}
-	// Check local hook capture_queue first (sub-millisecond on tiny state.db) so we avoid opening a large wake.db
-	// whenever hook captures already meet the threshold.
-	if cfg.Collector.Mode == "hook" || cfg.Collector.Mode == "auto" {
-		if n, err := st.PendingMatureCaptureCount(cfg.Sync.IdleGraceSeconds); err == nil {
-			maturePending += n
-		}
-	}
-	if maturePending < minRequired {
-		if state != nil && state.Load() == catchupStateTimedOut {
-			return
-		}
-		wake := collector.NewWakeAdapter(cfg.Collector)
-		if cfg.Collector.Mode == "wake" || (cfg.Collector.Mode == "auto" && wake.Available()) {
-			cur, _ := st.GetWatermark(collector.WakeSourceName)
-			if n, err := wake.CountMatureSince(cur, cfg.Sync.IdleGraceSeconds); err == nil {
-				maturePending += n
-			}
-		}
-	}
-	if maturePending < minRequired {
-		return
-	}
-	if syncer.IsLocked(homeDir) {
-		return
-	}
-
-	// Commit to spawning only if the check budget has not expired; once CAS succeeds, runBoundedCatchup waits for done.
-	if state != nil && !state.CompareAndSwap(catchupStateChecking, catchupStateSpawning) {
-		return
-	}
-
-	claimed, claimErr := st.TryClaimSpawnWindow(LastSpawnWatermarkKey, time.Now().Unix(), spawnGuardSeconds)
-	if claimErr != nil || !claimed {
-		return
-	}
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		_ = BackgroundSpawner(exe)
-	}
-}
-
 func wrapContext(header, body string) string {
 	return redact.InjectOpenTag + "\n" + header + "\n" + body + "\n" + redact.InjectCloseTag
 }
 
 func buildSessionStartContext(homeDir string, cfg config.Config, proj project.Identity) string {
-	header, st := prepareSessionStart(homeDir, cfg, proj)
-	_ = st.Close()
-	return header
-}
-
-func prepareSessionStart(homeDir string, cfg config.Config, proj project.Identity) (string, *store.Store) {
 	projNotesPath, mode := store.ResolveProjectNotesPath(homeDir, proj)
 	needIndex := mode == "repo" || cfg.Limits.ProjectIndexMaxLines > 0
 	var st *store.Store
 	if needIndex || cfg.Injection.HubLightHeader {
-		st, _ = store.Open(homeDir, config.StateDBPath(homeDir))
+		st, _ = store.OpenForHook(homeDir, config.StateDBPath(homeDir))
+		defer st.Close()
 	}
-	globalMD, _ := store.ReadMarkdown(store.GlobalProfilePath(homeDir))
-	globalMD = uniqueNoteBullets(globalMD)
+	globalMD, _ := store.ReadOpeningProfile(homeDir)
 	// role=hub roots get a light header; sub-project notes are mounted on demand at prompt time.
 	if cfg.Injection.HubLightHeader {
 		if hub, ok := lookupHub(st, proj); ok {
-			return buildHubLightContext(globalMD, mode, hub), st
+			return buildHubLightContext(globalMD, mode, hub)
 		}
 	}
 
@@ -820,7 +572,7 @@ func prepareSessionStart(homeDir string, cfg config.Config, proj project.Identit
 		indexSection = st.BuildBootIndexSection(proj, projectMD, cfg.Limits.ProjectIndexMaxLines, cfg.Limits.ProjectIndexMaxBytes, time.Now().Unix())
 	}
 
-	projectMD = uniqueNoteBullets(projectMD)
+	projectMD = store.UniqueNoteBullets(projectMD)
 	// Static header only: read bounded global profile + project notes (+ bounded index slot after notes).
 	var sections []string
 	if globalMD != "" {
@@ -830,7 +582,7 @@ func prepareSessionStart(homeDir string, cfg config.Config, proj project.Identit
 		sections = append(sections, fmt.Sprintf("[Project Notes: %s]\n%s", proj.Name, projectMD))
 	}
 	if len(sections) == 0 {
-		return "", st
+		return ""
 	}
 	// The index slot only extends an existing header; it never creates one on its own.
 	if indexSection != "" {
@@ -840,7 +592,7 @@ func prepareSessionStart(homeDir string, cfg config.Config, proj project.Identit
 	if indexSection != "" {
 		digestInput += "\n" + indexSection
 	}
-	return assembleStaticHeader(mode, sections, digestInput), st
+	return assembleStaticHeader(mode, sections, digestInput)
 }
 
 // assembleStaticHeader wraps SessionStart sections with the shared precedence/anti-reread header and digest footer.
@@ -874,7 +626,7 @@ var (
 	shortChoiceReplyRe      = regexp.MustCompile(`^(?:(?:好的|可以|行|ok|okay|嗯))?(?:(?:按|选|照)(?:第?[1-9一二三四五](?:种|个|条|项)|方案[1-9a-d一二三四五]|(?:你|您)的?(?:建议|方案|思路|说的)|这(?:个|套)?(?:方案|建议)?)|就这么|直接)(?:直接)?(?:动手|开始)?(?:改|做|来|办|干|执行|实施|推进|落地)?(?:吧|就行|就好|即可)?$`)
 )
 
-// lowSignalShortPrompts captures high-frequency conversational acks/continuations (observed in real Wake logs)
+// lowSignalShortPrompts captures high-frequency conversational acks/continuations
 // that never benefit from long-term memory recall and should exit in <0.1ms to save latency and cache writes.
 var lowSignalShortPrompts = map[string]bool{
 	"继续": true, "继续吧": true, "继续执行": true, "接着做": true, "往下走": true,

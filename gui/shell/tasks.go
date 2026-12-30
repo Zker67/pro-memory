@@ -36,18 +36,41 @@ func taskLook(m *model.Model) taskState {
 		return taskState{"Power", "服务已关闭", theme.Warning, 0}
 	}
 	ss := m.SyncStatus.Get()
-	queued := ss.PendingJobs + ss.PendingCaptures
+	if ss.LoadError != "" {
+		return taskState{"TriangleAlert", ss.LoadError, theme.Danger, 0}
+	}
 	switch {
 	case m.SyncBusy.Get() != "" || ss.Running:
 		return taskState{spin, "正在整理", theme.Info, ss.PendingJobs}
+	case ss.ReviewJobs > 0:
+		return taskState{"TriangleAlert", fmt.Sprintf("%d 个批次待核对", ss.ReviewJobs), theme.Warning, ss.PausedJobs}
 	case ss.PausedJobs > 0:
 		return taskState{"TriangleAlert", fmt.Sprintf("%d 个批次挂起", ss.PausedJobs), theme.Warning, ss.PausedJobs}
 	case ss.LastError != "" && ss.LastErrorAt.After(ss.LastSyncAt):
 		return taskState{"OctagonX", "上次整理失败", theme.Danger, 0}
-	case queued > 0:
-		return taskState{"CircleDashed", fmt.Sprintf("%d 条待整理", queued), theme.InkSoft, queued}
+	case ss.PendingCaptures > 0 && ss.PendingJobs > 0:
+		return taskState{"CircleDashed", fmt.Sprintf("%d 条消息 · %d 个批次", ss.PendingCaptures, ss.PendingJobs), theme.InkSoft, 0}
+	case ss.PendingJobs > 0:
+		return taskState{"CircleDashed", fmt.Sprintf("%d 个批次待整理", ss.PendingJobs), theme.InkSoft, ss.PendingJobs}
+	case ss.PendingCaptures > 0:
+		return taskState{"CircleDashed", fmt.Sprintf("%d 条消息待整理", ss.PendingCaptures), theme.InkSoft, ss.PendingCaptures}
 	}
-	return taskState{"CircleDashed", "记忆已同步", theme.InkFaint, 0}
+	cfg := m.Config.Get()
+	if cfg.Collector.Mode == "off" {
+		return taskState{"CircleDashed", "会话采集已关闭", theme.InkFaint, 0}
+	}
+	if len(cfg.Collector.ActiveRoots()) == 0 {
+		return taskState{"CircleDashed", "尚未启用会话来源", theme.InkFaint, 0}
+	}
+	for _, src := range ss.Sources {
+		if src.State == "partial" || src.State == "unavailable" {
+			return taskState{"TriangleAlert", "会话来源有异常", theme.Warning, 0}
+		}
+	}
+	if len(cfg.Collector.ExtractRoots()) == 0 {
+		return taskState{"CircleDashed", "仅采集会话，未启用提炼", theme.InkFaint, 0}
+	}
+	return taskState{"CircleDashed", "暂无待整理消息", theme.InkFaint, 0}
 }
 
 // tasks is the background task indicator: what the consolidation is doing, and a panel with its
@@ -84,7 +107,13 @@ func tasks(m *model.Model) {
 			s.TextColor(func() s.Color { return look.Get().tone }), s.Radius(theme.RadiusMD), s.Hover(s.Background(theme.Hover)),
 			s.When(open.Get, s.Background(theme.Pressed))).
 		Tooltip(func() string { return look.Get().text }).OnClick(func() { open.Set(!open.Peek()) }).Children(func() {
-		ui.Dynamic(func() { stateIcon(look.Get(), 15) })
+		ui.Dynamic(func() {
+			status := look.Get()
+			if status.icon == "CircleDashed" {
+				status.icon = "Activity"
+			}
+			stateIcon(status, 16)
+		})
 		ui.Show(func() bool { return look.Get().count > 0 }, func() {
 			ui.Text(func() string { return fmt.Sprint(look.Get().count) }).Style(s.Font(theme.Mono), s.FontSize(theme.TextSM), kit.NoWrap)
 		})
@@ -111,7 +140,7 @@ func tasks(m *model.Model) {
 				ui.Text(func() string {
 					st := m.ServiceStatus.Get()
 					if !st.Enabled {
-						return "已暂停全部宿主注入与后台整理"
+						return "已暂停 Hook、会话采集与后台整理"
 					}
 					if st.BackgroundRunning {
 						phase := "正在整理"
@@ -121,9 +150,9 @@ func tasks(m *model.Model) {
 						return fmt.Sprintf("后台进程 PID %d · %s", st.BackgroundPID, phase)
 					}
 					if n := len(m.Config.Get().Hosts.Disabled); n > 0 {
-						return fmt.Sprintf("已单独停用 %d 个宿主", n)
+						return fmt.Sprintf("已停用 %d 个宿主的 Hook", n)
 					}
-					return "全部已装宿主正常工作"
+					return "未单独停用宿主 Hook"
 				}).Style(kit.Meta, kit.OneLine)
 			})
 			ui.Dynamic(func() {
@@ -138,12 +167,33 @@ func tasks(m *model.Model) {
 			line := func(label string, v func() int64) {
 				ui.Row().Style(kit.Spread).Children(func() {
 					ui.Text(label).Style(kit.Small)
-					ui.Text(func() string { return fmt.Sprint(v()) }).Style(s.Font(theme.Mono), s.FontSize(theme.TextSM), s.TextColor(theme.Ink))
+					ui.Text(func() string {
+						if m.SyncStatus.Get().LoadError != "" {
+							return "—"
+						}
+						return fmt.Sprint(v())
+					}).Style(s.Font(theme.Mono), s.FontSize(theme.TextSM), s.TextColor(theme.Ink))
 				})
 			}
-			line("待整理捕获", func() int64 { return m.SyncStatus.Get().PendingCaptures })
+			ui.Show(func() bool { return m.SyncStatus.Get().LoadError != "" }, func() {
+				kit.Button("重新读取状态", m.Reload, kit.ButtonOptions{Small: true})
+			})
+			line("待整理消息", func() int64 { return m.SyncStatus.Get().PendingCaptures })
 			line("待处理批次", func() int64 { return m.SyncStatus.Get().PendingJobs })
 			line("挂起批次", func() int64 { return m.SyncStatus.Get().PausedJobs })
+			ui.Show(func() bool {
+				for _, src := range m.SyncStatus.Get().Sources {
+					if src.State == "partial" || src.State == "unavailable" {
+						return true
+					}
+				}
+				return false
+			}, func() {
+				kit.Button("检查异常来源", func() { open.Set(false); m.OpenSourceSettings("") }, kit.ButtonOptions{Small: true, Icon: "TriangleAlert"})
+			})
+			ui.Show(func() bool { return m.SyncStatus.Get().ReviewJobs > 0 }, func() {
+				line("其中待核对（跳过重试）", func() int64 { return m.SyncStatus.Get().ReviewJobs })
+			})
 			ui.Show(func() bool { return m.SyncStatus.Get().LastError != "" }, func() {
 				ui.Text(func() string {
 					ss := m.SyncStatus.Get()
@@ -159,13 +209,7 @@ func tasks(m *model.Model) {
 		})
 		ui.Row().Style(kit.Line, s.Gap(6), s.Padding(10, 14), s.BorderWidth(1, 0, 0, 0), s.BorderColor(theme.Line)).Children(func() {
 			run := func(retry bool) {
-				m.StartSync(c, retry, func(_ string, err error) {
-					if err != nil {
-						kit.Fail(c, "整理没有完成", fmt.Errorf("%s", model.HumanError(err)))
-						return
-					}
-					kit.Done(c, "整理完成")
-				})
+				m.StartSync(c, retry)
 			}
 			kit.Button(func() string {
 				if m.SyncBusy.Get() != "" {
@@ -173,9 +217,9 @@ func tasks(m *model.Model) {
 				}
 				return "立即整理"
 			}, func() { run(false) }, kit.ButtonOptions{Variant: kit.Primary, Icon: "Play", Small: true}).
-				Disabled(func() bool { return m.SyncBusy.Get() != "" })
+				Disabled(func() bool { return m.SyncBlocked() })
 			kit.Button("恢复挂起", func() { run(true) }, kit.ButtonOptions{Small: true, Icon: "RotateCcw"}).
-				Disabled(func() bool { return m.SyncBusy.Get() != "" || m.SyncStatus.Get().PausedJobs == 0 })
+				Disabled(func() bool { return m.SyncBlocked() || m.SyncStatus.Get().RetryableJobs() == 0 })
 			ui.Show(func() bool { return m.SyncBusy.Get() != "" }, func() {
 				kit.Button("取消", func() {
 					if m.SyncCancel != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 func TestMergeRelevantFactsDeduplicatesAndIncludesOlderFacts(t *testing.T) {
@@ -78,7 +79,7 @@ func TestHubConsolidationRoutingAllowListAndReferenceProtection(t *testing.T) {
 	}
 	defer st.Close()
 
-	hubDir := t.TempDir()
+	hubDir := testutil.TempProject(t)
 	hubID := project.Resolve(hubDir)
 	childDir := filepath.Join(hubDir, "billing-api")
 	_ = os.MkdirAll(filepath.Join(childDir, ".git"), 0o755)
@@ -544,7 +545,7 @@ func TestHubRoutingDoesNotBlindOverwriteExistingChildNotes(t *testing.T) {
 	defer st.Close()
 
 	ws := t.TempDir()
-	hubDir := filepath.Join(ws, "hub")
+	hubDir := testutil.ProjectDir(t, filepath.Join(ws, "hub"))
 	childDir := filepath.Join(hubDir, "svc-child")
 	_ = os.MkdirAll(filepath.Join(childDir, ".git"), 0o755)
 	hubID := project.Resolve(hubDir)
@@ -595,4 +596,3 @@ func TestHubRoutingDoesNotBlindOverwriteExistingChildNotes(t *testing.T) {
 		t.Fatalf("expected existing child facts preserved alongside new fact, got:\n%s", notes)
 	}
 }
-

@@ -1,6 +1,7 @@
 package memories
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Zker67/pro-memory/gui/kit"
@@ -13,9 +14,18 @@ func View(m *model.Model) {
 	p.notes = newNotes(m)
 	p.forgetDialog()
 	p.addDialog()
+	// Keep the editor, selection and scroll position mounted behind the other memory views.
 	nav, list := m.Panes().Panes(pageKey)
-	kit.Workbench{Label: "记忆", Nav: p.nav, List: p.listPane, Detail: p.detail,
-		NavWidth: nav, ListWidth: list, Fullscreen: p.fullscreen, NavDrawer: p.drawer}.View()
+	ui.Column().Style(kit.Fill, s.Width(s.Fill)).Hidden(p.sharedOpen.Get).Children(func() {
+		kit.Workbench{Label: "记忆", Nav: p.nav, List: p.listPane, Detail: p.detail,
+			NavWidth: nav, ListWidth: list, Fullscreen: p.fullscreen, NavDrawer: p.drawer}.View()
+	})
+	ui.Show(p.sharedOpen.Get, func() { p.panel.view() })
+	ui.Watch(m.Page.Get, func(page, _ model.Page) {
+		if page != model.PageMemories {
+			p.sharedOpen.Set(false)
+		}
+	})
 
 	ui.Watch(p.chip.Get, func(c, _ string) { p.applyChip(c) })
 	ui.Watch(p.q, func(q, prev listQuery) {
@@ -85,6 +95,10 @@ func (p *page) shortcuts() {
 		}
 	})
 	ui.Shortcut(0, ui.KeyEscape, func() {
+		if p.sharedOpen.Peek() && m.Page.Peek() == model.PageMemories {
+			p.panel.back()
+			return
+		}
 		if !free() {
 			return
 		}

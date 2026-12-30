@@ -315,7 +315,7 @@ func TestDropPausedBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	msgs := `[{"source":"wake","cursor_id":77,"project":{"key":"beta","name":"beta"},"role":"user","text":"用 sk-abcdefghijklmnopqrstuvwx 部署   预发环境"}]`
+	msgs := `[{"source":"wake","agent_id":"codex","cursor_id":77,"project":{"key":"beta","name":"beta"},"role":"user","text":"用 sk-abcdefghijklmnopqrstuvwx 部署   预发环境"}]`
 	if _, err := db.Exec(`INSERT INTO sync_jobs(source, messages, failures, retry_at) VALUES ('wake', ?, 1, -1)`, msgs); err != nil {
 		t.Fatal(err)
 	}
@@ -324,6 +324,16 @@ func TestDropPausedBatch(t *testing.T) {
 	f.Model.Navigate(model.Target{Page: model.PageOrganize, View: "jobs"})
 	waitFor(t, tt, "批次 #1 · 1 条消息")
 	clickOK(t, tt, "批次 #1 · 1 条消息")
+	waitFor(t, tt, "来源已停用、撤权或归属不明，内容已隐藏")
+	for _, text := range tt.Texts() {
+		if strings.Contains(text, "预发环境") || strings.Contains(text, "游标 77") {
+			t.Fatalf("unverified batch exposed details: %q", text)
+		}
+	}
+	if _, err := f.Svc.SetConfig("collector.root.codex", filepath.Join(f.Root, "codex")); err != nil {
+		t.Fatal(err)
+	}
+	f.Model.Reload()
 	waitFor(t, tt, "来源 wake · 游标 77")
 	for _, text := range tt.Texts() {
 		if strings.Contains(text, "sk-abcdefghijklmnop") {

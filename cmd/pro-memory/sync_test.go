@@ -17,9 +17,9 @@ import (
 
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/doctor"
-	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
 	"github.com/Zker67/pro-memory/internal/syncer"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 func syncFixture(t *testing.T, handler http.HandlerFunc, names ...string) (string, config.Config, *store.Store) {
@@ -28,7 +28,9 @@ func syncFixture(t *testing.T, handler http.HandlerFunc, names ...string) (strin
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	cfg := config.Default()
-	cfg.Collector.Mode = "hook"
+	cfg.Collector.Mode = "native"
+	cfg.Collector.History = true
+	cfg.Collector.Roots = map[string]string{"codex": t.TempDir(), "claude": t.TempDir()}
 	cfg.LLM.Provider = "openai"
 	cfg.LLM.Model = "fake"
 	cfg.LLM.BaseURL = server.URL
@@ -37,32 +39,46 @@ func syncFixture(t *testing.T, handler http.HandlerFunc, names ...string) (strin
 	cfg.Sync.IdleGraceSeconds = 0
 	cfg.Sync.CooldownSeconds = 0
 	cfg.Sync.MinNewMessages = 1
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
 	st, err := store.Open(home, config.StateDBPath(home))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
 	for _, name := range names {
-		err := st.EnqueueCapture(store.QueuedEvent{
-			ProjectKey: name, ProjectName: name, ProjectRoot: filepath.Join(home, name),
-			SessionID: name, Host: "test", Text: "Remember the deployment process for fixture-" + name + " and verify each release.",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		queueNativeMessage(t, home, cfg, "codex", name, name, "user",
+			"Remember the deployment process for fixture-"+name+" and verify each release.")
 	}
 	return home, cfg, st
+}
+
+func queueNativeMessage(t *testing.T, home string, cfg config.Config, host, projectName, session, role, text string) {
+	t.Helper()
+	dir := testutil.ProjectDir(t, filepath.Join(home, projectName))
+	db, err := sql.Open("sqlite", config.StateDBPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`INSERT INTO native_messages(uid,host,root,session,ts,cwd,role,body,status)
+		VALUES(lower(hex(randomblob(16))),?,?,?,?,?,?,?,'pending')`,
+		host, cfg.Collector.Roots[host], session, time.Now().Unix(), dir, role, text)
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func respondOK(w http.ResponseWriter) {
 	fmt.Fprint(w, `{"choices":[{"message":{"content":"{}"}}]}`)
 }
 
-func TestMixedSourcesSurviveServiceOutage(t *testing.T) {
+func TestNativeClientsSurviveServiceOutage(t *testing.T) {
 	var calls atomic.Int32
 	home, cfg, st := syncFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		if !strings.Contains(string(raw), "wake-only message") || !strings.Contains(string(raw), "hook-only message") {
+		if !strings.Contains(string(raw), "codex-only message") || !strings.Contains(string(raw), "claude-only message") {
 			t.Error("lost source data")
 		}
 		if calls.Add(1) == 1 {
@@ -71,34 +87,17 @@ func TestMixedSourcesSurviveServiceOutage(t *testing.T) {
 		}
 		respondOK(w)
 	})
-	cfg.Collector.Mode = "auto"
-	cfg.Collector.WakeDBPath = filepath.Join(home, "wake.db")
-	db, err := sql.Open("sqlite", cfg.Collector.WakeDBPath)
-	if err != nil {
-		t.Fatal(err)
+	queueNativeMessage(t, home, cfg, "codex", "demo", "one", "user", "Keep this codex-only message for the migration.")
+	queueNativeMessage(t, home, cfg, "claude", "demo", "two", "user", "Keep this claude-only message for the migration.")
+	checkQueue(t, st, 2, 0, 0)
+	for range 2 {
+		if err := cmdSync(home, cfg, []string{"--background"}); err != nil {
+			t.Fatal(err)
+		}
+		checkQueue(t, st, 0, 0, 0)
 	}
-	defer db.Close()
-	_, err = db.Exec(`CREATE TABLE sessions(key TEXT,agent_id TEXT,project_path TEXT);
- CREATE TABLE messages(id INTEGER PRIMARY KEY,session_key TEXT,role TEXT,text TEXT,ts INTEGER)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proj := project.Resolve(filepath.Join(home, "demo"))
-	if _, err := db.Exec("INSERT INTO sessions VALUES ('one','test',?)", proj.Root); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec("INSERT INTO messages VALUES (42,'one','user','Keep this wake-only message for the migration.',?)", time.Now().Unix()); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.EnqueueCapture(store.QueuedEvent{ProjectRoot: proj.Root, SessionID: "two", Text: "Keep this hook-only message for the migration."}); err != nil {
-		t.Fatal(err)
-	}
-	if err := cmdSync(home, cfg, []string{"--background"}); err != nil {
-		t.Fatal(err)
-	}
-	checkQueue(t, st, 0, 0, 0)
-	if cursor, err := st.GetWatermark("wake"); err != nil || cursor != "42" || calls.Load() != 2 {
-		t.Fatalf("cursor=%q err=%v calls=%d", cursor, err, calls.Load())
+	if calls.Load() != 2 {
+		t.Fatalf("expected one failed call and one successful retry, got %d calls", calls.Load())
 	}
 }
 
@@ -160,13 +159,7 @@ func TestPolicySplitResumesOnlyUnfinishedChildren(t *testing.T) {
 		respondOK(w)
 	})
 	for _, marker := range []string{"first", "second", "reject-fixture", "fourth", "fifth"} {
-		err := st.EnqueueCapture(store.QueuedEvent{
-			ProjectKey: "demo", ProjectName: "demo", ProjectRoot: filepath.Join(home, "demo"),
-			SessionID: marker, Host: "test", Text: "Remember this fixture message: " + marker,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		queueNativeMessage(t, home, cfg, "codex", "demo", marker, "user", "Remember this fixture message: "+marker)
 	}
 	if err := cmdSync(home, cfg, []string{"--dry-run"}); err != nil || calls.Load() != 1 {
 		t.Fatalf("preview calls=%d err=%v", calls.Load(), err)
@@ -219,12 +212,7 @@ func TestSyncSplitsOnlySizeBoundInputs(t *testing.T) {
 				respondOK(w)
 			})
 			for _, id := range []string{"first", "second"} {
-				if err := st.EnqueueCapture(store.QueuedEvent{
-					ProjectKey: "demo", ProjectName: "demo", ProjectRoot: filepath.Join(home, "demo"),
-					SessionID: id, Host: "test", Text: "Remember this complete message size-fixture-" + id,
-				}); err != nil {
-					t.Fatal(err)
-				}
+				queueNativeMessage(t, home, cfg, "codex", "demo", id, "user", "Remember this complete message size-fixture-"+id)
 			}
 			out, err := captureStdout(t, func() error { return cmdSync(home, cfg, nil) })
 			if failure == "quota" {
@@ -310,13 +298,8 @@ func TestListAndDropPausedJobs(t *testing.T) {
 		}
 		respondOK(w)
 	})
-	err := st.EnqueueCapture(store.QueuedEvent{
-		ProjectKey: "demo", ProjectName: "demo", ProjectRoot: filepath.Join(home, "demo"),
-		SessionID: "s1", Host: "test", Text: "Remember reject-fixture with token sk-abcdefghijklmnopqrstuvwx for the deploy.",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	queueNativeMessage(t, home, cfg, "codex", "demo", "s1", "user",
+		"Remember reject-fixture with token sk-abcdefghijklmnopqrstuvwx for the deploy.")
 	out, err := captureStdout(t, func() error { return cmdSync(home, cfg, []string{"--list-paused"}) })
 	if err != nil || !strings.Contains(out, "No paused sync jobs.") {
 		t.Fatalf("empty list: %q %v", out, err)

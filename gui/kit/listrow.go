@@ -76,9 +76,9 @@ func FilterBar(query *ui.Signal[string], placeholder string, active func() bool,
 	var input *ui.TextInputElement
 	bar := ui.Row().Style(filterBar).Children(func() {
 		// SearchField draws its own magnifier in its left padding.
-		input = ui.SearchField(query).Placeholder(placeholder)
+		input = SearchField(query).Placeholder(placeholder)
 		input.Label(placeholder)
-		input.Style(Fill, s.Height(s.Fill), s.Background(s.Transparent), s.BorderWidth(0), s.Padding(0, 26, 0, 30), s.MarginLeft(6),
+		input.Style(Fill, s.Height(s.Fill), s.Background(s.Transparent), s.BorderWidth(0), s.PaddingLeft(30), s.MarginLeft(6),
 			s.FontSize(theme.TextMD))
 		input.OnTextKey(func(k ui.TextKey) bool {
 			// Escape empties the field; on an empty field it goes on, to whatever closes next.
@@ -143,13 +143,27 @@ func FilterPills(any func() bool, fn func()) ui.Element {
 		Hidden(func() bool { return !any() }).Children(fn)
 }
 
+var pillStyle = s.Of(Line, s.Gap(4), s.Height(22), s.Padding(0, 4, 0, 8), s.Background(theme.Selected), s.Radius(999),
+	s.FontSize(theme.TextSM))
+
 // FilterPill is one filter on, with the button that takes it off.
 func FilterPill(label string, remove func()) ui.Element {
-	return ui.Row().Style(Line, s.Gap(4), s.Height(22), s.Padding(0, 4, 0, 8), s.Background(theme.Selected), s.Radius(999),
-		s.FontSize(theme.TextSM)).Children(func() {
+	return ui.Row().Style(pillStyle).Children(func() {
 		ui.Text(label).Style(NoWrap)
 		ui.ButtonBase().Label("移除 "+label).FocusRing(false).Style(s.Width(16), s.Height(16), s.Justify(s.Center), s.Align(s.Center), s.Cursor(s.CursorPointer),
 			s.TextColor(theme.InkMuted), s.Hover(s.TextColor(theme.Ink))).OnClick(remove).Children(func() { Icon("X", 11) })
+	})
+}
+
+// FilterPillButton makes the entire label, icon and close mark one target.
+func FilterPillButton(label string, lead, remove func()) ui.Element {
+	return ui.ButtonBase().Label("移除 "+label).Style(pillStyle, s.PaddingRight(7), s.MaxWidth(s.Percent(100)),
+		s.Cursor(s.CursorPointer), s.Hover(s.Background(theme.Hover))).OnClick(remove).Children(func() {
+		if lead != nil {
+			lead()
+		}
+		ui.Text(label).Style(OneLine, s.MinWidth(0))
+		Icon("X", 11).Style(s.NoShrink(true), s.TextColor(theme.InkMuted))
 	})
 }
 

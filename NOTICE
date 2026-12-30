@@ -60,3 +60,12 @@ Kioku's NOTICE file contains the following attribution notice:
   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
+
+----
+
+The Apache License is included in licenses/Apache-2.0.txt.
+Lucide interface icons and Feather attribution are covered in licenses/Lucide.txt.
+
+The desktop client marks in gui/icons/clients are derived from the Wake
+brand assets, Lobe Icons and the Factory application icon. See the embedded
+gui/icons/clients/NOTICE.txt for sources, credits and license terms.

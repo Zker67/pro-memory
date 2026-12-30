@@ -19,6 +19,7 @@
 | 单一信息源规则 | `docs/architecture/source-of-truth.md` | 其他文档只链接 |
 | 运行、配置、部署 | `docs/operations.md` | README 只保留最短启动说明 |
 | API、接口、schema、事件合同 | `docs/api.md` 或对应专题文档 | README 和计划只做入口 |
+| 统一检索与依据追溯、开场全局档案、原生来源发现、读写与采纳、建议与纠错 | [共享记忆](../shared-memory.md) | API 索引和 Skill 只保留入口、按需操作和示例 |
 | 分阶段方案、设计草案、执行记录、验收状态 | `plans/README.md` 和 `plans/` 具体文件 | 完成后的稳定事实同步回 `docs/` |
 | 外部文档、标准、教程、资料链接 | `references/external-docs/` | 当前项目事实应沉淀到 `docs/` |
 | 外部代码库、参考实现、对比分析 | `references/external-repos/` | 采纳后的当前实现事实写入 `docs/` 或代码 |

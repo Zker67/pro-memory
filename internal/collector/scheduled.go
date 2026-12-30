@@ -8,14 +8,16 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 // ScheduledPrompts links native session IDs to static Codeg launch prompts.
 // Store only fingerprints, never copy task definitions into memory records.
 type ScheduledPrompts map[string][sha256.Size]byte
 
-// LoadScheduledPrompts limits hook lookups to one session. A sync batch also
-// checks sessions whose external ID was linked after the submit hook ran.
+// LoadScheduledPrompts checks one session or all scheduled sessions when
+// sessionID is empty. A launch can be linked after a job was staged.
 // Missing metadata or an unavailable database must never suppress user input.
 func LoadScheduledPrompts(ctx context.Context, path, sessionID string) ScheduledPrompts {
 	if !filepath.IsAbs(path) {
@@ -75,11 +77,7 @@ func LoadScheduledPrompts(ctx context.Context, path, sessionID string) Scheduled
 	return prompts
 }
 
-func (p ScheduledPrompts) MatchesWake(sessionKey, agentID, role, clean string) bool {
-	return p.Matches(strings.TrimPrefix(sessionKey, agentID+":"), role, clean)
-}
-
-// Matches expects the same prepared text used by both collectors.
+// Matches expects text cleaned by PrepareForConsolidation.
 func (p ScheduledPrompts) Matches(sessionID, role, clean string) bool {
 	if len(p) == 0 || !strings.EqualFold(role, "user") {
 		return false

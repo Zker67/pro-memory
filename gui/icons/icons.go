@@ -1,4 +1,4 @@
-// Package icons holds the Lucide icons (ISC license, https://lucide.dev) the app shows, by their
+// Package icons holds client logos and the Lucide icons (ISC license, https://lucide.dev) the app shows, by their
 // Lucide names. lucide.txt keeps one icon per line: its name, a tab, and the elements inside <svg>.
 package icons
 

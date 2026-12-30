@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,10 +14,10 @@ import (
 func TestMergeConsecutiveUserPreservesShortInterjections(t *testing.T) {
 	p1 := project.Identity{Key: "demo-11111111", Name: "demo", Root: "/tmp/demo"}
 	raw := []Message{
-		{Source: WakeSourceName, CursorID: 1, SessionKey: "s1", AgentID: "claude", Project: p1, Role: "assistant", Text: "Checking migration script..."},
-		{Source: WakeSourceName, CursorID: 2, SessionKey: "s1", AgentID: "claude", Project: p1, Role: "user", Text: "别删表"},
-		{Source: WakeSourceName, CursorID: 3, SessionKey: "s1", AgentID: "claude", Project: p1, Role: "user", Text: "改用软删除"},
-		{Source: WakeSourceName, CursorID: 4, SessionKey: "s1", AgentID: "claude", Project: p1, Role: "assistant", Text: "Understood, switched to soft delete."},
+		{Source: "native", CursorID: 1, SessionKey: "s1", AgentID: "claude", Project: p1, Role: "assistant", Text: "Checking migration script..."},
+		{Source: "native", CursorID: 2, SessionKey: "s1", AgentID: "claude", Project: p1, Role: "user", Text: "别删表"},
+		{Source: "native", CursorID: 3, SessionKey: "s1", AgentID: "claude", Project: p1, Role: "user", Text: "改用软删除"},
+		{Source: "native", CursorID: 4, SessionKey: "s1", AgentID: "claude", Project: p1, Role: "assistant", Text: "Understood, switched to soft delete."},
 	}
 
 	got := NormalizeMessages(raw, true)
@@ -45,25 +46,6 @@ func TestIsolatedShortFragmentStillDroppedAndAssistantCollapses(t *testing.T) {
 	}
 }
 
-func TestDeduplicateCrossSourceSkipsWakeCoveredHookQueueUsers(t *testing.T) {
-	p1 := project.Identity{Key: "demo-11111111", Name: "demo", Root: "/tmp/demo"}
-	msgs := []Message{
-		{Source: WakeSourceName, SessionKey: "s1", Project: p1, Role: "user", Text: "别删表\n改用软删除"},
-		{Source: WakeSourceName, SessionKey: "s1", Project: p1, Role: "assistant", Text: "已改成软删除实现"},
-		{Source: HookQueueSourceName, SessionKey: "s1", Project: p1, Role: "user", Text: "别删表"},
-		{Source: HookQueueSourceName, SessionKey: "s1", Project: p1, Role: "user", Text: "改用软删除"},
-		{Source: HookQueueSourceName, SessionKey: "s1", Project: p1, Role: "user", Text: "这条只在 hook-queue 存在的新要求"},
-	}
-
-	got := DeduplicateCrossSource(msgs)
-	if len(got) != 3 {
-		t.Fatalf("expected 3 messages after cross-source dedup, got %d: %+v", len(got), got)
-	}
-	if got[2].Text != "这条只在 hook-queue 存在的新要求" {
-		t.Fatalf("expected unique hook-queue message preserved, got %+v", got[2])
-	}
-}
-
 func TestExtractModifiedFilesFromTranscriptAcrossAgents(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now().UTC()
@@ -74,6 +56,8 @@ func TestExtractModifiedFilesFromTranscriptAcrossAgents(t *testing.T) {
 	lines := []string{
 		// Old edit before minTS -> must be ignored
 		`{"created_at":"` + oldTS + `","type":"PLANNER_RESPONSE","tool_calls":[{"name":"edit_file","arguments":{"Path":"C:\\Vibe_Coding\\Zker67\\old-repo\\stale.go"}}]}`,
+		fmt.Sprintf(`{"ts":%d,"tool_name":"edit_file","input":{"Path":"old-ms.go"}}`, now.Add(-time.Hour).UnixMilli()),
+		fmt.Sprintf(`{"ts":%d,"tool_name":"edit_file","input":{"Path":"old-sec.go"}}`, now.Add(-time.Hour).Unix()),
 		// Read-only tool -> must be ignored
 		`{"created_at":"` + curTS + `","type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","arguments":{"Path":"C:\\Vibe_Coding\\Zker67\\ref-only\\doc.md"}}]}`,
 		// Antigravity edit_file -> must be captured

@@ -14,6 +14,7 @@ import (
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 func TestCodexHomeOverride(t *testing.T) {
@@ -82,6 +83,9 @@ trusted_hash = "sha256:fad606a45fa0df14f14eae83d4a0a07c2477af88d54af78f919861ddc
 	cfgPath := filepath.Join(filepath.Dir(path), "config.toml")
 	for _, tc := range []struct{ name, toml, want string }{
 		{"default feature", trust, ""},
+		{"unrelated config with local date and quoted key", "created=2026-12-29\n[profiles.'one.two']\nargs=['quiet']\n" + trust, ""},
+		{"wrong feature type", "[features]\nhooks='not-a-boolean'\n" + trust, "cannot parse"},
+		{"duplicate trust flag", "[features]\nhooks=false\nhooks=true\n" + trust, "cannot parse"},
 		{"explicitly enabled", "[features]\nhooks=true\n" + trust, ""},
 		{"disabled feature", "[features]\nhooks = false # intentional\n" + trust, "features.hooks=false"},
 		{"disabled handler", strings.Replace(trust, "enabled = true", "enabled = false", 1), "SessionStart disabled"},
@@ -198,10 +202,9 @@ func TestCodexInstallPreservesGroupsAndRequiresNestedHooks(t *testing.T) {
 
 // Field sets observed from both codex exec and codex-acp. Values are fixtures.
 func TestCodexHookRoundTrip(t *testing.T) {
-	home, cwd := t.TempDir(), t.TempDir()
+	home, cwd := t.TempDir(), testutil.TempProject(t)
 	cfg := config.Default()
 	cfg.Sync.AutoTrigger = false
-	cfg.Collector.Mode = "hook"
 	cfg.Injection.TimeoutMS = 1500
 	cfg.Limits.ProjectIndexMaxLines = 0
 	t.Setenv("PRO_MEMORY_HOOK_TRACE", "1")
@@ -251,8 +254,8 @@ func TestCodexHookRoundTrip(t *testing.T) {
 		}
 	}
 	activity, err := st.HookActivitySince(context.Background(), time.Now().Add(-time.Minute))
-	if err != nil || !activity.SessionIDs["session-123"] || len(activity.SessionIDs) != 1 || activity.Captures[HostCodex] != 1 {
-		t.Fatalf("expected one prompt record, no duplicate or partial capture: %+v %v", activity, err)
+	if err != nil || !activity.SessionIDs["session-123"] || len(activity.SessionIDs) != 1 || activity.Captures[HostCodex] != 0 {
+		t.Fatalf("expected one recall session without conversation capture: %+v %v", activity, err)
 	}
 	trace, err := os.ReadFile(filepath.Join(home, "hook-trace.log"))
 	if err != nil || !strings.Contains(string(trace), `"hook_event_name":"Stop"`) || strings.Contains(string(trace), "private text") || strings.Contains(string(trace), "level fixture") {

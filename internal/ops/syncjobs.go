@@ -15,6 +15,13 @@ func DropPausedSyncJob(st *store.Store, id int64, mode string) (store.SyncJobInf
 	if id <= 0 {
 		return store.SyncJobInfo{}, fmt.Errorf("invalid sync job id %d", id)
 	}
+	// A running request is already marked for review in case of a crash.
+	// Hold the same lock as dispatch until deletion and audit are complete.
+	lock, err := syncer.AcquireLock(st.HomeDir())
+	if err != nil {
+		return store.SyncJobInfo{}, err
+	}
+	defer lock.Release()
 	job, err := st.DropPausedSyncJob(id)
 	if err != nil {
 		return job, err

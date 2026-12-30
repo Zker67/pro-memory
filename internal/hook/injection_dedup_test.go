@@ -97,7 +97,7 @@ func TestNoteCoveragePreservesMeaning(t *testing.T) {
 		repeated + "\nextra context",
 		"```md\n" + repeated + "\n```",
 	} {
-		if uniqueNoteBullets(md) != md {
+		if store.UniqueNoteBullets(md) != md {
 			t.Errorf("changed structured Markdown: %q", md)
 		}
 	}

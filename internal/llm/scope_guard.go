@@ -105,7 +105,7 @@ func newScopeGuard(c *Consolidator, proj project.Identity, msgs []collector.Mess
 			continue
 		}
 		hasPermission := g.permissions.observe(text)
-		if containsPhrase(text, "```", "[redacted]", "<instructions", "示例", "举例", "例如", "原文如下", "quoted text", "example:", "[assistant", "[user]", "\n>") {
+		if containsPhrase(text, "```", "[redacted]", "<instructions", "示例", "举例", "例如", "原文如下", "外部规则", "规则文件", "系统提示", "agents.md", "claude.md", "skill.md", "quoted text", "example:", "[assistant", "[user]", "\n>") {
 			continue
 		}
 		limited := limitedContext(text)
@@ -135,7 +135,7 @@ func oneOffSchedule(s string) bool {
 }
 
 func universal(s string) bool {
-	return containsPhrase(s, "所有项目", "全部项目", "各个项目", "任何项目", "跨项目", "所有仓库", "任何仓库", "全局偏好", "全局默认", "全局规则", "所有会话", "每个会话", "所有任务", "所有回复", "一律用", "我一直", "我只用", "任何时候", "all projects", "every project", "across projects", "all repositories", "all conversations", "global preference", "always reply", "always respond", "always use") ||
+	return containsPhrase(s, "所有项目", "全部项目", "每个项目", "各个项目", "任何项目", "跨项目", "所有仓库", "任何仓库", "全局偏好", "全局默认", "全局规则", "所有会话", "每个会话", "所有任务", "所有回复", "一律用", "我一直", "我只用", "任何时候", "all projects", "every project", "across projects", "all repositories", "all conversations", "global preference", "always reply", "always respond", "always use") ||
 		(collaborationPreference(s) && containsPhrase(s, "默认", "一律", "始终", "以后都", "一直", "无论", "by default", "always"))
 }
 
@@ -161,6 +161,9 @@ func (g *scopeGuard) classify(p *FactProposal) bool {
 		q = p.Content
 	}
 	verified := g.userLines[q]
+	if verified {
+		p.citation = q
+	}
 	global := normalizeScope(p.Scope, g.proj.Key) == store.ScopeGlobal
 	pref := normalizeCategory(p.Category) == "preference"
 	rule := pref || normalizeCategory(p.Category) == "workflow"
@@ -228,6 +231,11 @@ func (g *scopeGuard) filter(out *ConsolidationOutput, sum *ApplySummary, source 
 			if !hit && original == store.ScopeGlobal && (final != original || content != p.Content) {
 				_, hit = g.c.store.FindMatchingTombstone(store.ScopeGlobal, "", content, g.c.cfg.Sync.TombstoneDays)
 			}
+			if !hit && final == store.ScopeProject && (original == store.ScopeGlobal || universal(p.Content)) {
+				// The guard may have recovered a literal quote different
+				// from the model's paraphrase before narrowing the scope.
+				_, hit = g.c.store.FindMatchingTombstone(store.ScopeGlobal, "", p.Content, g.c.cfg.Sync.TombstoneDays)
+			}
 			if hit {
 				sum.BlockedTombstones++
 				return false
@@ -270,11 +278,16 @@ func (g *scopeGuard) filter(out *ConsolidationOutput, sum *ApplySummary, source 
 			if !accept(&p) {
 				continue
 			}
+			if old.Scope == store.ScopeGlobal && normalizeScope(p.Scope, g.proj.Key) != store.ScopeGlobal && !withdrawsGlobal(q) {
+				// A narrower proposal alone does not revoke the global fact.
+				sum.BlockedScope++
+				continue
+			}
 			sameOwner := old.Scope == normalizeScope(p.Scope, g.proj.Key) && (old.Scope == store.ScopeGlobal || old.ProjectKey == g.proj.Key && p.TargetProjectKey == "" || old.ProjectKey == p.TargetProjectKey)
 			if sameOwner && strings.EqualFold(old.Content, p.Content) {
 				continue
 			}
-			s.Scope, s.Replacement = p.Scope, p.Content
+			s.Scope, s.Replacement, s.citation = p.Scope, p.Content, p.citation
 		}
 		if old.Scope == store.ScopeGlobal {
 			changed = true
@@ -283,6 +296,25 @@ func (g *scopeGuard) filter(out *ConsolidationOutput, sum *ApplySummary, source 
 		seen[s.OldID] = true
 	}
 	out.Supersede = supers
+	// The same batch may quote both the obsolete rule and its correction.
+	// Never recreate a global withdrawn by this very response.
+	if len(supers) > 0 {
+		removed := make(map[string]bool)
+		for _, s := range supers {
+			if old := g.shown[s.OldID]; old.Scope == store.ScopeGlobal {
+				removed[store.NormalizeContentHash(old.Content)] = true
+			}
+		}
+		kept := out.AddFacts[:0]
+		for _, p := range out.AddFacts {
+			if normalizeScope(p.Scope, g.proj.Key) == store.ScopeGlobal && removed[store.NormalizeContentHash(p.Content)] {
+				sum.BlockedScope++
+				continue
+			}
+			kept = append(kept, p)
+		}
+		out.AddFacts = kept
+	}
 	if changed || sum.BlockedScope > 0 || sum.BlockedTombstones > 0 {
 		out.ProjectNotesMD = ""
 		out.RoutedProjectNotesMD = nil
@@ -293,9 +325,27 @@ func (g *scopeGuard) filter(out *ConsolidationOutput, sum *ApplySummary, source 
 	g.filterPermissionMetadata(out)
 }
 
+func withdrawsGlobal(q string) bool {
+	return containsPhrase(q, "撤销全局", "撤销原全局", "不是全局", "并非全局", "不是所有项目", "全局规则有误", "never global", "not a global", "revoke the global")
+}
+
 func (g *scopeGuard) correctsOld(old store.Fact, q string) bool {
 	if !g.userLines[q] || !explicitCorrection(q) || !sameTopic(old.Content, q) {
 		return false
+	}
+	if old.Scope == store.ScopeGlobal {
+		// "You got it wrong for this project" is compatible with keeping
+		// the default everywhere else. The same is true of a single line
+		// selected out of a longer message qualified by its first line.
+		if containsPhrase(q, "保留全局", "不改全局", "不改变全局", "全局不变", "不影响全局", "例外", "特例", "keep the global", "global default stays", "exception") {
+			return false
+		}
+		if limitedContext(q) && !containsPhrase(q, "原全局", "撤销全局", "之前", "记错", "原规则", "旧规则", "原来的", "previous", "revoke the global") {
+			return false
+		}
+		if g.qualified[q] || limitedContext(q) || permissionOf(q).temporary {
+			return withdrawsGlobal(q)
+		}
 	}
 	if (limitedContext(q) || permissionOf(q).temporary) && !containsPhrase(q, "撤销原", "撤销全局", "记错", "不是全局", "不是所有", "删除这条", "不再适用", "never global", "not a global") {
 		return false
@@ -313,6 +363,9 @@ func (g *scopeGuard) previewProfile(current string, out ConsolidationOutput) str
 	for _, s := range out.Supersede {
 		if old := g.shown[s.OldID]; old.Scope == store.ScopeGlobal {
 			retired = append(retired, old)
+			if store.WithoutGlobalProfileFacts(current, []store.Fact{old}) == current {
+				continue
+			}
 		}
 		add(s.Scope, s.Category, s.Replacement)
 	}

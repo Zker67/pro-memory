@@ -8,18 +8,14 @@ import (
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 func TestProjectsSetHubRealmCascadesToExistingChildren(t *testing.T) {
 	home := t.TempDir()
-	hubRoot := filepath.Join(home, "Zker67")
-	childRoot := filepath.Join(hubRoot, "notes-app")
-	ownRoot := filepath.Join(hubRoot, "work-tool")
-	for _, d := range []string{childRoot, ownRoot} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	hubRoot := testutil.ProjectDir(t, filepath.Join(home, "Zker67"))
+	childRoot := testutil.ProjectDir(t, filepath.Join(hubRoot, "notes-app"))
+	ownRoot := testutil.ProjectDir(t, filepath.Join(hubRoot, "work-tool"))
 	st, err := store.Open(home, config.StateDBPath(home))
 	if err != nil {
 		t.Fatal(err)

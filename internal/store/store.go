@@ -30,7 +30,7 @@ const (
 	StatusSuperseded = "superseded"
 	StatusDeleted    = "deleted"
 
-	currentSchemaVersion = 8
+	currentSchemaVersion = 12
 
 	CategoryPlanned = "planned"
 	SourceManual    = "manual"
@@ -100,6 +100,7 @@ type Stats struct {
 	PendingQueue    int64             `json:"pending_queue"`
 	PendingSyncJobs int64             `json:"pending_sync_jobs"`
 	PausedSyncJobs  int64             `json:"paused_sync_jobs"`
+	ReviewSyncJobs  int64             `json:"review_sync_jobs"`
 	ExpiredPlanned  int64             `json:"expired_planned"`
 	RecallInjected  int64             `json:"recall_injected"`
 	RecallUsed      int64             `json:"recall_used"`
@@ -107,21 +108,91 @@ type Stats struct {
 }
 
 type Store struct {
-	db      *sql.DB
-	homeDir string
+	db           *sql.DB
+	homeDir      string
+	promptQueued bool
 }
 
 func Open(homeDir, dbPath string) (*Store, error) {
+	return openStore(homeDir, dbPath, openNormal)
+}
+
+type openMode uint8
+
+const (
+	openNormal openMode = iota
+	openHook
+	openPrompt
+)
+
+// OpenForHook keeps the compatible v8 recall path available until a regular
+// application open has backed up and upgraded the database.
+func OpenForHook(homeDir, dbPath string) (*Store, error) {
+	return openStore(homeDir, dbPath, openHook)
+}
+
+// A prompt normally has 150 ms for the entire invocation. Bound its
+// single write independently from background jobs and Cursor tool claims.
+func OpenForPrompt(homeDir, dbPath string) (*Store, error) {
+	return OpenForPromptContext(context.Background(), homeDir, dbPath)
+}
+
+// Limit only concurrent connection initialization, never recall or a model call.
+// Waiting for a slot is part of the original request deadline.
+func OpenForPromptContext(ctx context.Context, homeDir, dbPath string) (*Store, error) {
+	return OpenForPromptObserved(ctx, homeDir, dbPath, nil)
+}
+
+// OpenForPromptObserved marks the end of admission waiting separately from
+// SQLite initialization. The observer runs while holding a slot and must not block.
+func OpenForPromptObserved(ctx context.Context, homeDir, dbPath string, admitted func()) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	release, queued, err := promptOpenSlot(ctx, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if release != nil {
+		defer release()
+	}
+	if admitted != nil {
+		admitted()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Even when the directory exists, MkdirAll probes it on each invocation
+	// while other prompt processes are waiting for a Windows open slot.
+	s, err := openStoreInDir(homeDir, dbPath, openPrompt)
+	if err != nil && ctx.Err() == nil {
+		var coded interface{ Code() int }
+		if errors.As(err, &coded) && coded.Code()&255 == 14 { // SQLITE_CANTOPEN, including a missing parent
+			s, err = openStore(homeDir, dbPath, openPrompt)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.promptQueued = queued
+	return s, nil
+}
+
+func openStore(homeDir, dbPath string, mode openMode) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create store dir: %w", err)
 	}
+	return openStoreInDir(homeDir, dbPath, mode)
+}
+
+func openStoreInDir(homeDir, dbPath string, mode openMode) (*Store, error) {
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, homeDir: homeDir}
-	if err := s.initSchema(); err != nil {
+	if err := s.initSchema(mode); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -148,22 +219,145 @@ func (s *Store) HomeDir() string {
 	return s.homeDir
 }
 
-func (s *Store) initSchema() error {
-	// Always set busy_timeout for concurrent hook/sync processes (e.g., parallel Cursor tool hooks).
-	if _, err := s.db.Exec(`PRAGMA busy_timeout = 300;`); err != nil {
+func (s *Store) initSchema(mode openMode) error {
+	hook := mode != openNormal
+	// Bound contention from the very first schema read. A prompt must not
+	// inherit the longer wait used by sync jobs and Cursor tool claims.
+	pragmas := "PRAGMA busy_timeout=300"
+	if mode == openPrompt {
+		pragmas = "PRAGMA busy_timeout=35; PRAGMA wal_autocheckpoint=0"
+	}
+	if _, err := s.db.Exec(pragmas); err != nil {
 		return fmt.Errorf("set busy_timeout: %w", err)
 	}
 	// Fast path: skip all DDL statements when schema is already at currentSchemaVersion.
 	var ver int
-	if err := s.db.QueryRow(`PRAGMA user_version;`).Scan(&ver); err == nil && ver >= currentSchemaVersion {
+	if err := s.db.QueryRow(`PRAGMA user_version;`).Scan(&ver); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	if ver >= currentSchemaVersion || (hook && ver >= 8) {
+		// SQLite's synchronous setting is connection-local. Keep the same WAL
+		// policy as the schema initialization path for ephemeral prompt state.
+		if mode == openPrompt {
+			_, err := s.db.Exec("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=4")
+			return err
+		}
+		if hook {
+			_, err := s.db.Exec("PRAGMA synchronous = NORMAL")
+			return err
+		}
 		// A newer binary already migrated this database: its additions are additive, so this one runs
 		// as is and never stamps the version back down.
 		return nil
 	}
+	if ver >= 9 {
+		// Only normal openers migrating a preview may need to wait for a
+		// large origin rebuild. Restore the usual budget before returning.
+		if _, err := s.db.Exec("PRAGMA busy_timeout=30000"); err != nil {
+			return err
+		}
+		defer s.db.Exec(pragmas)
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		// Another process may have migrated the preview after our fast-path
+		// read. Reserve the writer before choosing any non-idempotent DDL.
+		if _, err := tx.Exec("UPDATE native_messages SET status=status WHERE 0"); err != nil {
+			return err
+		}
+		if err := tx.QueryRow("PRAGMA user_version").Scan(&ver); err != nil {
+			return err
+		}
+		switch ver {
+		case 11:
+			return finishHistoryMigration(tx)
+		case 10:
+			// The v10 preview already owns its messages. Add only presentation
+			// state and its sparse index without invalidating delivery receipts.
+			if _, err = tx.Exec(`ALTER TABLE native_origins ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;`); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(nativeSchema); err != nil {
+				return err
+			}
+			return finishHistoryMigration(tx)
+		case 9:
+			// Upgrade the first native preview without resetting its collection
+			// boundary or forgetting ownership of already consolidated messages.
+			var haveSource bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_messages') WHERE name='body_source')`).Scan(&haveSource); err != nil {
+				return err
+			}
+			if !haveSource {
+				if _, err := tx.Exec(`ALTER TABLE native_messages ADD COLUMN body_source TEXT NOT NULL DEFAULT ''`); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec("ALTER TABLE native_origins RENAME TO native_origins_v9"); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(nativeSchema); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO native_origins(file_key,message_row)
+			SELECT o.file_key,m.id FROM native_origins_v9 o JOIN native_messages m ON m.uid=o.uid;
+			UPDATE native_messages SET body_source=(SELECT min(file_key) FROM native_origins WHERE message_row=native_messages.id HAVING count(*)=1)
+			 WHERE body_source='' AND (SELECT count(*) FROM native_origins WHERE message_row=native_messages.id)=1;
+			DROP TABLE native_origins_v9`); err != nil {
+				return err
+			}
+			return finishHistoryMigration(tx)
+		default:
+			if ver >= currentSchemaVersion {
+				return nil
+			}
+			return fmt.Errorf("schema changed during native migration to version %d", ver)
+		}
+	}
+	legacy, err := s.needsNativeUpgrade(ver)
+	if err != nil {
+		return err
+	}
+	if legacy && ver == 0 {
+		// Another opener can commit the complete schema between reading the
+		// version and looking for legacy tables. Reclassify that database.
+		var now int
+		if err := s.db.QueryRow("PRAGMA user_version").Scan(&now); err != nil {
+			return err
+		}
+		if now != ver {
+			return s.initSchema(mode)
+		}
+	}
+	if legacy {
+		if hook {
+			return errors.New("upgrade required before recall")
+		}
+		unlock, err := s.lockNativeUpgrade()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		var current int
+		if err := s.db.QueryRow("PRAGMA user_version").Scan(&current); err != nil {
+			return err
+		}
+		if current >= currentSchemaVersion {
+			return nil
+		}
+		if current != ver {
+			return fmt.Errorf("schema changed during legacy migration from %d to %d", ver, current)
+		}
+		if err := s.BackupBeforeNative(); err != nil {
+			return fmt.Errorf("backup before native migration: %w", err)
+		}
+	}
 
 	stmts := []string{
-		`PRAGMA journal_mode = WAL;`,
-		`PRAGMA synchronous = NORMAL;`,
+		nativeSchema,
+		historySchema,
 		`CREATE TABLE IF NOT EXISTS projects (
 			project_key TEXT PRIMARY KEY,
 			name        TEXT NOT NULL,
@@ -278,6 +472,21 @@ func (s *Store) initSchema() error {
 			until        INTEGER NOT NULL DEFAULT 0
 		);`,
 	}
+	if err := s.configureJournal(mode); err != nil {
+		return fmt.Errorf("configure store: %w", err)
+	}
+	const tombstones = `CREATE INDEX IF NOT EXISTS idx_facts_tombstone ON facts(scope, project_key, status, content_hash);`
+	if ver == 0 && !legacy {
+		// An empty store needs one durable commit, not one per table and
+		// trigger. A concurrent first caller may have completed it by now.
+		created, err := s.bootstrap(stmts, tombstones)
+		if err != nil || created {
+			if err == nil && mode == openPrompt {
+				_, err = s.db.Exec("PRAGMA busy_timeout=4")
+			}
+			return err
+		}
+	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("init schema: %w", err)
@@ -306,16 +515,93 @@ func (s *Store) initSchema() error {
 	// v7: per-session attribution ledger so a session consolidated in several batches is counted once.
 	_, _ = s.db.Exec(`ALTER TABLE inject_state ADD COLUMN attributed_fact_ids TEXT NOT NULL DEFAULT '';`)
 	_, _ = s.db.Exec(`ALTER TABLE inject_state ADD COLUMN used_fact_ids TEXT NOT NULL DEFAULT '';`)
-	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_facts_tombstone ON facts(scope, project_key, status, content_hash);`); err != nil {
+	if _, err := s.db.Exec(tombstones); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
 	if err := s.backfillV6(); err != nil {
 		return err
 	}
+	if legacy {
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO watermarks(source,cursor,updated_at)
+			VALUES('native_cutover',unixepoch(),unixepoch())`); err != nil {
+			return fmt.Errorf("record native cutover: %w", err)
+		}
+	}
 	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, currentSchemaVersion)); err != nil {
 		return fmt.Errorf("set user_version: %w", err)
 	}
 	return nil
+}
+
+func sqliteBusy(err error) bool {
+	var coded interface{ Code() int }
+	return errors.As(err, &coded) && (coded.Code()&255 == 5 || coded.Code()&255 == 6)
+}
+
+// Simultaneous first openers can both hold a shared lock when switching
+// to WAL. SQLite avoids a lock upgrade deadlock by skipping busy_timeout.
+// Retry only that pragma and only within the initialization budget.
+func (s *Store) configureJournal(mode openMode) error {
+	budget := 300 * time.Millisecond
+	if mode == openPrompt {
+		budget = 35 * time.Millisecond
+	}
+	end := time.Now().Add(budget)
+	for delay := time.Millisecond; ; delay = min(delay*2, 8*time.Millisecond) {
+		_, err := s.db.Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL")
+		if err == nil || !sqliteBusy(err) || time.Until(end) <= delay {
+			return err
+		}
+		time.Sleep(delay)
+	}
+}
+
+// Reserve the writer before rechecking the version. A partially initialized
+// unversioned store still needs the normal compatibility checks and backfills.
+func (s *Store) bootstrap(stmts []string, tombstones string) (bool, error) {
+	ctx := context.Background()
+	c, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer c.Close()
+	if _, err = c.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = c.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+	var version int
+	if err = c.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return false, err
+	}
+	if version >= currentSchemaVersion {
+		return true, nil
+	}
+	if version != 0 {
+		return false, errors.New("schema changed during initial open")
+	}
+	var existing bool
+	if err = c.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table')").Scan(&existing); err != nil || existing {
+		return false, err
+	}
+	for _, stmt := range stmts {
+		if _, err = c.ExecContext(ctx, stmt); err != nil {
+			return false, fmt.Errorf("initialize empty store: %w", err)
+		}
+	}
+	if _, err = c.ExecContext(ctx, tombstones); err != nil {
+		return false, err
+	}
+	if _, err = c.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", currentSchemaVersion)); err != nil {
+		return false, err
+	}
+	_, err = c.ExecContext(ctx, "COMMIT")
+	committed = err == nil
+	return committed, err
 }
 
 // backfillV6 fills content_hash for pre-v6 rows and stamps deleted_at on existing tombstones.
@@ -395,6 +681,10 @@ func (s *Store) ListProjects() ([]project.Identity, error) {
 }
 
 func (s *Store) AddFact(f Fact) (Fact, error) {
+	return s.addFact(f, nil, "")
+}
+
+func (s *Store) addFact(f Fact, batch *ExtractionBatch, quote string) (Fact, error) {
 	f.Content = strings.TrimSpace(redact.Sanitize(f.Content))
 	if f.Content == "" {
 		return Fact{}, errors.New("fact content cannot be empty")
@@ -441,12 +731,32 @@ func (s *Store) AddFact(f Fact) (Fact, error) {
 	f.UpdatedAt = now
 	hash := NormalizeContentHash(f.Content)
 
-	_, err = s.db.Exec(`
+	// A repeated mention above keeps its original provenance. Only a fresh
+	// fact may acquire the current transcript as its source.
+	exec := s.db.Exec
+	var tx *sql.Tx
+	if batch != nil && len(batch.turns) != 0 && (f.Scope == ScopeGlobal || f.ProjectKey == batch.project) {
+		tx, err = s.db.Begin()
+		if err != nil {
+			return Fact{}, err
+		}
+		defer tx.Rollback()
+		exec = tx.Exec
+	}
+	_, err = exec(`
 		INSERT INTO facts(id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at, verified_at, expires_at, content_hash)
 		VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)
 	`, f.ID, f.Scope, f.ProjectKey, f.Category, f.Content, f.Tags, f.Status, f.Source, f.Confidence, f.CreatedAt, f.UpdatedAt, f.VerifiedAt, f.ExpiresAt, hash)
 	if err != nil {
 		return Fact{}, fmt.Errorf("insert fact: %w", err)
+	}
+	if tx != nil {
+		if err := batch.link(tx, f, quote); err != nil {
+			return Fact{}, fmt.Errorf("link fact input: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return Fact{}, err
+		}
 	}
 	// An explicit manual re-add overrides any earlier deletion tombstone of the same text.
 	if f.Source == SourceManual {
@@ -711,6 +1021,8 @@ func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
+const factIDOrPrefixSQL = `(id = ? OR id LIKE ? ` + exactSearchLikeEscapeSQL + `)`
+
 // VerifyFact stamps verified_at on active facts matching idOrPrefix; planned facts are also
 // extended to now+extendDays. updated_at is bumped so the verification syncs across machines.
 func (s *Store) VerifyFact(idOrPrefix string, extendDays int) ([]Fact, error) {
@@ -727,12 +1039,11 @@ func (s *Store) VerifyFact(idOrPrefix string, extendDays int) ([]Fact, error) {
 		UPDATE facts
 		SET verified_at = ?, updated_at = ?,
 		    expires_at = CASE WHEN category = 'planned' AND ? > 0 THEN ? ELSE expires_at END
-		WHERE status = 'active' AND (id = ? OR id LIKE ?)
-	`, now, now, newExpiry, newExpiry, idOrPrefix, idOrPrefix+"%")
+		WHERE status = 'active' AND `+factIDOrPrefixSQL, now, now, newExpiry, newExpiry, idOrPrefix, EscapeLike(idOrPrefix)+"%")
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT `+factColumns+` FROM facts WHERE status = 'active' AND verified_at = ? AND (id = ? OR id LIKE ?) ORDER BY id`, now, idOrPrefix, idOrPrefix+"%")
+	rows, err := s.db.Query(`SELECT `+factColumns+` FROM facts WHERE status = 'active' AND verified_at = ? AND `+factIDOrPrefixSQL+` ORDER BY id`, now, idOrPrefix, EscapeLike(idOrPrefix)+"%")
 	if err != nil {
 		return nil, err
 	}
@@ -794,7 +1105,7 @@ func (s *Store) ForgetMatchingFacts(idOrPrefix string) ([]Fact, error) {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.Query(`SELECT `+factColumns+` FROM facts WHERE status = 'active' AND (id = ? OR id LIKE ?) ORDER BY id`, idOrPrefix, idOrPrefix+"%")
+	rows, err := tx.Query(`SELECT `+factColumns+` FROM facts WHERE status = 'active' AND `+factIDOrPrefixSQL+` ORDER BY id`, idOrPrefix, EscapeLike(idOrPrefix)+"%")
 	if err != nil {
 		return nil, err
 	}
@@ -1333,52 +1644,21 @@ func (s *Store) MarkCapturesProcessed(ids []int64) error {
 	return s.StageSyncJobs(nil, ids, 0)
 }
 
-// CheckAndMarkPrompt atomically returns true if promptHash is new for sessionID and updates the state
-// inside a BEGIN IMMEDIATE transaction so concurrent hooks for the same turn cannot pass twice.
+// CheckAndMarkPrompt uses a conditional upsert to admit just one concurrent
+// submission without holding the writer across a read and a second statement.
 func (s *Store) CheckAndMarkPrompt(sessionID, promptHash string) (bool, error) {
 	if sessionID == "" || promptHash == "" {
 		return true, nil
 	}
-	conn, err := s.db.Conn(context.Background())
+	result, err := s.db.Exec(`INSERT INTO inject_state(session_id,last_prompt_hash,injected_fact_ids,session_started,updated_at)
+ VALUES(?,?,'',0,?)
+ ON CONFLICT(session_id) DO UPDATE SET last_prompt_hash=excluded.last_prompt_hash,updated_at=excluded.updated_at
+ WHERE last_prompt_hash<>excluded.last_prompt_hash`, sessionID, promptHash, time.Now().Unix())
 	if err != nil {
 		return true, err
 	}
-	defer conn.Close()
-
-	if _, err := conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
-		return true, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
-		}
-	}()
-
-	var prev string
-	err = conn.QueryRowContext(context.Background(), `SELECT last_prompt_hash FROM inject_state WHERE session_id = ?`, sessionID).Scan(&prev)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return true, err
-	}
-	if prev == promptHash {
-		if _, cErr := conn.ExecContext(context.Background(), `COMMIT`); cErr == nil {
-			committed = true
-		}
-		return false, nil
-	}
-	now := time.Now().Unix()
-	if _, err := conn.ExecContext(context.Background(), `
-		INSERT INTO inject_state(session_id, last_prompt_hash, injected_fact_ids, session_started, updated_at)
-		VALUES (?, ?, '', 0, ?)
-		ON CONFLICT(session_id) DO UPDATE SET last_prompt_hash = excluded.last_prompt_hash, updated_at = excluded.updated_at
-	`, sessionID, promptHash, now); err != nil {
-		return true, err
-	}
-	if _, err := conn.ExecContext(context.Background(), `COMMIT`); err != nil {
-		return true, err
-	}
-	committed = true
-	return true, nil
+	n, err := result.RowsAffected()
+	return n > 0, err
 }
 
 // GetInjectedFactIDs returns the set of fact IDs already injected in this session.
@@ -1818,9 +2098,15 @@ func (s *Store) PendingMatureCaptureCount(idleGraceSec int) (int64, error) {
 	return n, err
 }
 
+func (s *Store) ActiveGlobalCount() (int64, error) {
+	var count int64
+	err := s.db.QueryRow(`SELECT count(*) FROM facts WHERE scope='global' AND status='active'`).Scan(&count)
+	return count, err
+}
+
 func (s *Store) Stats(projectKey string) (Stats, error) {
 	st := Stats{Watermarks: make(map[string]string)}
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE scope = 'global' AND status = 'active'`).Scan(&st.GlobalActive)
+	st.GlobalActive, _ = s.ActiveGlobalCount()
 	if projectKey != "" {
 		_ = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE scope = 'project' AND project_key = ? AND status = 'active'`, projectKey).Scan(&st.ProjectActive)
 	} else {
@@ -1829,9 +2115,9 @@ func (s *Store) Stats(projectKey string) (Stats, error) {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE status = 'superseded'`).Scan(&st.SupersededCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM facts WHERE status = 'deleted'`).Scan(&st.DeletedCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&st.ProjectCount)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM capture_queue WHERE processed = 0`).Scan(&st.PendingQueue)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM native_messages WHERE status='pending'`).Scan(&st.PendingQueue)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sync_jobs WHERE retry_at >= 0`).Scan(&st.PendingSyncJobs)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sync_jobs WHERE retry_at < 0`).Scan(&st.PausedSyncJobs)
+	_ = s.db.QueryRow(`SELECT COUNT(*), COUNT(CASE WHEN retry_at=? THEN 1 END) FROM sync_jobs WHERE retry_at < 0`, SyncJobNeedsReview).Scan(&st.PausedSyncJobs, &st.ReviewSyncJobs)
 	st.ExpiredPlanned, _ = s.CountExpiredPlanned(projectKey)
 	if projectKey != "" {
 		_ = s.db.QueryRow(`SELECT COALESCE(SUM(recalled_count), 0), COALESCE(SUM(used_count), 0) FROM facts WHERE status = 'active' AND (scope = 'global' OR project_key = ?)`, projectKey).Scan(&st.RecallInjected, &st.RecallUsed)

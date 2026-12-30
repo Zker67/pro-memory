@@ -16,6 +16,13 @@ import (
 // AddFact records a manual fact (global when proj.Key is empty) and refreshes the bounded notes,
 // exactly as `pro-memory add` does.
 func AddFact(st *store.Store, cfg config.Config, proj project.Identity, category, tags, content string) (store.Fact, error) {
+	category = strings.TrimSpace(category)
+	if category != "" && !store.IsFactCategory(category) {
+		return store.Fact{}, errors.New("invalid fact category")
+	}
+	if proj.Key == store.ScopeGlobal || (strings.TrimSpace(proj.Key) == "" && proj != (project.Identity{})) {
+		return store.Fact{}, errors.New("invalid project identity")
+	}
 	scope := store.ScopeGlobal
 	if proj.Key != "" {
 		scope = store.ScopeProject
@@ -39,7 +46,7 @@ func AddFact(st *store.Store, cfg config.Config, proj project.Identity, category
 	if scope == store.ScopeProject {
 		return added, st.SyncProjectMarkdownFromFacts(proj, cfg.Limits.ProjectNotesMaxLines, cfg.Limits.ProjectNotesMaxBytes)
 	}
-	_, err = store.ApplyGlobalProfileDelta(st.HomeDir(), nil, []store.Fact{added}, cfg.Limits)
+	_, err = st.RefreshGlobalProfile(nil, []store.Fact{added}, cfg.Limits)
 	return added, err
 }
 
@@ -50,18 +57,7 @@ func Forget(st *store.Store, cfg config.Config, idOrPrefix string) ([]store.Fact
 	if err != nil || len(forgotten) == 0 {
 		return forgotten, err
 	}
-	return forgotten, refreshForgotten(st, cfg, forgotten)
-}
-
-// A single prefix or batch may cover several projects and the global profile.
-// Refreshing a project's notes must not repopulate or reorder the profile.
-func refreshForgotten(st *store.Store, cfg config.Config, forgotten []store.Fact) error {
-	global, err := refreshProjectOwners(st, cfg, forgotten)
-	if global {
-		_, profileErr := store.RemoveGlobalProfileFacts(st.HomeDir(), forgotten, cfg.Limits)
-		err = errors.Join(err, profileErr)
-	}
-	return err
+	return forgotten, RefreshFactChanges(st, cfg, forgotten, nil)
 }
 
 // Verify marks matching facts as re-verified (planned facts get extendDays more) and refreshes each

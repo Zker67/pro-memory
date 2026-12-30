@@ -43,6 +43,12 @@ func Resolve(dir string) Identity {
 	if root == "" {
 		root = clean
 	}
+	return FromRoot(root)
+}
+
+// FromRoot keys an already identified workspace without probing the filesystem.
+// Use it for archived, possibly offline locations from local history.
+func FromRoot(root string) Identity {
 	root = canonicalizeWindowsDrive(filepath.Clean(root))
 	name := filepath.Base(root)
 	if name == "" || name == "." || name == string(filepath.Separator) {
@@ -131,6 +137,10 @@ func canonicalizeWindowsDrive(p string) string {
 func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
+
+// RootID compares project directories without relying on the short display
+// hash or probing a historical path on disk.
+func RootID(dir string) string { return normalizeForHash(dir) }
 
 func normalizeForHash(p string) string {
 	norm := normalizeInputPath(p)

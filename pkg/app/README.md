@@ -11,6 +11,11 @@
 | `facts_query.go` | 列表与详情：`QueryFacts`（跨作用域分页：视图 all / recall / trash、项目含 `GlobalKey`、realm、分类、标记、字面子串、白名单排序）、`NavCounts`、`EditFact`（取代式编辑，错误 `ErrTombstoned` / `ErrDuplicate` 带 ID，`ErrFactNotActive`）、`RestoreFact`、`FactLineage`、批量 `VerifyFacts` / `ForgetFacts` / `RestoreFacts`；体检忽略 `FindingFingerprint` / `RegistryFingerprint` / `DismissFinding` / `UndismissFinding` |
 | `fact.go` | `Fact(id)`：按 ID 读一条事实（任意状态） |
 | `facts_merge.go` | `MergeFacts`（选定保留哪条与合并后正文，其余标为已取代）、`SplitFact`（第一段取代原条，其余新增，归属 / 分类 / 标签不变）；实现在 `internal/ops/merge.go` |
+| `shared_find.go` | [统一检索与追溯](../../docs/shared-memory.md#统一检索与来源追溯)的请求与响应类型、客户端选择和会话引用定位 |
+| `shared.go` | `Shared(dir)` 对接[全局与原生记忆](../../docs/shared-memory.md)。空选择仅允许全局视图，选择项目后先核对 `ProjectKey()` 与登记项一致。候选发现、授权、跨项目只读、写回、恢复、采纳、证据和审核策略由 `internal/shared` 统一维护 |
+| `history.go` | `History` 和 `Transcript` 用独立连接按授权读取会话和命中位置，返回前复核授权。`SetHistoryFlags` 仅更新当前授权会话在本机的收藏和置顶 |
+| `sources.go` | `Sources`、各目录采集状态、`RescanSource` 单来源补扫、`RefreshSources` 当前或全部授权来源的进度和取消 |
+| `native_watch.go` | 工作台运行期间持续监听和补扫，按已有策略安排整理 |
 | `queues.go` | `PendingCaptures` / `SyncJobs`（只读：待整理捕获、排队与挂起批次及其脱敏首条预览与游标，整理页列出它们）、`DropPausedSyncJob`（丢弃一批挂起批次，实现在 `internal/ops/syncjobs.go`） |
 | `tidy_sync.go` | `Inspect`（零模型体检，`TidyScope.IncludeDismissed` 显示已忽略项）、`PlanTidy` / `ApplyTidy`、`SyncStatus`、`SyncLog`、`RunSync`（以子进程运行 `pro-memory sync`，不弹黑框） |
 | `projects.go` | `RealmImpact`、`UpdateProject`、`ScanProjects`、`PruneProjects`、`BootstrapProject`、`RepoEnable` / `RepoSync` / `RepoDisable` |

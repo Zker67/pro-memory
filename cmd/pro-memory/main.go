@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,16 +16,22 @@ import (
 	"github.com/Zker67/pro-memory/internal/collector"
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/doctor"
+	"github.com/Zker67/pro-memory/internal/history"
+	"github.com/Zker67/pro-memory/internal/historycli"
+	"github.com/Zker67/pro-memory/internal/historysource"
 	"github.com/Zker67/pro-memory/internal/hook"
 	"github.com/Zker67/pro-memory/internal/llm"
+	"github.com/Zker67/pro-memory/internal/native"
+	"github.com/Zker67/pro-memory/internal/nativeclaim"
 	"github.com/Zker67/pro-memory/internal/ops"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/recall"
 	"github.com/Zker67/pro-memory/internal/store"
 	"github.com/Zker67/pro-memory/internal/syncer"
+	"github.com/Zker67/pro-memory/internal/version"
 )
 
-const Version = "0.3.0"
+const Version = version.CLI
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -39,22 +46,35 @@ func run(args []string) error {
 		return nil
 	}
 
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "version", "--version":
+		fmt.Printf("pro-memory %s\n", Version)
+		return nil
+	case "history":
+		return historycli.Run(rest, os.Stdin, os.Stdout)
+	}
+
 	homeDir, err := config.HomeDir()
 	if err != nil {
 		return err
 	}
+	// Never cache startup grants for the lifetime of a stdio server.
+	switch cmd {
+	case "history-clear":
+		return cmdHistoryClear(homeDir, rest)
+	case "mcp":
+		return cmdMCP(homeDir, rest)
+	case "memory":
+		return cmdMemory(homeDir, rest)
+	}
+
 	cfg, err := config.Load(homeDir)
 	if err != nil {
 		return err
 	}
 
-	cmd := args[0]
-	rest := args[1:]
-
 	switch cmd {
-	case "version":
-		fmt.Printf("pro-memory %s\n", Version)
-		return nil
 	case "setup":
 		return cmdSetup(homeDir, cfg, rest)
 	case "config":
@@ -112,7 +132,8 @@ Usage:
 Core commands:
   setup           Initialize ~/.pro-memory config (provider, model, collector)
   config          Inspect or update config (list | set <key> <value>)
-  sync            Incrementally distill new logs from Wake or hook-capture queue
+                  Keep history browsable without extraction: config set collector.extract.codex false
+  sync            Scan authorized native history and consolidate pending messages
   import-legacy   Distill legacy .ai_memory/ folders into pro-memory (read-only)
   add             Manually record a durable global or project memory fact
   forget          Mark an active memory fact as deleted and refresh notes
@@ -120,12 +141,19 @@ Core commands:
   edit            Edit a fact (new text or owner supersedes it; category/tags change in place)
   restore         Bring a forgotten (deleted) fact back
   search          Hybrid search (global + current project, optional cross-project routing)
+  history         Read authorized history (clients | list | search | show | context | inspect | batch, --help)
+  history-clear   Preview or clear local history-only sessions (--agent ID | --all, --preview first)
+  memory          Search memory and history, manage native sources and review suggestions (--help)
+  mcp             Run the stdio server with read-only history and optional memory tools (--help)
   list            List stored memory facts
   show            Display bounded global/profile.md and project notes.md
   projects        Manage project registry, hub/reference roles, scan & cold-start bootstrap
   repo            Manage cross-machine Git-tracked .pro-memory/ (enable | sync | status | disable)
   service         Manage pro-memory service state (status | start | stop)
-  hooks           Manage host hooks (status | install | uninstall | enable | disable)
+  hooks           Manage injection and recall (status | install | uninstall | enable | disable)
+                  New installations start with all hooks off. Enable one with:
+                  pro-memory hooks enable --host codex
+                  History collection uses collector.mode and source directories separately.
   hook            Internal hook runner invoked by agent hosts
   status          Show memory counts, watermarks, and current project scope
   usage           Report Jev input tokens by stage and model [--days 7] [--json]
@@ -148,9 +176,11 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 	recallModel := fs.String("recall-model", "", "Decision model ID (default: jev-latest)")
 	recallAPIKey := fs.String("recall-api-key", "", "Decision model API key saved into isolated credentials.json (0600)")
 	recallAPIKeyEnv := fs.String("recall-api-key-env", "", "Env var name holding the decision model API key (default: TYPESAFE_API_KEY)")
-	colMode := fs.String("collector", "", "Collector mode: auto|wake|hook")
-	wakeDB := fs.String("wake-db", "", "Path to wake.db")
-	bootstrapWake := fs.Bool("bootstrap-wake", false, "Set Wake watermark to latest message id so only future chats are synced")
+	colMode := fs.String("collector", "", "Collector mode: native|off")
+	localSources := fs.Bool("enable-local-sources", false, "Add detected local history directories without replacing existing selections (default on first setup)")
+	if err := checkLegacyOptions(args); err != nil {
+		return err
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -198,10 +228,12 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 			return err
 		}
 	}
-	if *wakeDB != "" {
-		_ = cfg.SetKey("collector.wake_db_path", *wakeDB)
-	}
 
+	if *localSources || historysource.FreshProfile(homeDir) {
+		if err := historysource.SetInitialRoots(context.Background(), &cfg); err != nil {
+			return err
+		}
+	}
 	if err := config.Save(homeDir, cfg); err != nil {
 		return err
 	}
@@ -221,21 +253,10 @@ func cmdSetup(homeDir string, cfg config.Config, args []string) error {
 	}
 	defer st.Close()
 
-	if *bootstrapWake {
-		wake := collector.NewWakeAdapter(cfg.Collector).WithDisabledHosts(cfg.Hosts.Disabled)
-		if wake.Available() {
-			latest, err := wake.LatestCursor()
-			if err != nil {
-				return err
-			}
-			if err := st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(latest, 10)); err != nil {
-				return err
-			}
-			fmt.Printf("Bootstrapped wake watermark to message id %d\n", latest)
-		}
-	}
-
 	fmt.Printf("Saved config: %s\n", config.ConfigPath(homeDir))
+	if len(cfg.Hosts.Disabled) == len(config.ValidHosts()) {
+		fmt.Fprintln(os.Stderr, "Hook injection and recall are off for every host. To enable one installed hook, run e.g. pro-memory hooks enable --host codex.")
+	}
 	printJSON(cfg.SanitizedMap(homeDir))
 	return nil
 }
@@ -750,11 +771,26 @@ func cmdRepo(homeDir string, cfg config.Config, args []string) error {
 	}
 }
 
+func checkLegacyOptions(args []string) error {
+	for _, arg := range args {
+		name, _, _ := strings.Cut(arg, "=")
+		switch name {
+		case "--wake-db", "-wake-db", "--bootstrap-wake", "-bootstrap-wake", "--bootstrap", "-bootstrap":
+			return errors.New("legacy Wake options retired: grant a session directory with config set collector.root.<host> <absolute-path>; new grants consolidate future messages by default")
+		}
+	}
+	return nil
+}
+
 func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
-	source := fs.String("source", cfg.Collector.Mode, "Source: auto|wake|hook")
-	dryRun := fs.Bool("dry-run", false, "Preview distillation without writing DB or advancing watermarks")
-	bootstrap := fs.Bool("bootstrap", false, "Move Wake watermark to latest message id without replaying history")
+	if err := checkLegacyOptions(args); err != nil {
+		return err
+	}
+	source := fs.String("source", "native", "Source: native")
+	dryRun := fs.Bool("dry-run", false, "Preview pending batches without scanning or advancing progress")
+	scanOnly := fs.Bool("scan-only", false, "Collect local history without contacting the model")
+	noScan := fs.Bool("no-scan", false, "Process already collected messages only")
 	background := fs.Bool("background", false, "Background mode: silent exit if locked or LLM not configured")
 	waitIdle := fs.Bool("wait-idle", false, "Wait until conversation stays idle for idle-grace seconds before consolidating")
 	retryFailed := fs.Bool("retry-failed", false, "Resume paused and delayed project batches")
@@ -768,29 +804,45 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		return err
 	}
 
-	if *limit <= 0 || (*source != "auto" && *source != "hook" && *source != "wake") {
-		return errors.New("sync requires a positive limit and source auto, hook or wake")
+	if *limit <= 0 || *source != "native" {
+		return errors.New("sync requires a positive limit and source native; grant collector.root.<host> to use native history")
 	}
-	if *retryFailed && (*dryRun || *bootstrap || *background) {
-		return errors.New("--retry-failed requires a foreground sync without --dry-run or --bootstrap")
+	if *scanOnly && (*dryRun || *noScan || *waitIdle || *retryFailed || *listPaused || *dropPaused != 0) {
+		return errors.New("--scan-only cannot be combined with processing options")
+	}
+	if *retryFailed && (*dryRun || *background) {
+		return errors.New("--retry-failed requires a foreground sync without --dry-run")
 	}
 	if *listPaused || *dropPaused != 0 {
 		if *listPaused && *dropPaused != 0 {
 			return errors.New("--list-paused and --drop-paused cannot be combined")
 		}
-		if *dryRun || *bootstrap || *background || *retryFailed || *waitIdle {
-			return errors.New("--list-paused and --drop-paused cannot be combined with --dry-run, --bootstrap, --background, --retry-failed or --wait-idle")
+		if *dryRun || *background || *retryFailed || *waitIdle {
+			return errors.New("--list-paused and --drop-paused cannot be combined with --dry-run, --background, --retry-failed or --wait-idle")
 		}
 		if *dropPaused < 0 {
 			return errors.New("--drop-paused requires a positive job id")
 		}
 		return cmdSyncPaused(homeDir, *dropPaused)
 	}
-	if *background && !cfg.Service.Enabled {
+	if !cfg.Service.Enabled || cfg.Collector.Mode == "off" {
+		if !*background {
+			fmt.Println("Native collection is disabled.", cfg.Collector.MigrationHint())
+		}
 		return nil
 	}
+	// This defer runs after the processing lock and its connection are
+	// released. Index maintenance must never hold up the next sync claim.
+	scanned := false
+	defer func() {
+		if scanned {
+			if err := history.RefreshIndex(context.Background(), homeDir); err != nil && !*background {
+				fmt.Fprintln(os.Stderr, "Warning: history index refresh deferred until the next scan.")
+			}
+		}
+	}()
 	var lock *syncer.Lock
-	if !*dryRun && !*bootstrap {
+	if !*dryRun && !*scanOnly {
 		acquire := syncer.AcquireLock
 		if !*background {
 			acquire = func(home string) (*syncer.Lock, error) {
@@ -808,30 +860,55 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		defer lock.Release()
 	}
 
-	st, err := store.Open(homeDir, config.StateDBPath(homeDir))
+	open := store.Open
+	if *dryRun {
+		open = store.OpenReadOnly
+	}
+	st, err := open(homeDir, config.StateDBPath(homeDir))
+	if *dryRun && os.IsNotExist(err) {
+		fmt.Println("No pending history.")
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
-	wake := collector.NewWakeAdapter(cfg.Collector).WithDisabledHosts(cfg.Hosts.Disabled)
-	if *bootstrap {
-		if !wake.Available() {
-			return fmt.Errorf("wake db not available at %s", cfg.Collector.WakeDBPath)
-		}
-		latest, err := wake.LatestCursor()
+	roots := cfg.Collector.ActiveRoots()
+	extractRoots := cfg.Collector.ExtractRoots()
+	if !*noScan && !*dryRun && !*retryFailed {
+		report, err := native.Scan(context.Background(), st, cfg, nil)
 		if err != nil {
 			return err
 		}
-		if !*dryRun {
-			if err := st.SetWatermark(collector.WakeSourceName, strconv.FormatInt(latest, 10)); err != nil {
-				return err
-			}
+		scanned = len(roots) > 0
+		if len(roots) == 0 && !*background {
+			fmt.Fprintln(os.Stderr, "No native sources authorized. Set collector.root.<host> to a session directory.", cfg.Collector.MigrationHint())
 		}
-		fmt.Printf("Wake watermark set to %d (dry_run=%v)\n", latest, *dryRun)
-		return nil
+		if *scanOnly {
+			if !*background {
+				count, err := st.NativePendingFor(extractRoots)
+				if err != nil {
+					return err
+				}
+				printJSON(map[string]any{"files": report.Files, "changed": report.Changed, "added": report.Added, "skipped": report.Skipped, "errors": report.Errors, "pending": count})
+			}
+			if report.Errors > 0 {
+				return fmt.Errorf("%d native sources or files could not be read; check doctor", report.Errors)
+			}
+			return nil
+		}
+		if report.Errors > 0 && !*background {
+			fmt.Fprintf(os.Stderr, "Warning: %d native sources or files could not be read; check doctor.\n", report.Errors)
+		}
 	}
 
+	if len(roots) > 0 && len(extractRoots) == 0 {
+		if !*background {
+			fmt.Println("History is available for browsing. Extraction is off for all configured sources.")
+		}
+		return nil
+	}
 	cons := llm.NewConsolidator(cfg, st)
 	if err := cons.ClientReady(); err != nil {
 		if *background {
@@ -857,11 +934,39 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		st: st, cons: cons, lock: lock, background: *background, dryRun: *dryRun, cooldown: cfg.Sync.CooldownSeconds,
 	}
 	totalQueueDrained := 0
-	var lastWakeMax int64
-
-	inputs := syncInputs{st: st, wake: wake, source: *source, limit: *limit, graceSec: graceSec, finalOnly: cfg.Collector.FinalAssistantOnly}
+	worker.authorize = func(group []collector.Message) bool {
+		live, err := config.Load(homeDir)
+		if err != nil || !live.Service.Enabled || live.Collector.Mode != "native" {
+			return false
+		}
+		liveRoots := live.Collector.ExtractRoots()
+		granted := map[string]bool{}
+		var nativeRows []nativeclaim.Row
+		for _, msg := range group {
+			key, ok := config.ResolveJobSource(extractRoots, msg.Source, msg.AgentID, msg.OriginRoot)
+			if !ok {
+				return false
+			}
+			current, ok := config.ResolveJobSource(liveRoots, msg.Source, msg.AgentID, msg.OriginRoot)
+			if !ok || current != key || liveRoots[current] != extractRoots[key] {
+				return false
+			}
+			if !granted[key] {
+				if !native.Granted(homeDir, cfg, key, extractRoots[key]) {
+					return false
+				}
+				granted[key] = true
+			}
+			if msg.Source == "native" {
+				nativeRows = append(nativeRows, nativeclaim.Sources(msg.NativeRows, msg.CursorID, msg.AgentID, msg.OriginRoot, msg.SessionKey, msg.Project.Root, msg.Role, msg.Text)...)
+			}
+		}
+		changed, err := st.NativeJobChanged(nativeRows)
+		return err == nil && !changed
+	}
+	inputs := syncInputs{st: st, cfg: cfg, limit: *limit, graceSec: graceSec}
 	if *retryFailed {
-		if err := st.ResumeSyncJobs(*source); err != nil {
+		if err := st.ResumeSyncJobs("auto"); err != nil {
 			return err
 		}
 	}
@@ -917,10 +1022,9 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 					if syncer.PreemptRequested(homeDir) {
 						return true
 					}
-					if latest, err := config.Load(homeDir); err == nil && !latest.Service.Enabled {
-						return true
-					}
-					return false
+					latest, err := config.Load(homeDir)
+					return err != nil || !latest.Service.Enabled || latest.Collector.Mode != "native" ||
+						!latest.Sync.AutoTrigger && cfg.Sync.AutoTrigger || !maps.Equal(latest.Collector.ExtractRoots(), extractRoots)
 				}
 			}
 			if *waitIdle {
@@ -947,20 +1051,17 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	batches:
 		for batch := 0; batch < batchesAllowed; batch++ {
 			scheduled := collector.LoadScheduledPrompts(context.Background(), cfg.Collector.CodegDBPath, "")
-			inputs.wake.Scheduled = scheduled
+			inputs.scheduled = scheduled
 			worker.scheduled = scheduled
 			input, err := inputs.next(minRequired, *dryRun)
 			if err != nil {
 				return err
 			}
-			if input.wakeID == 0 && input.captures == 0 && len(input.jobs) == 0 {
+			if input.captures == 0 && len(input.jobs) == 0 {
 				fullRound = false
 				break
 			}
 			minRequired = 1
-			if input.wakeID > 0 {
-				lastWakeMax = input.wakeID
-			}
 			if !*dryRun {
 				totalQueueDrained += input.captures
 			}
@@ -1023,7 +1124,6 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 		"filtered_scheduled_inputs": worker.filtered,
 		"policy_splits":             worker.splits,
 		"size_splits":               worker.sizeSplits,
-		"wake_watermark":            lastWakeMax,
 		"queue_drained":             totalQueueDrained,
 		"projects":                  worker.summaries,
 	}
@@ -1034,9 +1134,7 @@ func cmdSync(homeDir string, cfg config.Config, args []string) error {
 	return nil
 }
 
-// cmdSyncPaused lists paused batches, or drops one when dropID > 0. Neither
-// takes the sync lock: listing is read only and the drop deletes only a row
-// that is still paused, so it cannot race a running batch.
+// Listing is read-only. Deletion takes the dispatcher lock in ops.
 func cmdSyncPaused(homeDir string, dropID int64) error {
 	open := store.OpenReadOnly
 	if dropID > 0 {
@@ -1078,6 +1176,9 @@ func cmdSyncPaused(homeDir string, dropID int64) error {
 		paused[i].FailureKind = kinds[syncer.FailureTarget{
 			Source: job.CursorSource, ProjectKey: job.CursorProject, CursorID: job.CursorID, Messages: job.Messages,
 		}]
+		if job.RetryAt == store.SyncJobNeedsReview && paused[i].FailureKind == "" {
+			paused[i].FailureKind = "outcome_unknown"
+		}
 	}
 	printJSON(map[string]any{"paused": paused})
 	return nil
@@ -1260,6 +1361,9 @@ func cmdHooks(homeDir string, cfg config.Config, args []string) error {
 				return fmt.Errorf("install hook for %s: %w", h, err)
 			}
 			fmt.Printf("[dry_run=%v] installed %s hooks -> %s\n", *dryRun, h, p)
+			if cfg.IsHostDisabled(h) {
+				fmt.Printf("Injection and recall remain off. To enable them, run pro-memory hooks enable --host %s\n", h)
+			}
 			if h == hook.HostCodex {
 				fmt.Println("Codex: review new or modified pro-memory commands in /hooks before use. Installation does not grant trust.")
 			}
@@ -1290,6 +1394,7 @@ func cmdHooks(homeDir string, cfg config.Config, args []string) error {
 			"action":         sub,
 			"hosts":          targets,
 			"disabled_hosts": cfg.Hosts.Disabled,
+			"scope":          "hook injection and recall only; history sources are managed separately",
 			"dry_run":        *dryRun,
 		})
 		return nil
@@ -1306,9 +1411,13 @@ func cmdService(homeDir string, cfg config.Config, args []string) error {
 	printState := func(stopped bool) {
 		info, active := syncer.ActiveLockInfo(homeDir)
 		out := map[string]any{
-			"enabled":            cfg.Service.Enabled,
-			"background_running": active,
-			"disabled_hosts":     cfg.Hosts.Disabled,
+			"enabled":              cfg.Service.Enabled,
+			"background_running":   active,
+			"disabled_hosts":       cfg.Hosts.Disabled,
+			"disabled_hosts_scope": "hook injection and recall only",
+			"collector_mode":       cfg.Collector.Mode,
+			"history_sources":      len(cfg.Collector.ActiveRoots()),
+			"extraction_sources":   len(cfg.Collector.ExtractRoots()),
 		}
 		if active {
 			out["background_state"] = info.State

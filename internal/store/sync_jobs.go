@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// SyncJobNeedsReview is written before dispatch. A crash cannot distinguish
+// "request never sent" from "model succeeded but acknowledgement was lost".
+const SyncJobNeedsReview int64 = -2
+
 // SyncJob holds one normalized project group. A negative retry_at pauses
 // automatic attempts while retaining the original input for manual recovery.
 type SyncJob struct {
@@ -54,6 +58,33 @@ func insertSyncJobs(tx *sql.Tx, jobs []SyncJob) error {
 	return nil
 }
 
+// ClaimSyncJob atomically takes one due job. Compare the input as well as
+// the ID because SQLite can reuse a deleted row ID.
+func (s *Store) ClaimSyncJob(job SyncJob) error {
+	return s.changeDueSyncJob(job, "UPDATE sync_jobs SET retry_at=?", SyncJobNeedsReview)
+}
+
+// DiscardDueSyncJob settles a completely filtered batch without claiming it.
+// A stale worker must not remove a replacement job or another worker's claim.
+func (s *Store) DiscardDueSyncJob(job SyncJob) error {
+	return s.changeDueSyncJob(job, "DELETE FROM sync_jobs")
+}
+
+func (s *Store) changeDueSyncJob(job SyncJob, statement string, args ...any) error {
+	args = append(args, job.ID, job.Source, job.Messages, job.Failures, time.Now().Unix())
+	res, err := s.db.Exec(statement+` WHERE id=? AND source=? AND messages=?
+		AND failures=? AND retry_at BETWEEN 0 AND ?`, args...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return fmt.Errorf("sync job %d is no longer available", job.ID)
+	}
+	return nil
+}
+
 // SplitSyncJob commits both children before either is submitted. Inserting
 // first also prevents SQLite from reusing the parent ID for a child.
 func (s *Store) SplitSyncJob(parent SyncJob, children []SyncJob) error {
@@ -69,7 +100,7 @@ func (s *Store) SplitSyncJob(parent SyncJob, children []SyncJob) error {
 		return err
 	}
 	var removed int64
-	err = tx.QueryRow(`DELETE FROM sync_jobs WHERE id=? AND messages=? RETURNING id`, parent.ID, parent.Messages).Scan(&removed)
+	err = tx.QueryRow(`DELETE FROM sync_jobs WHERE id=? AND messages=? AND retry_at=? RETURNING id`, parent.ID, parent.Messages, SyncJobNeedsReview).Scan(&removed)
 	if err != nil {
 		return fmt.Errorf("replace sync job %d: %w", parent.ID, err)
 	}
@@ -103,9 +134,18 @@ func (s *Store) NextSyncJob(source string) (int64, error) {
 	return next, err
 }
 
+// Explicit bulk retries only include known failures. In-flight and uncertain
+// outcomes require reconciliation before any further submission.
 func (s *Store) ResumeSyncJobs(source string) error {
 	_, err := s.db.Exec(`UPDATE sync_jobs SET failures=0,retry_at=0 WHERE `+syncJobScope+
-		` AND retry_at<>0`, source, source)
+		` AND retry_at<>0 AND retry_at<>?`, source, source, SyncJobNeedsReview)
+	return err
+}
+
+// ReleaseSyncJob restores a definitively rejected request without consuming
+// the input-specific retry budget. The scheduler counts service outages.
+func (s *Store) ReleaseSyncJob(id int64) error {
+	_, err := s.db.Exec(`UPDATE sync_jobs SET retry_at=0 WHERE id=? AND retry_at=?`, id, SyncJobNeedsReview)
 	return err
 }
 

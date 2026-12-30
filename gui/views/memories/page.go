@@ -60,6 +60,9 @@ type page struct {
 	batch   *ui.Signal[bool]
 
 	fullscreen *ui.Signal[bool]
+	sharedOpen *ui.Signal[bool]
+	panel      *sharedPanel
+	bookmark   *searchPosition
 	drawer     *ui.Signal[bool]
 	editing    *ui.Signal[bool] // a fact is being edited
 	editDirty  *ui.Signal[bool]
@@ -72,7 +75,7 @@ type page struct {
 	forget        *forgetState
 }
 
-func (p *page) active() bool { return p.m.Page.Peek() == model.PageMemories }
+func (p *page) active() bool { return p.m.Page.Peek() == model.PageMemories && !p.sharedOpen.Peek() }
 
 func newPage(m *model.Model) *page {
 	view, project := viewAll, ""
@@ -111,6 +114,7 @@ func newPage(m *model.Model) *page {
 		subject:      ui.NewSignalFunc(item{}, nil),
 		batch:        ui.NewSignal(false),
 		fullscreen:   ui.NewSignal(false),
+		sharedOpen:   ui.NewSignal(false),
 		drawer:       ui.NewSignal(false),
 		editing:      ui.NewSignal(false),
 		editDirty:    ui.NewSignal(false),
@@ -488,6 +492,15 @@ func (p *page) leaveEdit() bool {
 
 // navigate acts on a target sent to the memory page.
 func (p *page) navigate(t model.Target) {
+	switch t.View {
+	case "shared", "native", "unified", "history-evidence", "fact-evidence", "resume-unified":
+		p.openShared(t)
+		return
+	case "memory-home":
+		p.sharedOpen.Set(false)
+		return
+	}
+	p.sharedOpen.Set(false)
 	if !p.leaveEdit() {
 		return
 	}

@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Zker67/pro-memory/internal/collector"
 	"github.com/Zker67/pro-memory/internal/hook"
+	"github.com/Zker67/pro-memory/internal/hostprompt"
 	"github.com/Zker67/pro-memory/internal/llm"
 	"github.com/Zker67/pro-memory/internal/redact"
 	"github.com/Zker67/pro-memory/internal/store"
@@ -34,6 +37,7 @@ type syncWorker struct {
 	splits             int
 	sizeSplits         int
 	scheduled          collector.ScheduledPrompts
+	authorize          func([]collector.Message) bool
 	filtered           int
 	summaries          []llm.ApplySummary
 	failures           []syncProjectError
@@ -43,6 +47,10 @@ func (w *syncWorker) recordFailure(group []collector.Message, err error) {
 	proj := group[0].Project
 	kind := "llm_error"
 	switch {
+	case errors.Is(err, llm.ErrAuthorizationRevoked):
+		kind = "authorization_revoked"
+	case errors.Is(err, llm.ErrApplyFailed):
+		kind = "apply_failed"
 	case llm.IsParseError(err):
 		kind = "parse_error"
 	case llm.IsTruncated(err):
@@ -51,8 +59,16 @@ func (w *syncWorker) recordFailure(group []collector.Message, err error) {
 		kind = "quota_error"
 	case llm.IsContextLengthError(err):
 		kind = "context_length"
+	case !llm.IsProviderFailure(err):
+		kind = "outcome_unknown"
 	}
 	detail := redact.Sanitize(err.Error())
+	switch kind {
+	case "outcome_unknown":
+		detail = "model outcome unknown; review before resubmitting"
+	case "apply_failed":
+		detail = "model responded but local persistence failed; review before resubmitting"
+	}
 	source, cursorID := group[0].Source, group[0].CursorID
 	if llm.IsContentRejection(err) {
 		kind = "content_rejection"
@@ -87,11 +103,11 @@ func (w *syncWorker) process(job store.SyncJob) error {
 	// Jobs persisted before filtering was enabled bypass the source collectors.
 	kept := group[:0]
 	for _, msg := range group {
-		matched := w.scheduled.Matches(msg.SessionKey, msg.Role, msg.Text)
-		if msg.Source == collector.WakeSourceName {
-			matched = w.scheduled.MatchesWake(msg.SessionKey, msg.AgentID, msg.Role, msg.Text)
+		session := msg.SessionKey
+		if msg.Source == "wake" { // Legacy queued jobs used a host prefix.
+			session = strings.TrimPrefix(session, msg.AgentID+":")
 		}
-		if matched {
+		if (msg.Role == "user" && hostprompt.AppGenerated(msg.Text)) || w.scheduled.Matches(session, msg.Role, msg.Text) {
 			w.filtered++
 			continue
 		}
@@ -102,7 +118,7 @@ func (w *syncWorker) process(job store.SyncJob) error {
 		if w.dryRun {
 			return nil
 		}
-		return w.st.FinishSyncJob(job.ID)
+		return w.st.DiscardDueSyncJob(job)
 	}
 	w.messages += len(group)
 	return w.processGroup(job, group)
@@ -110,7 +126,17 @@ func (w *syncWorker) process(job store.SyncJob) error {
 
 func (w *syncWorker) processGroup(job store.SyncJob, group []collector.Message) error {
 	proj := group[0].Project
-	_, summary, err := w.cons.ConsolidateMessages(context.Background(), proj, group, w.dryRun)
+	if !w.dryRun {
+		if err := w.st.ClaimSyncJob(job); err != nil {
+			return err
+		}
+	}
+	allowed := func() bool { return w.authorize == nil || w.authorize(group) }
+	if !allowed() {
+		return w.pauseUnauthorized(job, group)
+	}
+	ctx := llm.WithRequestAuthorization(context.Background(), allowed)
+	_, summary, err := w.cons.ConsolidateMessages(ctx, proj, group, w.dryRun)
 	if w.lock != nil {
 		_ = w.lock.Touch()
 	}
@@ -126,8 +152,18 @@ func (w *syncWorker) processGroup(job store.SyncJob, group []collector.Message) 
 				return w.splitRejectedGroup(job, group)
 			}
 		}
+		if errors.Is(err, llm.ErrAuthorizationRevoked) {
+			return w.pauseUnauthorized(job, group)
+		}
 		w.recordFailure(group, err)
 		if !llm.IsInputError(err) {
+			// Only a definite rejection returns ownership to the retry loop.
+			// Unknown outcomes and failed local writes retain the durable claim.
+			if !w.dryRun && llm.IsProviderFailure(err) {
+				if failErr := w.st.ReleaseSyncJob(job.ID); failErr != nil {
+					return failErr
+				}
+			}
 			return fmt.Errorf("consolidate project %s: %w", proj.Name, err)
 		}
 		if w.dryRun {
@@ -146,9 +182,18 @@ func (w *syncWorker) processGroup(job store.SyncJob, group []collector.Message) 
 		return nil
 	}
 	if err := w.st.FinishSyncJob(job.ID); err != nil {
-		return err
+		w.recordFailure(group, llm.ErrApplyFailed)
+		return fmt.Errorf("%w: finish sync job %d: %w", llm.ErrApplyFailed, job.ID, err)
 	}
 	return w.st.SetWatermark(hook.LastSyncWatermarkKey, strconv.FormatInt(time.Now().Unix(), 10))
+}
+
+func (w *syncWorker) pauseUnauthorized(job store.SyncJob, group []collector.Message) error {
+	w.recordFailure(group, llm.ErrAuthorizationRevoked)
+	if w.dryRun {
+		return llm.ErrAuthorizationRevoked
+	}
+	return w.st.FailSyncJob(job.ID, -1)
 }
 
 // Bisect only between normalized messages. Never rewrite a rejected message

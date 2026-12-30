@@ -144,7 +144,7 @@ func buildMountBody(homeDir string, target store.ProjectRecord, recalled []store
 	}
 	var out []string
 	size := 0
-	for _, raw := range strings.Split(uniqueNoteBullets(md), "\n") {
+	for _, raw := range strings.Split(store.UniqueNoteBullets(md), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "<!--") || repeatsRecalledCard(line, sameProject) {
 			continue

@@ -1,6 +1,6 @@
 ---
 name: pro-memory
-description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / 查一下之前怎么定的 / 导入旧 .ai_memory / pro-memory 状态与整理。用于通过本地 `pro-memory` CLI 查询、显式新增、纠错删除、同步整理长期记忆，或将旧项目的 `.ai_memory/` 提炼迁移到新一代本地记忆系统。自动注入由宿主 Hook 承担，不靠本 Skill。
+description: 🧠 跨 Agent 长期记忆 / 看开场全局档案 / 查看各客户端原生记忆 / 记住这个 / 忘掉这条记忆 / 查一下之前怎么定的 / 按需检索历史会话 / 统一检索与来源追溯 / 提交记忆建议 / 导入旧 .ai_memory / pro-memory 状态与整理。可用本地 CLI 或已接入的 MCP 查证，用 CLI 显式新增、纠错删除、同步整理长期记忆，或迁移旧项目的 `.ai_memory/`。自动注入由宿主 Hook 承担。
 ---
 
 # Pro Memory
@@ -9,12 +9,14 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
 
 - **自动注入由 Hook 完成**：会话启动注入静态头（`global/profile.md` + 当前项目 `notes.md`），发消息前由本地 Hook 按需召回最相关 2～3 条记忆；本 Skill 不负责自动注入。
 - **防重复读取规则（关键）**：若当前会话上下文中已出现 `<pro-memory-context>`，说明 `pro-memory` 已完成同步与自动注入——**除非用户明确要求查看或手动编辑原文件，否则不要再手动读取项目里的 `.pro-memory/` 或遗留 `.ai_memory/` 文件**。
-- **所有读写操作一律走 `pro-memory` CLI**：不直接手改 SQLite，也不新建废弃的 `.ai_memory/` 文件夹。
+- **长期记忆读写走 `pro-memory` CLI**：不直接手改 SQLite，也不新建废弃的 `.ai_memory/` 文件夹。
 
 ## 触发场景
 
 - 用户明确要求：“记住这个偏好/决定/踩坑”“这条记忆错了，忘掉/更新它”。
 - 用户明确要求检索过往项目决策或个人习惯：“查一下我之前怎么配的 / 记忆里有没有记录”。
+- 用户或 Agent 需要核实原话、分支或工具执行情况时，按需[查跨客户端历史会话](references/history.md)（CLI 或 MCP）。
+- 跨项目查找、追溯依据或处理客户端记忆时，按需看[统一检索、全局档案、原生来源、采纳、写回与建议审核](references/shared-memory.md)。支持的原生来源自动可读，CLI 或 MCP 先查片段，写回另需授权。
 - 用户要求触发后台整理、查看记忆状态、切换整理模型，或自检 Hook 配置。
 - 用户要求将旧项目的 `.ai_memory/` 文件夹提炼迁移到 `pro-memory`。
 
@@ -51,9 +53,13 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
    # 确认某条仍然有效；planned 类顺延到期时间（默认 7 天）
    pro-memory verify <fact-id-prefix>
    ```
-4. **手动触发增量整理（Wake / Hook 队列）**
+4. **手动采集与增量整理**
+
+   首次全新设置默认启用发现的标准来源并只提炼新消息。旧配置保留原选择。用户要求补齐本机来源时可用 `setup --enable-local-sources`，指定目录用 `collector.root.<host>` 和绝对路径。用 `config set collector.extract.<host> false` 关闭该客户端提炼，仍保留会话采集与搜索。设为 `true` 恢复。若用户明确要求首次整理近期历史，先设置 `collector.history true` 再授权目录。Hook 只负责注入与召回。自动采集需要桌面工作台驻留。
+
    ```bash
-   pro-memory sync --dry-run
+   pro-memory sync --scan-only  # 只采集到本地，不调用模型
+   pro-memory sync --dry-run    # 仅预览待处理任务，不补扫，可能调用模型
    pro-memory sync
    # doctor 报挂起批次时：先看，再重试或按 ID 丢弃
    pro-memory sync --list-paused
@@ -104,6 +110,7 @@ description: 🧠 跨 Agent 长期记忆 / 记住这个 / 忘掉这条记忆 / �
    pro-memory tidy --apply              # 用户确认后再写入，旧条目标为 superseded
    ```
 10. **管理多宿主自动注入 Hook**
+   新装默认都关闭。根据用户要求，对已安装的 Hook 用 `pro-memory hooks enable --host codex` 或 `disable` 逐个切换注入和召回。升级保留原配置。
    ```bash
    pro-memory hooks status
    pro-memory hooks install --host all --dry-run

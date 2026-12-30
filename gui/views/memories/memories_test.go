@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Zker67/pro-memory/gui/kit"
@@ -18,8 +19,15 @@ func mount(t *testing.T, f *uitest.Fixture) *ui.Tester {
 	t.Helper()
 	tt := ui.NewTester(func() {
 		kit.Install(ui.Current())
+		ui.Row().Style(kit.Line).Children(func() {
+			NativeTab(f.Model, s.Of())
+			// Simulate selecting the full search page from the shell palette.
+			kit.Button("统一检索", func() { f.Model.Navigate(model.Target{Page: model.PageMemories, View: "unified"}) })
+		})
 		View(f.Model)
 	}, 1440, 860)
+	// Tear down the view (including cancellable reads) before closing its service.
+	t.Cleanup(tt.Close)
 	settle(tt)
 	return tt
 }
@@ -54,6 +62,11 @@ func factByContent(t *testing.T, svc *app.Service, content string) app.Fact {
 
 func checkReads(t *testing.T, tt *ui.Tester) {
 	t.Helper()
+	// NativeList can finish before the parallel discovery request. Don't let
+	// that request outlive the temporary store, especially on Windows.
+	if tt.HasText("正在发现来源") {
+		awaitShared(t, tt, "发现来源 ·")
+	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("signals read outside bindings: %v", u)
 	}
@@ -173,6 +186,18 @@ func TestForgetUndoAndRestore(t *testing.T) {
 	clickOK(t, tt, "遗忘")
 	want(t, tt, "移入回收站？")
 	clickOK(t, tt, "移入回收站")
+	// Forget commits before the asynchronous navigation counts reload.
+	// Wait for the actual chip, not the confirmation or success toast.
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		if _, ok := tt.Find("回收站"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recycle bin missing after forget: %q", tt.Texts())
+		}
+		settle(tt)
+	}
 	if got, _ := f.Svc.Fact(fact.ID); got.Status != app.StatusDeleted {
 		t.Fatalf("forgotten: %s", got.Status)
 	}

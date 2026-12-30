@@ -306,6 +306,23 @@ func (c *Client) completeOllama(ctx context.Context, systemPrompt, userPrompt st
 	return resp.Message.Content, nil
 }
 
+type requestAuthorizationKey struct{}
+
+var ErrAuthorizationRevoked = errors.New("source authorization unavailable; sync job paused")
+
+// WithRequestAuthorization checks the current grant just before every POST,
+// including parameter downgrades and strict JSON retries.
+func WithRequestAuthorization(ctx context.Context, allowed func() bool) context.Context {
+	return context.WithValue(ctx, requestAuthorizationKey{}, allowed)
+}
+
+// IsProviderFailure requires a definite negative HTTP response. A transport
+// error or an unreadable success response cannot prove the POST failed.
+func IsProviderFailure(err error) bool {
+	var resp *responseError
+	return errors.As(err, &resp) && resp.status >= 400
+}
+
 type responseError struct {
 	status  int
 	message string
@@ -386,13 +403,26 @@ func (c *Client) postJSON(ctx context.Context, endpoint string, headers map[stri
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := c.httpClient.Do(req)
+	client := c.httpClient
+	if allowed, ok := ctx.Value(requestAuthorizationKey{}).(func() bool); ok {
+		if !allowed() {
+			return nil, ErrAuthorizationRevoked
+		}
+		// A 307/308 would otherwise silently replay the POST outside our guard.
+		guarded := *client
+		guarded.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &guarded
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("http request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
+		if resp.StatusCode >= 400 {
+			return nil, &responseError{status: resp.StatusCode, message: "could not read provider error body"}
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

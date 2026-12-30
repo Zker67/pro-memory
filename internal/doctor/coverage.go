@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Zker67/pro-memory/internal/collector"
+	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/hook"
 	"github.com/Zker67/pro-memory/internal/store"
 )
@@ -16,14 +16,18 @@ const (
 	minCoverageSessions = 3
 )
 
-func buildHostCoverageCheck(wake collector.WakeAdapter, st *store.Store, hosts []hook.HostStatus) Check {
+func buildHostCoverageCheck(cfg config.Config, st *store.Store, hosts []hook.HostStatus) Check {
 	check := Check{Name: "host_coverage", Status: "ok"}
 	skip := func(reason string) Check {
 		check.Detail = "skipped: " + reason
 		return check
 	}
-	if !wake.Available() {
-		return skip("Wake DB not found")
+	if !cfg.Service.Enabled || !cfg.Injection.Enabled || !cfg.Injection.PromptRecall {
+		return skip("prompt recall disabled")
+	}
+	roots := cfg.Collector.ActiveRoots()
+	if len(roots) == 0 {
+		return skip("no active native session sources")
 	}
 	if st == nil {
 		return skip("state.db unavailable")
@@ -31,9 +35,20 @@ func buildHostCoverageCheck(wake collector.WakeAdapter, st *store.Store, hosts [
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Millisecond)
 	defer cancel()
 	since := time.Now().Add(-coverageDays * 24 * time.Hour)
-	sessions, err := wake.ActiveHostSessionIDs(coverageDays)
+	byGrant, err := st.NativeSessions(ctx, since, roots)
 	if err != nil {
-		return skip("Wake sessions unavailable (locked, timed out or incompatible schema)")
+		return skip("native sessions unavailable (locked, timed out or incompatible schema)")
+	}
+	// inject_state has only a native ID. Preserve repeats between currently
+	// authorized accounts, including those of the same client, as ambiguous.
+	sessions := make(map[string][]string)
+	hostCount := make(map[string]int)
+	for grant, ids := range byGrant {
+		host := config.SourceBase(grant)
+		sessions[host] = append(sessions[host], ids...)
+		for _, id := range ids {
+			hostCount[id]++
+		}
 	}
 	var active []string
 	var disabled []string
@@ -56,33 +71,29 @@ func buildHostCoverageCheck(wake collector.WakeAdapter, st *store.Store, hosts [
 	if err != nil {
 		return skip("hook history unavailable (locked, timed out or incompatible schema)")
 	}
-	// inject_state is keyed only by native session id. Do not attribute
-	// collisions between hosts, including disabled hosts, to either one.
-	hostCount := make(map[string]int)
-	for _, ids := range sessions {
-		for _, id := range ids {
-			hostCount[id]++
-		}
-	}
 	var parts, adoption []string
 	for _, host := range active {
 		ids := sessions[host]
-		matched := 0
+		ambiguous := 0
 		var unambiguous []string
 		for _, id := range ids {
-			if evidence.SessionIDs[id] {
-				matched++
-				if hostCount[id] == 1 {
-					unambiguous = append(unambiguous, id)
-				}
+			if hostCount[id] > 1 {
+				ambiguous++
+			} else if evidence.SessionIDs[id] {
+				unambiguous = append(unambiguous, id)
 			}
 		}
-		part := fmt.Sprintf("%s=%d/%d", host, matched, len(ids))
-		if matched == 0 {
+		sample := len(ids) - ambiguous
+		part := fmt.Sprintf("%s=%d/%d", host, len(unambiguous), sample)
+		if sample == 0 {
+			part = host + "=n/a"
+		}
+		if ambiguous > 0 {
+			part += fmt.Sprintf(" (ambiguous IDs excluded=%d)", ambiguous)
+		}
+		if sample > 0 && len(unambiguous) == 0 {
 			switch {
-			case evidence.Captures[host] > 0:
-				part += fmt.Sprintf(" (captures=%d, check session IDs)", evidence.Captures[host])
-			case len(ids) < minCoverageSessions:
+			case sample < minCoverageSessions:
 				part += " (small sample)"
 			default:
 				check.Status = "warn"

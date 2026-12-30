@@ -22,6 +22,7 @@ references/external-docs/
 
 | 名称 | 来源 | 版本/日期 | 用途 | 状态 |
 |---|---|---|---|---|
+| Wake CLI | [官方命令说明](https://github.com/iAmCorey/Wake/blob/v0.11.8/docs/cli.md#memories) | v0.11.8，2026-12-29 查阅 | 仅参考来源分类与检索体验。项目筛选仍可能附带用户级记忆和规则文件 | [已对照](../../plans/2026-12-29-cross-client-memory/02-history.md)，产品不调用其 CLI |
 | [Agent Memory 体系与原理（上下篇）](./agent-memory-primer/README.md) | [上篇](https://linux.do/t/topic/3236449) / [下篇](https://linux.do/t/topic/3312539)（LINUX DO） | 2026-12-07 | Agent Memory 认知分类、上下文工程、通用四组件三数据流、五大实现路线与评测体系对标 | 核心 P0 已采纳落地，其余待评估 |
 
 ## 采纳记录

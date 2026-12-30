@@ -2,8 +2,33 @@ package collector
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
+
+func TestConcurrentConsolidationFilters(t *testing.T) {
+	cases := []struct{ role, input, want string }{
+		{"user", "<system-reminder>internal</system-reminder>[image]\n别删表，改用软删除", "别删表，改用软删除"},
+		{"user", "按你的建议直接动手做", ""},
+		{"assistant", "Bash go test ./...\nRead C:\\work\\app.go\n测试已通过。", "测试已通过。"},
+		{"assistant", "Bash test failed because the command timed out.", "Bash test failed because the command timed out."},
+	}
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for range 8 {
+		workers.Go(func() {
+			<-start
+			for _, tc := range cases {
+				got, keep := CleanForConsolidation(tc.role, tc.input)
+				if got != tc.want || keep != (tc.want != "") {
+					t.Errorf("filter %q got (%q, %t), want %q", tc.input, got, keep, tc.want)
+				}
+			}
+		})
+	}
+	close(start)
+	workers.Wait()
+}
 
 func TestCleanForConsolidation(t *testing.T) {
 	if _, ok := CleanForConsolidation("tool", "huge json output from tool call"); ok {
@@ -56,8 +81,8 @@ func TestCleanForConsolidation(t *testing.T) {
 	}
 }
 
-func TestWakeToolShellsHostWrappersAndShortCJKDirectives(t *testing.T) {
-	// 1) Wake pure tool-call assistant shells (leading whitespace + tool name) must be dropped.
+func TestToolShellsHostWrappersAndShortCJKDirectives(t *testing.T) {
+	// 1) pure tool-call assistant shells (leading whitespace + tool name) must be dropped.
 	toolShells := []string{
 		" Bash curl -s http://192.168.10.71:20065/api/healthz",
 		" exec text(await tools.exec_command({cmd:`go test ./...`}))",
@@ -69,7 +94,7 @@ func TestWakeToolShellsHostWrappersAndShortCJKDirectives(t *testing.T) {
 	}
 	for _, s := range toolShells {
 		if got, ok := PrepareForConsolidation("assistant", s); ok {
-			t.Fatalf("expected Wake pure tool shell %q to be dropped, got %q", s, got)
+			t.Fatalf("expected pure tool shell %q to be dropped, got %q", s, got)
 		}
 	}
 
@@ -116,8 +141,8 @@ func TestWakeToolShellsHostWrappersAndShortCJKDirectives(t *testing.T) {
 	}
 }
 
-func TestWakeUnindentedAndEmbeddedToolCalls(t *testing.T) {
-	// Whole-row tool calls without leading spaces (current Wake rows often start with an empty line).
+func TestUnindentedAndEmbeddedToolCalls(t *testing.T) {
+	// Whole-row tool calls without leading spaces (some rows start with an empty line).
 	pure := []string{
 		"Bash ego-browser nodejs <<'EOF'\nconst task = await browser.newTask()\nawait task.goto(url)\nEOF",
 		"\nBash sed -n 60,286p updates_test.go",
@@ -183,7 +208,7 @@ func TestWakeUnindentedAndEmbeddedToolCalls(t *testing.T) {
 		}
 	}
 
-	// Commands shown to the user inside fenced blocks are not Wake tool rows.
+	// Commands shown to the user inside fenced blocks are not tool rows.
 	fenced := "在终端运行：\n```bash\nBash sed -n 1,5p README.md\n```"
 	if got, ok := PrepareForConsolidation("assistant", fenced); !ok || got != fenced {
 		t.Fatalf("expected fenced example to survive, got ok=%v %q", ok, got)

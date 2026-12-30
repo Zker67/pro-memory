@@ -82,26 +82,34 @@ func (s *Service) ApplyTidy(sc TidyScope, r TidyReport, p TidyProposal) (TidyApp
 
 // SyncStatus is the state of the background consolidation pipeline.
 type SyncStatus struct {
-	PendingCaptures int64     `json:"pending_captures"`
-	PendingJobs     int64     `json:"pending_jobs"`
-	PausedJobs      int64     `json:"paused_jobs"`
-	LastSyncAt      time.Time `json:"last_sync_at"`
-	LastError       string    `json:"last_error,omitempty"`
-	LastErrorAt     time.Time `json:"last_error_at"`
-	Running         bool      `json:"running"`
-	LLMError        string    `json:"llm_error,omitempty"`
+	SourceDirectories map[string]SourceStatus `json:"-"`
+	Sources           []SourceStatus          `json:"sources,omitempty"`
+	LoadError         string                  `json:"load_error,omitempty"`
+	PendingCaptures   int64                   `json:"pending_captures"`
+	PendingJobs       int64                   `json:"pending_jobs"`
+	PausedJobs        int64                   `json:"paused_jobs"`
+	ReviewJobs        int64                   `json:"review_jobs"`
+	LastSyncAt        time.Time               `json:"last_sync_at"`
+	LastError         string                  `json:"last_error,omitempty"`
+	LastErrorAt       time.Time               `json:"last_error_at"`
+	Running           bool                    `json:"running"`
+	LLMError          string                  `json:"llm_error,omitempty"`
 }
+
+// RetryableJobs excludes requests whose result has not been confirmed.
+func (s SyncStatus) RetryableJobs() int64 { return max(0, s.PausedJobs-s.ReviewJobs) }
 
 // SyncStatus reads queue sizes, the last run and the last error.
 func (s *Service) SyncStatus() (SyncStatus, error) {
 	var out SyncStatus
-	stats, err := s.st.Stats("")
-	if err != nil {
-		return out, err
+	if err := s.sourceStatus(&out); err != nil {
+		return SyncStatus{}, err
 	}
-	out.PendingCaptures = stats.PendingQueue
-	out.PendingJobs = stats.PendingSyncJobs
-	out.PausedJobs = stats.PausedSyncJobs
+	var err error
+	out.PendingJobs, out.PausedJobs, out.ReviewJobs, err = s.st.JobCounts()
+	if err != nil {
+		return SyncStatus{}, err
+	}
 	if v, _ := s.st.GetWatermark(hook.LastSyncWatermarkKey); v != "" {
 		if ts, err := strconv.ParseInt(v, 10, 64); err == nil && ts > 0 {
 			out.LastSyncAt = time.Unix(ts, 0)
@@ -165,17 +173,34 @@ func readSyncLog(path string) ([]SyncLogEntry, error) {
 // RunSync runs `pro-memory sync` (with --retry-failed to resume paused batches) as the CLI does it,
 // returning its output. ctx cancels it.
 func (s *Service) RunSync(ctx context.Context, retryFailed bool) (string, error) {
+	result, err := s.RunSyncReport(ctx, retryFailed)
+	return result.Output, err
+}
+
+// SyncResult keeps completion distinct from partial scans and failures that
+// affected one batch but did not stop the rest of the run.
+type SyncResult struct {
+	Output        string
+	Warning       bool
+	FailedBatches int
+}
+
+func syncResult(output, stderr string) SyncResult {
+	var report struct {
+		Errors []json.RawMessage `json:"errors"`
+	}
+	_ = json.Unmarshal([]byte(output), &report)
+	return SyncResult{Output: output, Warning: strings.TrimSpace(stderr) != "", FailedBatches: len(report.Errors)}
+}
+
+func (s *Service) RunSyncReport(ctx context.Context, retryFailed bool) (SyncResult, error) {
 	args := []string{"sync"}
 	if retryFailed {
 		args = append(args, "--retry-failed")
 	}
-	return s.runCLI(ctx, args...)
-}
-
-func (s *Service) runCLI(ctx context.Context, args ...string) (string, error) {
 	bin, err := s.CLIPath()
 	if err != nil {
-		return "", err
+		return SyncResult{}, err
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = append(os.Environ(), config.EnvHome+"="+s.home)
@@ -183,7 +208,7 @@ func (s *Service) runCLI(ctx context.Context, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err = cmd.Run()
-	out := strings.TrimSpace(stdout.String())
+	out := syncResult(strings.TrimSpace(stdout.String()), stderr.String())
 	if err != nil {
 		if ctx.Err() != nil {
 			return out, ctx.Err()

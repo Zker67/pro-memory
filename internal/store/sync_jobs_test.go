@@ -63,3 +63,51 @@ func TestSyncJobMigrationAndAtomicHandoff(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncJobClaimSurvivesRestartAndBulkRetry(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "state.db")
+	st, err := Open(home, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	jobs := []SyncJob{{Source: "native", Messages: []byte("in flight")}, {Source: "native", Messages: []byte("rejected")}}
+	if err := st.StageSyncJobs(jobs, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FailSyncJob(jobs[1].ID, -1); err != nil {
+		t.Fatal(err)
+	}
+	stale := jobs[0]
+	stale.Messages = []byte("older payload")
+	if err := st.ClaimSyncJob(stale); err == nil {
+		t.Fatal("stale worker claimed a different payload")
+	}
+	claims := make(chan error, 2)
+	for range 2 {
+		go func() { claims <- st.ClaimSyncJob(jobs[0]) }()
+	}
+	first, second := <-claims, <-claims
+	if (first == nil) == (second == nil) {
+		t.Fatalf("expected exactly one claim, got %v and %v", first, second)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(home, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ResumeSyncJobs("auto"); err != nil {
+		t.Fatal(err)
+	}
+	due, err := st.DueSyncJobs("auto", 0, 10)
+	if err != nil || len(due) != 1 || due[0].ID != jobs[1].ID {
+		t.Fatalf("wrong jobs resumed: %v %v", due, err)
+	}
+	held, err := st.GetSyncJob(jobs[0].ID)
+	if err != nil || !held.Paused || held.RetryAt != SyncJobNeedsReview {
+		t.Fatalf("lost pending review: %+v %v", held, err)
+	}
+}

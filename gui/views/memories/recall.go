@@ -54,7 +54,7 @@ func RecallDialog(m *model.Model) {
 		Title: "召回预演", Width: 860, Height: 620, Dismissable: true,
 		Body: func() {
 			ui.Row().Style(kit.Line, s.Gap(8), s.NoShrink(true)).Children(func() {
-				in := ui.SearchField(query).Placeholder("一句会话里可能出现的提问").OnSubmit(run)
+				in := kit.SearchField(query).Placeholder("一句会话里可能出现的提问").OnSubmit(run)
 				in.Label("提问")
 				in.Style(kit.Fill)
 				in.AutoFocus()

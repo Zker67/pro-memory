@@ -3,8 +3,10 @@ package collector
 import (
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 
+	"github.com/Zker67/pro-memory/internal/hostprompt"
 	"github.com/Zker67/pro-memory/internal/redact"
 )
 
@@ -14,32 +16,40 @@ const (
 	defaultMinCJKCleanRunes = 3
 )
 
+// Read-only history commands use the collector's path parser without running
+// consolidation. Compile each filter only when a message actually needs it.
+func lazyPattern(expr string) func() *regexp.Regexp {
+	return sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(expr) })
+}
+
 var (
-	fencedBlockRe      = regexp.MustCompile("(?s)```[a-zA-Z0-9_+-]*\\n.*?```")
-	xmlWrapperStart    = regexp.MustCompile(`(?i)^\s*<(?:system_message|environment_context|user_instructions|instructions|turn_aborted|local-command-caveat|local-command-stdout|command-name|command-message|system-reminder|additional_metadata|user_settings_change|ide_opened_file|ide_selection|task-notification|conversation_history|codeg-now|skill)\b`)
-	chatterOnlyRe      = regexp.MustCompile(`^(?i)(?:(?:ok|okay|yes|no|yep|nope|sure|thanks|thank you|thx|lgtm|done|continue|go on|go ahead|proceed|looks good|try again|nice|great|cool|good|got it|sounds good|hello|hi|好的|好了|好|行|可以|收到|继续|继续吧|继续执行|接着做|往下走|谢谢|感谢|明白|了解|知道了|没问题|ok的|可以的|嗯|哦|现在呢|然后呢|过了|改吧|做吧|开始吧|再试一次|重试一下|你好|您好|你都做好吧|你继续看着)[!！。.,，?？~～\s]*){1,3}$`)
-	shortChoiceReplyRe = regexp.MustCompile(`^(?i)(?:(?:好的|可以|行|ok|okay|嗯)[,，、\s]*)?(?:(?:按|选|照)(?:第?\s*[1-9一二三四五]\s*(?:种|个|条|项)|方案\s*[1-9a-dA-D一二三四五]|(?:你|您)(?:的)?(?:建议|方案|思路|说的)|这(?:个|套)?(?:方案|建议)?)|就这么|直接)(?:直接)?(?:动手|开始)?(?:改|做|来|办|干|执行|实施|推进|落地)?(?:吧|就行|就好|即可)?[!！。.,，?？~～\s]*$`)
+	fencedBlockRe      = lazyPattern("(?s)```[a-zA-Z0-9_+-]*\\n.*?```")
+	xmlWrapperStart    = lazyPattern(`(?i)^\s*<(?:system_message|environment_context|user_instructions|instructions|turn_aborted|local-command-caveat|local-command-stdout|command-name|command-message|system-reminder|additional_metadata|user_settings_change|ide_opened_file|ide_selection|task-notification|conversation_history|codeg-now|skill)\b`)
+	chatterOnlyRe      = lazyPattern(`^(?i)(?:(?:ok|okay|yes|no|yep|nope|sure|thanks|thank you|thx|lgtm|done|continue|go on|go ahead|proceed|looks good|try again|nice|great|cool|good|got it|sounds good|hello|hi|好的|好了|好|行|可以|收到|继续|继续吧|继续执行|接着做|往下走|谢谢|感谢|明白|了解|知道了|没问题|ok的|可以的|嗯|哦|现在呢|然后呢|过了|改吧|做吧|开始吧|再试一次|重试一下|你好|您好|你都做好吧|你继续看着)[!！。.,，?？~～\s]*){1,3}$`)
+	shortChoiceReplyRe = lazyPattern(`^(?i)(?:(?:好的|可以|行|ok|okay|嗯)[,，、\s]*)?(?:(?:按|选|照)(?:第?\s*[1-9一二三四五]\s*(?:种|个|条|项)|方案\s*[1-9a-dA-D一二三四五]|(?:你|您)(?:的)?(?:建议|方案|思路|说的)|这(?:个|套)?(?:方案|建议)?)|就这么|直接)(?:直接)?(?:动手|开始)?(?:改|做|来|办|干|执行|实施|推进|落地)?(?:吧|就行|就好|即可)?[!！。.,，?？~～\s]*$`)
 
 	// Paired host/IDE wrapper blocks that may either stand alone (pure noise) or be prepended to a real user prompt.
 	// Stripping the wrapper block preserves the user's actual prompt while dropping boilerplate-only messages.
-	stripHostBlockRes = []*regexp.Regexp{
-		regexp.MustCompile(`(?is)<ide_opened_file\b[^>]*>.*?</ide_opened_file>`),
-		regexp.MustCompile(`(?is)<ide_selection\b[^>]*>.*?</ide_selection>`),
-		regexp.MustCompile(`(?is)<task-notification\b[^>]*>.*?</task-notification>`),
-		regexp.MustCompile(`(?is)<local-command-stdout\b[^>]*>.*?</local-command-stdout>`),
-		regexp.MustCompile(`(?is)<local-command-caveat\b[^>]*>.*?</local-command-caveat>`),
-		regexp.MustCompile(`(?is)<conversation_history\b[^>]*>.*?</conversation_history>`),
-		regexp.MustCompile(`(?is)<system-reminder\b[^>]*>.*?</system-reminder>`),
-		regexp.MustCompile(`(?is)<codeg-now\b[^>]*>.*?</codeg-now>`),
-		regexp.MustCompile(`(?is)<skill\b[^>]*>.*?</skill>`),
-	}
+	stripHostBlockRes = sync.OnceValue(func() []*regexp.Regexp {
+		return []*regexp.Regexp{
+			regexp.MustCompile(`(?is)<ide_opened_file\b[^>]*>.*?</ide_opened_file>`),
+			regexp.MustCompile(`(?is)<ide_selection\b[^>]*>.*?</ide_selection>`),
+			regexp.MustCompile(`(?is)<task-notification\b[^>]*>.*?</task-notification>`),
+			regexp.MustCompile(`(?is)<local-command-stdout\b[^>]*>.*?</local-command-stdout>`),
+			regexp.MustCompile(`(?is)<local-command-caveat\b[^>]*>.*?</local-command-caveat>`),
+			regexp.MustCompile(`(?is)<conversation_history\b[^>]*>.*?</conversation_history>`),
+			regexp.MustCompile(`(?is)<system-reminder\b[^>]*>.*?</system-reminder>`),
+			regexp.MustCompile(`(?is)<codeg-now\b[^>]*>.*?</codeg-now>`),
+			regexp.MustCompile(`(?is)<skill\b[^>]*>.*?</skill>`),
+		}
+	})
 
 	// Attachment placeholders such as `[image]` or `[image: screenshot.png]` emitted by hosts.
-	stripAttachmentPlaceholderRe = regexp.MustCompile(`(?i)\[(?:image|img|file|attachment|screenshot|audio|video)(?:\s*(?::[^\]]*|#?\d+))?\]`)
+	stripAttachmentPlaceholderRe = lazyPattern(`(?i)\[(?:image|img|file|attachment|screenshot|audio|video)(?:\s*(?::[^\]]*|#?\d+))?\]`)
 
-	// Known non-user-facing tool names that Wake concatenates into role='assistant' rows as
+	// Known non-user-facing tool names that clients serialize into role='assistant' rows as
 	// " <ToolName> <args/summary>" when the assistant invokes a tool without emitting prose.
-	wakePureToolNames = map[string]bool{
+	pureToolNames = map[string]bool{
 		// Claude Code / Factory
 		"Bash": true, "Read": true, "Edit": true, "Write": true, "MultiEdit": true,
 		"NotebookEdit": true, "Grep": true, "Glob": true, "LS": true, "Skill": true,
@@ -60,24 +70,24 @@ var (
 	}
 )
 
-// isWakePureToolCall detects assistant rows emitted by Wake when the model ran a tool
+// isPureToolCall detects assistant rows emitted when the model ran a tool
 // without outputting user-facing prose. Older rows use leading whitespace + tool name + args;
 // current rows put each call on its own line (often after an empty first line) with no indent.
-func isWakePureToolCall(raw string) bool {
+func isPureToolCall(raw string) bool {
 	if raw == "" {
 		return false
 	}
 	if raw[0] == ' ' || raw[0] == '\t' {
-		tok, _ := splitWakeToolToken(strings.TrimLeft(raw, " \t"))
-		if isWakeToolName(tok) {
+		tok, _ := splitToolToken(strings.TrimLeft(raw, " \t"))
+		if isToolName(tok) {
 			return true
 		}
 	}
-	stripped, found := stripEmbeddedWakeToolCalls(raw)
+	stripped, found := stripEmbeddedToolCalls(raw)
 	return found && strings.TrimSpace(stripped) == ""
 }
 
-func splitWakeToolToken(s string) (tok, rest string) {
+func splitToolToken(s string) (tok, rest string) {
 	tok = s
 	if idx := strings.IndexAny(s, " \t\r\n("); idx >= 0 {
 		tok = s[:idx]
@@ -86,8 +96,8 @@ func splitWakeToolToken(s string) (tok, rest string) {
 	return tok, rest
 }
 
-func isWakeToolName(tok string) bool {
-	return tok != "" && (wakePureToolNames[tok] ||
+func isToolName(tok string) bool {
+	return tok != "" && (pureToolNames[tok] ||
 		strings.HasPrefix(tok, "mcp__") ||
 		strings.HasPrefix(tok, "mcp_") ||
 		strings.HasPrefix(tok, "default_api:"))
@@ -95,7 +105,7 @@ func isWakeToolName(tok string) bool {
 
 var (
 	// CLI names that are not English words, so "Bash <name> ..." is always a command.
-	wakeShellCommands = map[string]bool{
+	shellCommands = map[string]bool{
 		"cd": true, "ls": true, "sed": true, "rg": true, "grep": true, "git": true, "gofmt": true,
 		"npm": true, "npx": true, "pnpm": true, "yarn": true, "bun": true, "deno": true, "node": true,
 		"nodejs": true, "python": true, "python3": true, "py": true, "uv": true, "pip": true,
@@ -108,56 +118,56 @@ var (
 	}
 	// CLI names that double as English words ("Bash test failed"); they only count when
 	// the next token is an argument (flag, path, quote, number) or shell syntax follows.
-	wakeAmbiguousShellCommands = map[string]bool{
+	ambiguousShellCommands = map[string]bool{
 		"go": true, "find": true, "head": true, "tail": true, "touch": true, "timeout": true,
 		"test": true, "start": true, "sleep": true, "until": true, "for": true, "while": true,
 		"if": true, "which": true, "where": true, "tree": true, "kill": true, "dir": true,
 		"type": true, "set": true, "source": true, "sort": true, "diff": true, "env": true,
 		"make": true, "file": true,
 	}
-	wakeShellArgRe = regexp.MustCompile(`^(?:-|["'./~$\[(]|[0-9]|[A-Za-z]:[\\/])|[/\\=*]`)
+	shellArgRe = lazyPattern(`^(?:-|["'./~$\[(]|[0-9]|[A-Za-z]:[\\/])|[/\\=*]`)
 	// Subcommands after "go" are plain words, so accept the common ones explicitly.
-	wakeGoSubcommands = map[string]bool{
+	goSubcommands = map[string]bool{
 		"build": true, "test": true, "vet": true, "run": true, "mod": true, "env": true,
 		"install": true, "list": true, "version": true, "fmt": true, "get": true, "generate": true,
 		"tool": true, "work": true, "clean": true, "doc": true,
 	}
 	// Shell syntax that natural prose almost never contains.
-	wakeShellSyntaxRe = regexp.MustCompile(`;\s*(?:do|done|then|fi)\b|<<-?\s*['"]?[A-Za-z_]+['"]?|\s&&\s|\s\|\|\s|\s\|\s*[a-z]|2>&1|2>/dev/null|>\s*/dev/null|\$\(`)
+	shellSyntaxRe = lazyPattern(`;\s*(?:do|done|then|fi)\b|<<-?\s*['"]?[A-Za-z_]+['"]?|\s&&\s|\s\|\|\s|\s\|\s*[a-z]|2>&1|2>/dev/null|>\s*/dev/null|\$\(`)
 	// A hyphenated lowercase CLI name such as ego-browser, cua-driver or lark-cli.
-	wakeCLINameRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9._]*-[a-z0-9._-]+$`)
-	wakeDrivePathRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
-	wakeExecJSRe    = regexp.MustCompile(`^(?:// @exec:|await\s|const\s|let\s|var\s|for\s*\(|[A-Za-z_$][\w$.]*\(|\(|\[)`)
-	wakeEnvAssignRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	cliNameRe   = lazyPattern(`^[a-z0-9][a-z0-9._]*-[a-z0-9._-]+$`)
+	drivePathRe = lazyPattern(`^[A-Za-z]:[\\/]`)
+	execJSRe    = lazyPattern(`^(?:// @exec:|await\s|const\s|let\s|var\s|for\s*\(|[A-Za-z_$][\w$.]*\(|\(|\[)`)
+	envAssignRe = lazyPattern(`^[A-Za-z_][A-Za-z0-9_]*=`)
 	// Compound identifiers (ToolSearch, TodoWrite, run_command) never open an English sentence.
-	wakeCompoundToolRe = regexp.MustCompile(`^[A-Za-z][a-z0-9]*(?:_[A-Za-z0-9-]+|[A-Z][a-z0-9]+)+$`)
-	wakeHeredocRe      = regexp.MustCompile(`<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?`)
+	compoundToolRe = lazyPattern(`^[A-Za-z][a-z0-9]*(?:_[A-Za-z0-9-]+|[A-Z][a-z0-9]+)+$`)
+	heredocRe      = lazyPattern(`<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?`)
 )
 
 func looksLikeShellCommand(rest string) bool {
 	if rest == "" {
 		return false
 	}
-	first, args := splitWakeToolToken(rest)
+	first, args := splitToolToken(rest)
 	first = strings.Trim(first, `"'`)
-	if lower := strings.ToLower(first); wakeAmbiguousShellCommands[lower] {
-		next, _ := splitWakeToolToken(args)
-		if wakeShellArgRe.MatchString(next) || (lower == "go" && wakeGoSubcommands[next]) {
+	if lower := strings.ToLower(first); ambiguousShellCommands[lower] {
+		next, _ := splitToolToken(args)
+		if shellArgRe().MatchString(next) || (lower == "go" && goSubcommands[next]) {
 			return true
 		}
-		return wakeShellSyntaxRe.MatchString(rest)
+		return shellSyntaxRe().MatchString(rest)
 	}
 	switch {
-	case wakeShellCommands[strings.ToLower(first)],
-		wakeEnvAssignRe.MatchString(first),
-		wakeCLINameRe.MatchString(first),
-		wakeDrivePathRe.MatchString(first),
+	case shellCommands[strings.ToLower(first)],
+		envAssignRe().MatchString(first),
+		cliNameRe().MatchString(first),
+		drivePathRe().MatchString(first),
 		strings.HasPrefix(first, "./"), strings.HasPrefix(first, "../"),
 		strings.HasPrefix(first, "/"), strings.HasPrefix(first, "~/"),
 		strings.HasPrefix(first, "$"):
 		return true
 	}
-	return wakeShellSyntaxRe.MatchString(rest)
+	return shellSyntaxRe().MatchString(rest)
 }
 
 // looksLikePathArg accepts an absolute path (spaces allowed) or a single token that is
@@ -166,7 +176,7 @@ func looksLikePathArg(rest string) bool {
 	if rest == "" {
 		return false
 	}
-	if wakeDrivePathRe.MatchString(rest) || strings.HasPrefix(rest, `\\`) ||
+	if drivePathRe().MatchString(rest) || strings.HasPrefix(rest, `\\`) ||
 		strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, "~/") ||
 		strings.HasPrefix(rest, "./") || strings.HasPrefix(rest, "../") {
 		return true
@@ -177,12 +187,12 @@ func looksLikePathArg(rest string) bool {
 	return strings.ContainsAny(rest, `/\*`)
 }
 
-// isWakeToolCallLine reports whether a single unindented line is a Wake tool-call row.
+// isToolCallLine reports whether a single unindented line is a tool-call row.
 // Plain tool words are ambiguous with prose ("Bash script failed", "Read the docs"),
 // so each tool family only matches when its arguments carry an unambiguous machine shape.
-func isWakeToolCallLine(line string) bool {
-	tok, rest := splitWakeToolToken(strings.TrimSpace(line))
-	if !isWakeToolName(tok) {
+func isToolCallLine(line string) bool {
+	tok, rest := splitToolToken(strings.TrimSpace(line))
+	if !isToolName(tok) {
 		return false
 	}
 	if strings.HasPrefix(tok, "mcp__") || strings.HasPrefix(tok, "default_api:") || strings.HasPrefix(rest, "{") {
@@ -190,7 +200,7 @@ func isWakeToolCallLine(line string) bool {
 	}
 	switch tok {
 	case "exec":
-		return wakeExecJSRe.MatchString(rest)
+		return execJSRe().MatchString(rest)
 	case "Bash", "shell", "shell_command", "exec_command", "Monitor":
 		return looksLikeShellCommand(rest)
 	case "Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Grep", "Glob", "LS":
@@ -200,14 +210,14 @@ func isWakeToolCallLine(line string) bool {
 	}
 	// Compound names carry a short English step title or query instead of JSON; a CJK
 	// argument is more likely Chinese prose that mentions the tool, so it is kept.
-	return wakeCompoundToolRe.MatchString(tok) && rest != "" && !containsCJK(rest)
+	return compoundToolRe().MatchString(tok) && rest != "" && !containsCJK(rest)
 }
 
-// wakeToolCallEnd returns the index just past the tool-call block that starts at lines[i],
+// toolCallEnd returns the index just past the tool-call block that starts at lines[i],
 // absorbing heredoc bodies and multi-line JSON payloads.
-func wakeToolCallEnd(lines []string, i int) int {
+func toolCallEnd(lines []string, i int) int {
 	line := lines[i]
-	if m := wakeHeredocRe.FindStringSubmatch(line); m != nil {
+	if m := heredocRe().FindStringSubmatch(line); m != nil {
 		for j := i + 1; j < len(lines); j++ {
 			if strings.TrimSpace(lines[j]) == m[1] {
 				return j + 1
@@ -215,7 +225,7 @@ func wakeToolCallEnd(lines []string, i int) int {
 		}
 		return i + 1
 	}
-	_, rest := splitWakeToolToken(strings.TrimSpace(line))
+	_, rest := splitToolToken(strings.TrimSpace(line))
 	if !strings.HasPrefix(rest, "{") {
 		return i + 1
 	}
@@ -249,9 +259,9 @@ func jsonDepth(s string, depth int) int {
 	return depth
 }
 
-// stripEmbeddedWakeToolCalls removes Wake tool-call rows that follow assistant prose on
+// stripEmbeddedToolCalls removes tool-call rows that follow assistant prose on
 // their own lines, keeping the prose. Fenced code blocks are left for fencedBlockRe.
-func stripEmbeddedWakeToolCalls(text string) (string, bool) {
+func stripEmbeddedToolCalls(text string) (string, bool) {
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	kept := make([]string, 0, len(lines))
 	inFence, found := false, false
@@ -259,9 +269,9 @@ func stripEmbeddedWakeToolCalls(text string) (string, bool) {
 		line := lines[i]
 		if strings.HasPrefix(strings.TrimSpace(line), "```") {
 			inFence = !inFence
-		} else if !inFence && line != "" && line[0] != ' ' && line[0] != '\t' && isWakeToolCallLine(line) {
+		} else if !inFence && line != "" && line[0] != ' ' && line[0] != '\t' && isToolCallLine(line) {
 			found = true
-			i = wakeToolCallEnd(lines, i)
+			i = toolCallEnd(lines, i)
 			continue
 		}
 		kept = append(kept, line)
@@ -283,7 +293,7 @@ func containsCJK(s string) bool {
 }
 
 // PrepareForConsolidation strips injected blocks, redacts secrets, drops host XML system frames,
-// Wake pure tool-call assistant shells, attachment-only placeholders, folds bulky code blocks,
+// pure tool-call assistant shells, attachment-only placeholders, folds bulky code blocks,
 // and drops tool/system outputs or pure filler chatter,
 // WITHOUT discarding short substantive interjections so adjacent user messages can be merged first.
 // Returns ("", false) when the message is pure noise and should be skipped completely.
@@ -295,30 +305,33 @@ func PrepareForConsolidation(role, text string) (string, bool) {
 
 	sanitized := redact.Sanitize(text)
 	if r == "assistant" {
-		if isWakePureToolCall(sanitized) {
+		if isPureToolCall(sanitized) {
 			return "", false
 		}
-		sanitized, _ = stripEmbeddedWakeToolCalls(sanitized)
+		sanitized, _ = stripEmbeddedToolCalls(sanitized)
 	}
 
 	clean := strings.TrimSpace(sanitized)
 	if clean == "" {
 		return "", false
 	}
-	for _, re := range stripHostBlockRes {
+	for _, re := range stripHostBlockRes() {
 		clean = re.ReplaceAllString(clean, "")
 	}
-	clean = stripAttachmentPlaceholderRe.ReplaceAllString(clean, " ")
+	clean = stripAttachmentPlaceholderRe().ReplaceAllString(clean, " ")
 	clean = strings.TrimSpace(clean)
 	if clean == "" {
 		return "", false
 	}
-	if xmlWrapperStart.MatchString(clean) || strings.HasPrefix(clean, "The following is a <SYSTEM_MESSAGE>") {
+	if r == "user" && hostprompt.AppGenerated(clean) {
+		return "", false
+	}
+	if xmlWrapperStart().MatchString(clean) || strings.HasPrefix(clean, "The following is a <SYSTEM_MESSAGE>") {
 		return "", false
 	}
 
 	// Fold long fenced code blocks so consolidation models see intent/decisions instead of raw code dumps.
-	clean = fencedBlockRe.ReplaceAllStringFunc(clean, func(block string) string {
+	clean = fencedBlockRe().ReplaceAllStringFunc(clean, func(block string) string {
 		lines := strings.Count(block, "\n")
 		if lines > 6 || len([]rune(block)) > 300 {
 			return "[code block omitted]"
@@ -327,7 +340,7 @@ func PrepareForConsolidation(role, text string) (string, bool) {
 	})
 
 	clean = collapseWhitespace(clean)
-	if clean == "" || chatterOnlyRe.MatchString(clean) || shortChoiceReplyRe.MatchString(clean) {
+	if clean == "" || chatterOnlyRe().MatchString(clean) || shortChoiceReplyRe().MatchString(clean) {
 		return "", false
 	}
 	return clean, true
@@ -338,8 +351,12 @@ func PrepareForConsolidation(role, text string) (string, bool) {
 // Substantive CJK directives (e.g. "说中文", "别删表", "你只给方案") carry full meaning in >=3 runes,
 // whereas ASCII-only fragments require >=8 runes to avoid noisy stubs.
 func FinalizeForConsolidation(clean string) (string, bool) {
+	return finalizeTurn("", clean)
+}
+
+func finalizeTurn(role, clean string) (string, bool) {
 	clean = collapseWhitespace(clean)
-	if clean == "" || chatterOnlyRe.MatchString(clean) || shortChoiceReplyRe.MatchString(clean) {
+	if clean == "" || chatterOnlyRe().MatchString(clean) || shortChoiceReplyRe().MatchString(clean) {
 		return "", false
 	}
 	runes := []rune(clean)
@@ -351,7 +368,13 @@ func FinalizeForConsolidation(clean string) (string, bool) {
 		return "", false
 	}
 	if len(runes) > defaultMaxCleanRunes {
-		clean = string(runes[:defaultMaxCleanRunes]) + "…"
+		if role == "user" {
+			// A final correction can follow a long paste or be merged into it.
+			const head = defaultMaxCleanRunes * 2 / 3
+			clean = string(runes[:head]) + "…" + string(runes[len(runes)-(defaultMaxCleanRunes-head-1):])
+		} else {
+			clean = string(runes[:defaultMaxCleanRunes]) + "…"
+		}
 	}
 	return clean, true
 }
@@ -364,7 +387,7 @@ func CleanForConsolidation(role, text string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return FinalizeForConsolidation(clean)
+	return finalizeTurn(role, clean)
 }
 
 func collapseWhitespace(s string) string {

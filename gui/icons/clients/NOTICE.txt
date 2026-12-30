@@ -1,0 +1,65 @@
+Client logos in Pro Memory
+
+The 37 PNGs for the Wake roster are 64px builds of the client marks in
+https://github.com/iAmCorey/Wake/tree/9b618299401a4f4abb1281166284df633e1d5653/crates/wake/assets/brands
+The source includes marks from Lobe Icons and client publishers. Filenames
+follow the local source IDs. The -light suffix is for light backgrounds.
+
+Alma and Finch marks are from the Wake v0.11.8 roster
+https://github.com/iAmCorey/Wake/tree/a728a5841b181d6869ebcbf44b7525bada86e594/crates/wake-core/assets/brands
+
+TRAE (trae_cn.png) is the color mark from @lobehub/icons-static-png 2.13.0
+https://cdn.jsdelivr.net/npm/@lobehub/icons-static-png@2.13.0/light/trae-color.png
+
+Factory Droid (factory.png) uses the Factory application icon
+https://factory.com/apple-touch-icon.png
+
+Trademarks and product identities belong to their respective owners.
+Marks identify the originating clients and imply no endorsement.
+
+Wake
+MIT License
+
+Copyright (c) 2026 Corey Chiu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Lobe Icons
+https://github.com/lobehub/lobe-icons
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

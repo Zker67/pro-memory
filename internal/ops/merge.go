@@ -22,16 +22,21 @@ func MergeFacts(st *store.Store, cfg config.Config, keepID, content string, othe
 		return store.Fact{}, fmt.Errorf("%w: %s", store.ErrFactNotActive, keepID)
 	}
 	var gone []store.Fact
+	seen := map[string]bool{keepID: true}
 	for _, id := range others {
-		if id == keepID {
+		if seen[id] {
 			continue
 		}
+		seen[id] = true
 		f, err := st.GetFact(id)
 		if err != nil {
 			return store.Fact{}, err
 		}
 		if f.Status != store.StatusActive {
 			return store.Fact{}, fmt.Errorf("%w: %s", store.ErrFactNotActive, id)
+		}
+		if f.Scope != keep.Scope || f.ProjectKey != keep.ProjectKey {
+			return store.Fact{}, errors.New("merge requires facts from the same scope and project")
 		}
 		gone = append(gone, f)
 	}
@@ -59,7 +64,7 @@ func MergeFacts(st *store.Store, cfg config.Config, keepID, content string, othe
 			return result, err
 		}
 	}
-	return result, refreshOwners(st, cfg, gone, []store.Fact{result})
+	return result, RefreshFactChanges(st, cfg, gone, []store.Fact{result})
 }
 
 // SplitFact replaces an over-long fact by several: the first part becomes its new version (keeping

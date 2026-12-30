@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Zker67/pro-memory/internal/project"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 func TestMigrateV2ToV3AndProjectRegistry(t *testing.T) {
@@ -58,7 +59,7 @@ func TestUpsertProjectColdStartAndHubChildren(t *testing.T) {
 	}
 	defer st.Close()
 
-	ws := t.TempDir()
+	ws := testutil.TempProject(t)
 	hubID := project.Resolve(ws)
 	if _, err := st.UpsertProjectRecord(ProjectRecord{
 		Key:     hubID.Key,

@@ -2,15 +2,16 @@ package doctor
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Zker67/pro-memory/internal/collector"
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/hook"
 	"github.com/Zker67/pro-memory/internal/llm"
+	"github.com/Zker67/pro-memory/internal/native"
 	"github.com/Zker67/pro-memory/internal/store"
 	"github.com/Zker67/pro-memory/internal/syncer"
 	"github.com/Zker67/pro-memory/internal/tidy"
@@ -54,12 +55,10 @@ func RunWithHooks(homeDir string, cfg config.Config, hosts []hook.HostStatus) Re
 
 	// 2. SQLite + FTS5 check
 	var (
-		stats       store.Stats
-		hasStore    bool
-		lastErrMsg  string
-		lastErrAt   int64
-		wakeLatest  int64
-		hasWakeInfo bool
+		stats      store.Stats
+		hasStore   bool
+		lastErrMsg string
+		lastErrAt  int64
 	)
 	st, err := store.OpenReadOnly(homeDir, config.StateDBPath(homeDir))
 	if err != nil {
@@ -94,35 +93,9 @@ func RunWithHooks(homeDir string, cfg config.Config, hosts []hook.HostStatus) Re
 		}
 	}
 
-	// 3. Collector source check
-	wake := collector.NewWakeAdapter(cfg.Collector)
-	if wake.Available() {
-		if latest, err := wake.LatestCursor(); err == nil {
-			wakeLatest = latest
-			hasWakeInfo = true
-			rep.Checks = append(rep.Checks, Check{
-				Name:   "collector_wake",
-				Status: "ok",
-				Detail: fmt.Sprintf("readable (%s, latest message id=%d)", cfg.Collector.WakeDBPath, latest),
-			})
-		} else {
-			rep.Checks = append(rep.Checks, Check{Name: "collector_wake", Status: "warn", Detail: err.Error()})
-		}
-	} else {
-		status := "warn"
-		if cfg.Collector.Mode == "hook" {
-			status = "ok"
-		}
-		rep.Checks = append(rep.Checks, Check{
-			Name:   "collector_wake",
-			Status: status,
-			Detail: "Wake DB not found; using hook-capture fallback when hooks are installed",
-		})
-	}
-
-	// 4. Sync pipeline health & lag observability
+	rep.Checks = append(rep.Checks, nativeCheck(cfg, st))
 	if hasStore {
-		rep.Checks = append(rep.Checks, buildSyncPipelineCheck(stats, lastErrMsg, lastErrAt, wakeLatest, hasWakeInfo))
+		rep.Checks = append(rep.Checks, buildSyncPipelineCheck(stats, lastErrMsg, lastErrAt))
 	}
 
 	// 4. LLM consolidator readiness (secret-safe)
@@ -164,19 +137,110 @@ func RunWithHooks(homeDir string, cfg config.Config, hosts []hook.HostStatus) Re
 		})
 	}
 
-	rep.Checks = append(rep.Checks, buildHostCoverageCheck(wake, st, rep.Hooks))
+	rep.Checks = append(rep.Checks, buildHostCoverageCheck(cfg, st, rep.Hooks))
 	return rep
 }
 
-func buildSyncPipelineCheck(stats store.Stats, lastErrMsg string, lastErrAt int64, wakeLatest int64, hasWake bool) Check {
-	var wakeLag int64
-	if hasWake && wakeLatest > 0 {
-		if curStr := stats.Watermarks[collector.WakeSourceName]; curStr != "" {
-			if cur, err := strconv.ParseInt(curStr, 10, 64); err == nil && wakeLatest > cur {
-				wakeLag = wakeLatest - cur
+// Probe only authorized directory entries, never opening session files.
+func readableDirectory(root string) bool {
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	dir, err := os.Open(root)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	_, err = dir.Readdirnames(1)
+	return err == nil || err == io.EOF
+}
+
+func nativeCheck(cfg config.Config, st *store.Store) Check {
+	check := Check{Name: "collector_native", Status: "ok"}
+	roots := cfg.Collector.ActiveRoots()
+	switch {
+	case !cfg.Service.Enabled:
+		check.Detail = "service disabled"
+	case cfg.Collector.Mode == "off":
+		check.Detail = "native collection disabled"
+	case len(roots) == 0:
+		check.Status, check.Detail = "warn", "no active session directories; configure collector.root.<host>"
+	default:
+		var sources []string
+		for _, host := range config.GrantKeys(roots, "") {
+			if root := roots[host]; root != "" {
+				status := "readable"
+				if !readableDirectory(root) {
+					check.Status, status = "warn", "unavailable"
+				}
+				sources = append(sources, host+"="+status)
 			}
 		}
+		check.Detail = strings.Join(sources, ", ")
 	}
+	if hint := cfg.Collector.MigrationHint(); hint != "" {
+		check.Detail += "; " + hint
+	}
+	if st == nil {
+		check.Status, check.Detail = "warn", check.Detail+"; local state unavailable"
+		return check
+	}
+	h, err := st.NativeHealth()
+	if err != nil {
+		check.Status, check.Detail = "warn", check.Detail+"; native history unavailable"
+		return check
+	}
+	if h.Legacy > 0 {
+		check.Status = "warn"
+		check.Detail += fmt.Sprintf("; legacy captures awaiting review=%d", h.Legacy)
+	}
+	if !cfg.Service.Enabled || len(roots) == 0 {
+		return check
+	}
+	// Prefer the same grant-scoped checkpoints used by the workbench.
+	// Older previews have only one global health snapshot.
+	var current store.NativeHealth
+	var checked int
+	for id, root := range roots {
+		state, err := native.ReadSourceHealth(st, id, root)
+		if err != nil {
+			check.Status = "warn"
+			continue
+		}
+		if state.CheckedAt == 0 {
+			continue
+		}
+		checked++
+		current.LastScan = max(current.LastScan, state.CheckedAt)
+		current.Files += int64(state.Files)
+		current.Errors += int64(state.Errors)
+		if state.Unavailable || state.Files == 0 {
+			check.Status = "warn"
+		}
+	}
+	if checked > 0 {
+		counts, err := st.SourceCounts(roots)
+		if err != nil || checked != len(roots) {
+			check.Status = "warn"
+		}
+		for _, c := range counts {
+			current.Unassigned += c.Unassigned
+		}
+		h = current
+	}
+	last := "never"
+	if h.LastScan > 0 {
+		last = time.Unix(h.LastScan, 0).Format(time.RFC3339)
+	}
+	if h.LastScan == 0 || h.Errors > 0 || h.Unassigned > 0 || h.Files == 0 {
+		check.Status = "warn"
+	}
+	check.Detail += fmt.Sprintf("; last_scan=%s, files=%d, errors=%d, unassigned=%d", last, h.Files, h.Errors, h.Unassigned)
+	return check
+}
+
+func buildSyncPipelineCheck(stats store.Stats, lastErrMsg string, lastErrAt int64) Check {
 	lastSyncTS, _ := strconv.ParseInt(stats.Watermarks[hook.LastSyncWatermarkKey], 10, 64)
 	lastSpawnTS, _ := strconv.ParseInt(stats.Watermarks[hook.LastSpawnWatermarkKey], 10, 64)
 	lastSyncStr := "never"
@@ -184,6 +248,9 @@ func buildSyncPipelineCheck(stats store.Stats, lastErrMsg string, lastErrAt int6
 		lastSyncStr = time.Unix(lastSyncTS, 0).Format(time.RFC3339)
 	}
 
+	if stats.ReviewSyncJobs > 0 {
+		return Check{Name: "sync_pipeline", Status: "warn", Detail: fmt.Sprintf("%d project batches claimed or awaiting review; inspect pro-memory sync --list-paused after sync stops. Bulk retries exclude uncertain outcomes.", stats.ReviewSyncJobs)}
+	}
 	if stats.PausedSyncJobs > 0 {
 		return Check{Name: "sync_pipeline", Status: "warn", Detail: fmt.Sprintf("%d paused project batches; inspect them with pro-memory sync --list-paused, then run pro-memory sync --retry-failed or drop one with --drop-paused <id>", stats.PausedSyncJobs)}
 	}
@@ -195,19 +262,19 @@ func buildSyncPipelineCheck(stats store.Stats, lastErrMsg string, lastErrAt int6
 		return Check{
 			Name:   "sync_pipeline",
 			Status: "warn",
-			Detail: fmt.Sprintf("last sync error at %s: %s (last_ok=%s, wake_lag=%d, queued=%d)", errAtStr, lastErrMsg, lastSyncStr, wakeLag, stats.PendingQueue),
+			Detail: fmt.Sprintf("last sync error at %s: %s (last_ok=%s, queued=%d)", errAtStr, lastErrMsg, lastSyncStr, stats.PendingQueue),
 		}
 	}
-	if lastSpawnTS > 0 && lastSyncTS > 0 && lastSpawnTS-lastSyncTS > 1800 && (wakeLag > 0 || stats.PendingQueue > 0 || stats.PendingSyncJobs > 0) {
+	if lastSpawnTS > 0 && lastSyncTS > 0 && lastSpawnTS-lastSyncTS > 1800 && (stats.PendingQueue > 0 || stats.PendingSyncJobs > 0) {
 		return Check{
 			Name:   "sync_pipeline",
 			Status: "warn",
-			Detail: fmt.Sprintf("background sync stalled (last_sync=%s, last_spawn=%s, wake_lag=%d, queued=%d; inspect sync.log or run `pro-memory sync`)", lastSyncStr, time.Unix(lastSpawnTS, 0).Format(time.RFC3339), wakeLag, stats.PendingQueue),
+			Detail: fmt.Sprintf("background sync stalled (last_sync=%s, last_spawn=%s, queued=%d; inspect sync.log or run `pro-memory sync`)", lastSyncStr, time.Unix(lastSpawnTS, 0).Format(time.RFC3339), stats.PendingQueue),
 		}
 	}
 	return Check{
 		Name:   "sync_pipeline",
 		Status: "ok",
-		Detail: fmt.Sprintf("healthy (last_sync=%s, wake_lag=%d, queued=%d)", lastSyncStr, wakeLag, stats.PendingQueue),
+		Detail: fmt.Sprintf("healthy (last_sync=%s, queued=%d)", lastSyncStr, stats.PendingQueue),
 	}
 }

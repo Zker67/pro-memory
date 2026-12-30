@@ -14,6 +14,22 @@ import (
 // OpenReadOnly lets diagnostics inspect an existing store without creating or
 // migrating it. A file URI is required for SQLite to enforce mode=ro.
 func OpenReadOnly(homeDir, dbPath string) (*Store, error) {
+	s, err := openExistingReadOnly(homeDir, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	// Diagnostics also require the memory FTS table. A history reader
+	// checks its own tables in its first query, without opening facts_fts.
+	rows, err := s.db.Query("SELECT rowid FROM facts_fts LIMIT 0")
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	return s, nil
+}
+
+func openExistingReadOnly(homeDir, dbPath string) (*Store, error) {
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, err
 	}
@@ -31,13 +47,6 @@ func OpenReadOnly(homeDir, dbPath string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	// A ping alone does not read the schema or check FTS availability.
-	rows, err := db.Query("SELECT rowid FROM facts_fts LIMIT 0")
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	_ = rows.Close()
 	return &Store{db: db, homeDir: homeDir}, nil
 }
 

@@ -75,16 +75,19 @@ var sortColumns = map[string]string{
 // project is in that realm (global facts belong to no realm and are kept only when Projects names
 // ScopeGlobal). Text is a literal, case-insensitive substring of the id, tags or content.
 type FactQuery struct {
-	View       string
-	Projects   []string
-	Realm      string
-	Categories []string
-	Flags      []string
-	Text       string
-	Sort       string
-	Asc        bool
-	Offset     int
-	Limit      int
+	// ExactID and EffectiveOnly narrow the result before counting and paging.
+	ExactID       string
+	EffectiveOnly bool
+	View          string
+	Projects      []string
+	Realm         string
+	Categories    []string
+	Flags         []string
+	Text          string
+	Sort          string
+	Asc           bool
+	Offset        int
+	Limit         int
 	// TombstoneDays bounds the trash view to recent deletions (<= 0: every deleted fact).
 	TombstoneDays int
 	// Now is the clock for expiry and windows (0: time.Now()).
@@ -228,6 +231,12 @@ func (f *sqlFilter) addFlags(flags []string, now int64) error {
 }
 
 func (f *sqlFilter) addListFilters(q FactQuery, now int64) (string, error) {
+	if q.ExactID != "" {
+		f.add("id = ?", q.ExactID)
+	}
+	if q.EffectiveOnly {
+		f.add("NOT (category = 'planned' AND expires_at > 0 AND expires_at <= ?)", now)
+	}
 	if cats := distinct(q.Categories); len(cats) > 0 {
 		args := make([]any, len(cats))
 		for i, c := range cats {

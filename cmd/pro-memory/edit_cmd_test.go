@@ -10,6 +10,7 @@ import (
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/testutil"
 	"github.com/Zker67/pro-memory/internal/tidy"
 )
 
@@ -20,13 +21,41 @@ func captureStdout(t *testing.T, fn func() error) (string, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Drain concurrently: Windows pipes can fill before fn finishes writing
+	// a help page or a long JSON response.
+	done := make(chan struct{})
+	var out []byte
+	var readErr error
+	go func() {
+		defer close(done)
+		defer r.Close()
+		out, readErr = io.ReadAll(r)
+	}()
 	old := os.Stdout
 	os.Stdout = w
-	runErr := fn()
-	os.Stdout = old
-	_ = w.Close()
-	out, _ := io.ReadAll(r)
+	runErr := func() error {
+		defer func() {
+			os.Stdout = old
+			_ = w.Close()
+			<-done
+		}()
+		return fn()
+	}()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
 	return string(out), runErr
+}
+
+func TestCaptureStdoutLargeResponse(t *testing.T) {
+	want := strings.Repeat("历史与原生记忆", 8192)
+	got, err := captureStdout(t, func() error {
+		_, err := io.WriteString(os.Stdout, want)
+		return err
+	})
+	if err != nil || got != want {
+		t.Fatalf("large CLI response was truncated: %d bytes, %v", len(got), err)
+	}
 }
 
 func TestEditAndRestoreCommands(t *testing.T) {
@@ -143,7 +172,7 @@ func TestTidyHygieneHidesDismissedFindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Chdir(home)
+	t.Chdir(testutil.ProjectDir(t, home))
 	out, err := captureStdout(t, func() error { return cmdTidy(home, cfg, []string{"--hygiene", "--global"}) })
 	if err != nil || !strings.Contains(out, long.ID) {
 		t.Fatalf("hygiene before dismissing: %q %v", out, err)

@@ -18,15 +18,16 @@ import (
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
-var tabNames = []string{"模型与召回", "服务与宿主", "预算与策略", "健康诊断"}
-var tabIcons = []string{"Bot", "Power", "Hourglass", "Activity"}
+var tabNames = []string{"模型与召回", "服务与宿主", "对话来源", "预算与策略", "健康诊断"}
+var tabIcons = []string{"Bot", "Power", "History", "Hourglass", "Activity"}
 
 // Tab indices exposed for direct navigation into a specific settings tab.
 const (
-	TabModels = iota
-	TabServiceHooks
-	TabPolicy
-	TabDoctor
+	TabModels       = model.SettingsModels
+	TabServiceHooks = model.SettingsServiceHooks
+	TabSources      = model.SettingsSources
+	TabPolicy       = model.SettingsPolicy
+	TabDoctor       = model.SettingsDoctor
 )
 
 var (
@@ -39,12 +40,18 @@ var (
 
 // Dialog is the settings dialog, opened from the foot of the rail (Ctrl+,).
 func Dialog(m *model.Model) {
+	ui.Watch(m.SettingsOpen.Get, func(open, _ bool) {
+		if !open {
+			m.SourceSettings.Set(nil)
+		}
+	})
 	kit.Sheet(m.SettingsOpen, "设置", 1000, 720, func() { View(m) })
 }
 
 // View is the content of the settings dialog: its tabs and their panels.
 func View(m *model.Model) {
 	tab := m.SettingsTab
+	sourceDraft := sourceForm(m)
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch)).Children(func() {
 		ui.Column().Style(s.Width(190), s.NoShrink(true), s.Gap(2), s.Padding(16, 10), s.Background(theme.Muted), s.BorderWidth(0, 1, 0, 0), s.BorderColor(theme.Line)).Children(func() {
 			ui.Text("设置").Style(kit.PageHead, s.Padding(0, 10, 10, 10))
@@ -58,7 +65,13 @@ func View(m *model.Model) {
 		})
 		ui.Column().Style(kit.Fill).Children(func() {
 			kit.SheetHead(func() string { return tabNames[tab.Get()] }, m.SettingsOpen)
-			ui.TabPanels(tab, func() { models(m) }, func() { hooks(m) }, func() { policy(m) }, func() { doctor(m) })
+			ui.TabPanels(tab,
+				func() { models(m) },
+				func() { hooks(m) },
+				func() { scroll(func() { sources(sourceDraft) }) },
+				func() { policy(m) },
+				func() { doctor(m) },
+			)
 		})
 	})
 }
@@ -226,7 +239,6 @@ func policy(m *model.Model) {
 		{Key: "sync.idle_grace_seconds", Label: "空闲等待（秒）", Hint: "对话安静这么久才开始整理", Kind: kNum, Min: 0, Max: 3600, Step: 10},
 		{Key: "sync.max_wait_seconds", Label: "最长等待（秒）", Kind: kNum, Min: 10, Max: 7200, Step: 10},
 		{Key: "sync.cooldown_seconds", Label: "两次整理的间隔（秒）", Kind: kNum, Min: 0, Max: 86400, Step: 30},
-		{Key: "collector.mode", Label: "对话来源", Kind: kChoice, Choices: []string{"auto", "wake", "hook"}, Names: map[string]string{"auto": "自动（Wake 优先）", "wake": "只用 Wake", "hook": "只用 Hook 采集"}},
 		{Key: "collector.skip_subagents", Label: "跳过子 Agent 对话", Kind: kBool},
 		{Key: "collector.final_assistant_only", Label: "只取每轮最后的回复", Kind: kBool},
 		{Key: "collector.codeg_db_path", Label: "Codeg 数据库路径", Hint: "用于过滤定时任务的提示词，须为绝对路径", Placeholder: "可选"},

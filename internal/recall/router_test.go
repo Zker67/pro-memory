@@ -16,6 +16,7 @@ import (
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/recall"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 func TestCrossProjectLocalAliasAndReferenceHint(t *testing.T) {
@@ -26,9 +27,9 @@ func TestCrossProjectLocalAliasAndReferenceHint(t *testing.T) {
 	}
 	defer st.Close()
 
-	projA := project.Resolve(filepath.Join(t.TempDir(), "app-a"))
-	projB := project.Resolve(filepath.Join(t.TempDir(), "cuepad"))
-	refC := project.Resolve(filepath.Join(t.TempDir(), "upstream-openhands"))
+	projA := project.Resolve(testutil.ProjectDir(t, filepath.Join(t.TempDir(), "app-a")))
+	projB := project.Resolve(testutil.ProjectDir(t, filepath.Join(t.TempDir(), "cuepad")))
+	refC := project.Resolve(testutil.ProjectDir(t, filepath.Join(t.TempDir(), "upstream-openhands")))
 
 	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: projA.Key, Name: projA.Name, Root: projA.Root, Role: project.RoleProject})
 	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: projB.Key, Name: projB.Name, Root: projB.Root, Role: project.RoleProject, Aliases: "桌面快捷面板", Summary: "Windows app launcher"})
@@ -77,11 +78,11 @@ func TestHubDirectoryJevSemanticRoutingAndHookTagging(t *testing.T) {
 	}
 	defer st.Close()
 
-	hubDir := t.TempDir()
+	hubDir := testutil.TempProject(t)
 	hubID := project.Resolve(hubDir)
-	chatDir := filepath.Join(hubDir, "4-qa-agent")
+	chatDir := testutil.ProjectDir(t, filepath.Join(hubDir, "4-qa-agent"))
 	chatID := project.Resolve(chatDir)
-	otherDir := filepath.Join(hubDir, "20037-steam-showcase")
+	otherDir := testutil.ProjectDir(t, filepath.Join(hubDir, "20037-steam-showcase"))
 	otherID := project.Resolve(otherDir)
 
 	_, _ = st.UpsertProjectRecord(store.ProjectRecord{Key: hubID.Key, Name: hubID.Name, Root: hubID.Root, Role: project.RoleHub, Summary: "Company workspace hub"})

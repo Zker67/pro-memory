@@ -105,6 +105,16 @@ func (p *page) factRead(key string) {
 		p.fullscreenButton()
 	}, func() {
 		ui.Row().Style(kit.Line, s.Gap(14), s.Wrap(true), s.GapY(6)).Children(func() {
+			ui.Show(active, func() {
+				kit.LinkButton("Search", "查看记忆来源", func() {
+					fact := p.fact()
+					target := model.Target{Page: model.PageMemories, View: "fact-evidence", Project: fact.ProjectKey, Item: fact.ID}
+					if target.Project == app.GlobalKey {
+						target.Project = ""
+					}
+					p.navigate(target)
+				})
+			})
 			kit.CopyID("ID", func() string { return shortID(p.fact().ID) }, func() string { return p.fact().ID })
 			kit.MetaItem("Clock", func() string {
 				f := p.fact()

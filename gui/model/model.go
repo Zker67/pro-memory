@@ -6,6 +6,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,7 +20,7 @@ import (
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
-// Page is one of the three pages, chosen by the tabs in the title bar; settings and the usage guide
+// Page is one of the pages, chosen by the tabs in the title bar; settings and the usage guide
 // open as dialogs from the foot of each page's navigation.
 type Page int
 
@@ -27,13 +28,30 @@ const (
 	PageMemories Page = iota
 	PageOrganize
 	PageProjects
+	PageHistory
 )
 
 // PageNames are the pages' titles, by Page.
-var PageNames = []string{"记忆", "整理", "项目"}
+var PageNames = []string{"记忆", "整理", "项目", "会话"}
 
 // PageIcons are the pages' icons, by Page.
-var PageIcons = []string{"Brain", "ListChecks", "FolderTree"}
+var PageIcons = []string{"Brain", "ListChecks", "FolderTree", "History"}
+
+// Dialog tabs are shared by direct navigation and the settings view.
+const (
+	SettingsModels = iota
+	SettingsServiceHooks
+	SettingsSources
+	SettingsPolicy
+	SettingsDoctor
+)
+
+// SearchRoute transfers a source filter and an optional stable identity.
+// The destination must re-check it against the current workspace.
+type SearchRoute struct {
+	Source string
+	Hit    app.SharedFindHit
+}
 
 // Target is where Navigate goes: a page, and what to show there. Empty fields leave the page's own
 // choice as it is.
@@ -50,7 +68,11 @@ type Target struct {
 	Item string
 	// Query fills the page's filter.
 	Query string
-	seq   int
+	Find  *SearchRoute
+	// MessageID narrows an exact authorized history reference in Item.
+	MessageID  int64
+	CharOffset int
+	seq        int
 }
 
 // Document keys of the memories page.
@@ -91,6 +113,9 @@ type Model struct {
 	ScanOpen    *ui.Signal[bool]
 	// Nav is the last place Navigate sent the window to; each page acts on the targets of its own page.
 	Nav *ui.Signal[Target]
+	// MemoryView identifies the visible memory tool. Unlike Nav it tracks local tab changes too.
+	MemoryView     *ui.Signal[string]
+	LibraryProject *ui.Signal[string] // active library owner, app.GlobalKey for global only
 	// RecallOpen shows the recall preview.
 	RecallOpen *ui.Signal[bool]
 	// Pending is what waits for a decision (WatchPending keeps it).
@@ -98,12 +123,17 @@ type Model struct {
 	// The settings and usage guide dialogs, opened from the foot of the rail.
 	SettingsOpen *ui.Signal[bool]
 	SettingsTab  *ui.Signal[int]
-	HelpOpen     *ui.Signal[bool]
+	// Each direct request has its own identity. nil means ordinary settings,
+	// an empty host shows all sources, and an ID selects that client's editor.
+	SourceSettings *ui.Signal[*string]
+	HelpOpen       *ui.Signal[bool]
 
 	// Platform hooks for open-at-login; main wires them to MyGo, tests can override them.
 	CanOpenAtLoginFn func() bool
-	GetOpenAtLoginFn func() bool
-	SetOpenAtLoginFn func(bool) error
+	// Preview builds can restrict original-file edits to generated fixtures.
+	AllowNativeEditFn func(path string) bool
+	GetOpenAtLoginFn  func() bool
+	SetOpenAtLoginFn  func(bool) error
 
 	prefsPath   string
 	fingerprint string
@@ -114,9 +144,11 @@ type Model struct {
 }
 
 type prefs struct {
-	Mode  string `json:"mode"`
-	Scope string `json:"scope"`
-	Page  int    `json:"page"`
+	// Resume stores target IDs by client and origin class, never paths or session IDs.
+	Resume map[string]string `json:"resume,omitempty"`
+	Mode   string            `json:"mode"`
+	Scope  string            `json:"scope"`
+	Page   int               `json:"page"`
 	// Panes holds each workbench's navigation and list widths, by page key.
 	Panes map[string][2]float32 `json:"panes,omitempty"`
 	// Views holds each page's navigation choice (view and project filter), by page key.
@@ -126,29 +158,32 @@ type prefs struct {
 // New makes the model for svc, with preferences kept in prefsDir ("" keeps none).
 func New(svc *app.Service, prefsDir string) *Model {
 	m := &Model{
-		Svc:           svc,
-		Page:          ui.NewSignal(PageMemories),
-		Scope:         ui.NewSignal(app.GlobalKey),
-		Mode:          ui.NewSignal(theme.ModeSystem),
-		Projects:      ui.NewSignalFunc[[]app.ProjectInfo](nil, nil),
-		Icons:         ui.NewSignalFunc[map[string]ui.ImageSource](nil, nil),
-		GlobalActive:  ui.NewSignal(int64(0)),
-		Config:        ui.NewSignalFunc(svc.Config(), nil),
-		SyncStatus:    ui.NewSignalFunc(app.SyncStatus{}, nil),
-		ServiceStatus: ui.NewSignalFunc(svc.ServiceStatus(), nil),
-		OpenAtLogin:   ui.NewSignal(false),
-		Revision:      ui.NewSignal(0),
-		LoadErr:       ui.NewSignal(""),
-		NotesDirty:    ui.NewSignal(false),
-		SyncBusy:      ui.NewSignal(""),
-		AddFactOpen:   ui.NewSignal(false),
-		ScanOpen:      ui.NewSignal(false),
-		SettingsOpen:  ui.NewSignal(false),
-		SettingsTab:   ui.NewSignal(0),
-		HelpOpen:      ui.NewSignal(false),
-		Nav:           ui.NewSignalFunc(Target{}, nil),
-		RecallOpen:    ui.NewSignal(false),
-		Pending:       ui.NewSignalFunc(Pending{}, nil),
+		Svc:            svc,
+		Page:           ui.NewSignal(PageMemories),
+		Scope:          ui.NewSignal(app.GlobalKey),
+		Mode:           ui.NewSignal(theme.ModeSystem),
+		Projects:       ui.NewSignalFunc[[]app.ProjectInfo](nil, nil),
+		Icons:          ui.NewSignalFunc[map[string]ui.ImageSource](nil, nil),
+		GlobalActive:   ui.NewSignal(int64(0)),
+		Config:         ui.NewSignalFunc(svc.Config(), nil),
+		SyncStatus:     ui.NewSignalFunc(app.SyncStatus{}, nil),
+		ServiceStatus:  ui.NewSignalFunc(svc.ServiceStatus(), nil),
+		OpenAtLogin:    ui.NewSignal(false),
+		Revision:       ui.NewSignal(0),
+		LoadErr:        ui.NewSignal(""),
+		NotesDirty:     ui.NewSignal(false),
+		SyncBusy:       ui.NewSignal(""),
+		AddFactOpen:    ui.NewSignal(false),
+		ScanOpen:       ui.NewSignal(false),
+		SettingsOpen:   ui.NewSignal(false),
+		SettingsTab:    ui.NewSignal(0),
+		SourceSettings: ui.NewSignal[*string](nil),
+		HelpOpen:       ui.NewSignal(false),
+		Nav:            ui.NewSignalFunc(Target{}, nil),
+		MemoryView:     ui.NewSignal(""),
+		LibraryProject: ui.NewSignal(""),
+		RecallOpen:     ui.NewSignal(false),
+		Pending:        ui.NewSignalFunc(Pending{}, nil),
 	}
 	if prefsDir != "" {
 		m.prefsPath = filepath.Join(prefsDir, "gui.json")
@@ -188,27 +223,54 @@ func (m *Model) SavePrefs() {
 	_ = os.WriteFile(m.prefsPath, raw, 0o600)
 }
 
-// Reload reads the registry, counts, config and sync status again and moves the revision.
+// Reload is synchronous for explicit actions. Poll-driven database refreshes
+// collect the same snapshot off the UI thread and discard superseded reads.
 func (m *Model) Reload() {
-	projects, err := m.Svc.Projects()
+	m.publish(m.load(), m.stamp())
+}
+
+type stateSnapshot struct {
+	projects          []app.ProjectInfo
+	loadErr, countErr error
+	active            int64
+	cfg               app.Config
+	status            app.SyncStatus
+	service           app.ServiceStatus
+}
+
+func (m *Model) load() stateSnapshot {
+	var snapshot stateSnapshot
+	snapshot.projects, snapshot.loadErr = m.Svc.Projects()
+	snapshot.active, snapshot.countErr = m.Svc.ActiveGlobalCount()
+	cfg, err := m.Svc.ReloadConfig()
+	snapshot.cfg = cfg
+	if err == nil {
+		snapshot.status, err = m.Svc.SyncStatus()
+	}
 	if err != nil {
-		m.LoadErr.Set(err.Error())
+		// History hides its contents while grants cannot be verified.
+		// Preserve the last configuration for pending settings edits.
+		snapshot.status = app.SyncStatus{LoadError: "读取采集与整理状态失败"}
+	}
+	snapshot.service = m.Svc.ServiceStatus()
+	return snapshot
+}
+
+func (m *Model) publish(snapshot stateSnapshot, stamp string) {
+	if snapshot.loadErr != nil {
+		m.LoadErr.Set(snapshot.loadErr.Error())
 	} else {
 		m.LoadErr.Set("")
-		m.Projects.Set(projects)
+		m.Projects.Set(snapshot.projects)
 	}
-	if st, err := m.Svc.Stats(""); err == nil {
-		m.GlobalActive.Set(st.GlobalActive)
+	if snapshot.countErr == nil {
+		m.GlobalActive.Set(snapshot.active)
 	}
-	if cfg, err := m.Svc.ReloadConfig(); err == nil {
-		m.Config.Set(cfg)
-	}
-	if ss, err := m.Svc.SyncStatus(); err == nil {
-		m.SyncStatus.Set(ss)
-	}
-	m.ServiceStatus.Set(m.Svc.ServiceStatus())
+	m.Config.Set(snapshot.cfg)
+	m.SyncStatus.Set(snapshot.status)
+	m.ServiceStatus.Set(snapshot.service)
 	m.RefreshOpenAtLogin()
-	m.fingerprint = m.stamp()
+	m.fingerprint = stamp
 	m.Revision.Update(func(n int) int { return n + 1 })
 }
 
@@ -242,12 +304,18 @@ func (m *Model) SetOpenAtLogin(on bool) error {
 	return nil
 }
 
-// OpenSettings opens the settings dialog on a specific tab index (0..3).
+// OpenSettings opens the settings dialog on a specific tab index.
 func (m *Model) OpenSettings(tab int) {
 	if tab >= 0 {
 		m.SettingsTab.Set(tab)
 	}
 	m.SettingsOpen.Set(true)
+}
+
+// OpenSourceSettings selects a transcript source without granting it access.
+func (m *Model) OpenSourceSettings(host string) {
+	m.SourceSettings.Set(&host)
+	m.OpenSettings(SettingsSources)
 }
 
 func (m *Model) stamp() string {
@@ -260,12 +328,19 @@ func (m *Model) Watch(c *ui.Context) {
 	tick = func() {
 		// The fingerprint queries the database, which may be busy with a background read: take it off the
 		// main thread and compare on it.
-		notes := m.Svc.NotesPath(m.Scope.Peek())
+		scope, rev, last := m.Scope.Peek(), m.Revision.Peek(), m.fingerprint
+		notes := m.Svc.NotesPath(scope)
+		retry := m.SyncStatus.Peek().LoadError != ""
 		go func() {
 			fp := m.Svc.Fingerprint() + app.FileStamp(notes)
+			changed := fp != last || retry
+			var next stateSnapshot
+			if changed {
+				next = m.load()
+			}
 			c.Post(func() {
-				if fp != m.fingerprint {
-					m.Reload()
+				if changed && m.Revision.Peek() == rev && m.Scope.Peek() == scope {
+					m.publish(next, fp)
 				}
 				c.After(time.Second, tick)
 			})
@@ -358,10 +433,14 @@ func (m *Model) Realms() []string {
 	return out
 }
 
-// StartSync runs `pro-memory sync` (retry resumes paused batches) in the background and reports
-// through done on the main thread.
-func (m *Model) StartSync(c *ui.Context, retry bool, done func(out string, err error)) {
-	if m.SyncBusy.Peek() != "" {
+// SyncBlocked permits a foreground sync to preempt an idle background waiter.
+func (m *Model) SyncBlocked() bool {
+	return m.SyncBusy.Get() != "" || (m.SyncStatus.Get().Running && m.ServiceStatus.Get().BackgroundState != "waiting")
+}
+
+// StartSync gives every workbench entry point the same completion feedback.
+func (m *Model) StartSync(c *ui.Context, retry bool) {
+	if m.SyncBlocked() || (retry && m.SyncStatus.Peek().RetryableJobs() == 0) {
 		return
 	}
 	kind := "sync"
@@ -372,13 +451,27 @@ func (m *Model) StartSync(c *ui.Context, retry bool, done func(out string, err e
 	m.SyncCancel = cancel
 	m.SyncBusy.Set(kind)
 	go func() {
-		out, err := m.Svc.RunSync(ctx, retry)
+		out, err := m.Svc.RunSyncReport(ctx, retry)
 		c.Post(func() {
 			cancel()
 			m.SyncCancel = nil
 			m.SyncBusy.Set("")
 			m.Reload()
-			done(out, err)
+			cfg := m.Config.Peek()
+			switch {
+			case err != nil:
+				kit.Fail(c, "整理没有完成", fmt.Errorf("%s", HumanError(err)))
+			case out.FailedBatches > 0:
+				kit.Note(c, "部分批次未完成", fmt.Sprintf("%d 个批次需要检查，请查看整理日志。", out.FailedBatches))
+			case out.Warning && len(cfg.Collector.ActiveRoots()) == 0:
+				kit.Note(c, "本次未采集新会话", "请在「设置 › 对话来源」选择会话目录并保存。")
+			case out.Warning && len(cfg.Collector.ExtractRoots()) == 0:
+				kit.Note(c, "尚未启用会话提炼", "可在「设置 › 对话来源」为指定客户端开启「参与提炼」。")
+			case out.Warning:
+				kit.Note(c, "整理结束，仍有警告", "请在健康诊断中检查会话来源。")
+			default:
+				kit.Done(c, "整理完成")
+			}
 		})
 	}()
 }

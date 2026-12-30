@@ -5,6 +5,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/doctor"
+	"github.com/Zker67/pro-memory/internal/historysource"
 	"github.com/Zker67/pro-memory/internal/hook"
 	"github.com/Zker67/pro-memory/internal/ops"
 	"github.com/Zker67/pro-memory/internal/recall"
@@ -74,6 +76,9 @@ type Options struct {
 	Home string
 	// HooksHome is the directory holding the agent hosts' config folders (default: the user's home).
 	HooksHome string
+	// LocalDiscovery uses the real client locations even when hook installation
+	// is isolated. Intended for the read-only local desktop preview.
+	LocalDiscovery bool
 	// CLIPath is the pro-memory CLI the GUI runs for sync and writes into host hooks
 	// (default: next to this executable, then on PATH).
 	CLIPath string
@@ -81,9 +86,10 @@ type Options struct {
 
 // Service is one open pro-memory home. Its methods are safe for concurrent use.
 type Service struct {
-	home      string
-	hooksHome string
-	cliPath   string
+	home          string
+	hooksHome     string
+	discoveryHome string
+	cliPath       string
 
 	mu  sync.Mutex
 	cfg config.Config
@@ -91,6 +97,13 @@ type Service struct {
 
 	// cfgWrite serializes the load-validate-save of config.json (SetConfigs).
 	cfgWrite sync.Mutex
+
+	// One desktop scanner owns the checkpoints. Only the short status
+	// snapshot is guarded by mu, never file I/O or the database scan.
+	scanGate     chan struct{}
+	scanRoots    map[string]string
+	scanEpoch    uint64
+	indexRefresh historyRefresh
 }
 
 // Open opens the pro-memory home and its state database (creating them when missing).
@@ -115,15 +128,36 @@ func Open(opts Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Initialize only the real desktop's fresh profile. An empty set saved
+	// by the user is a choice, not an invitation to discover again.
+	if opts.Home == "" && opts.HooksHome == "" && !opts.LocalDiscovery && historysource.FreshProfile(home) {
+		if err := historysource.SetInitialRoots(context.Background(), &cfg); err != nil {
+			return nil, err
+		}
+		if err := config.Save(home, cfg); err != nil {
+			return nil, err
+		}
+		cfg, err = config.Load(home)
+		if err != nil {
+			return nil, err
+		}
+	}
 	st, err := store.Open(home, config.StateDBPath(home))
 	if err != nil {
 		return nil, err
 	}
-	return &Service{home: home, hooksHome: hooksHome, cliPath: opts.CLIPath, cfg: cfg, st: st}, nil
+	discoveryHome := opts.HooksHome
+	if opts.LocalDiscovery {
+		discoveryHome = ""
+	}
+	return &Service{home: home, discoveryHome: discoveryHome, hooksHome: hooksHome, cliPath: opts.CLIPath, cfg: cfg, st: st, scanGate: make(chan struct{}, 1)}, nil
 }
 
 // Close closes the state database.
-func (s *Service) Close() error { return s.st.Close() }
+func (s *Service) Close() error {
+	s.indexRefresh.stop(true)
+	return s.st.Close()
+}
 
 // Home is the pro-memory home directory.
 func (s *Service) Home() string { return s.home }
@@ -132,17 +166,24 @@ func (s *Service) Home() string { return s.home }
 func (s *Service) Config() Config {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cfg
+	return s.cfg.Clone()
 }
 
 // ReloadConfig reads config.json again (the CLI may have changed it).
 func (s *Service) ReloadConfig() (Config, error) {
+	s.cfgWrite.Lock()
+	defer s.cfgWrite.Unlock()
+	return s.reloadConfigLocked()
+}
+
+// Background refreshes must not overwrite the cached result of a newer save.
+func (s *Service) reloadConfigLocked() (Config, error) {
 	cfg, err := config.Load(s.home)
 	if err != nil {
 		return s.Config(), err
 	}
 	s.mu.Lock()
-	s.cfg = cfg
+	s.cfg = cfg.Clone()
 	s.mu.Unlock()
 	return cfg, nil
 }
@@ -154,6 +195,10 @@ func (s *Service) ReloadConfig() (Config, error) {
 // connection.
 func (s *Service) Fingerprint() string {
 	var b strings.Builder
+	s.mu.Lock()
+	epoch := s.scanEpoch
+	s.mu.Unlock()
+	fmt.Fprintf(&b, "scan%d;", epoch)
 	if v, err := s.st.DataVersion(); err == nil {
 		fmt.Fprintf(&b, "v%d;", v)
 	}

@@ -4,9 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -52,12 +53,22 @@ type Config struct {
 	Sync      SyncConfig      `json:"sync"`
 }
 
+// Clone detaches mutable settings, including permissions to read native files.
+func (c Config) Clone() Config {
+	c.Hosts.Disabled = slices.Clone(c.Hosts.Disabled)
+	c.Collector.Roots = maps.Clone(c.Collector.Roots)
+	c.Collector.ExtraRoots = cloneExtraRoots(c.Collector.ExtraRoots)
+	c.Collector.ExtractDisabled = slices.Clone(c.Collector.ExtractDisabled)
+	c.Collector.Since = maps.Clone(c.Collector.Since)
+	return c
+}
+
 // ServiceConfig controls whether pro-memory runs hooks and background sync at all.
 type ServiceConfig struct {
 	Enabled bool `json:"enabled"`
 }
 
-// HostsConfig controls per-host activation without removing installed hook entries.
+// HostsConfig controls per-host Hook injection and recall only.
 type HostsConfig struct {
 	Disabled []string `json:"disabled,omitempty"`
 }
@@ -83,12 +94,17 @@ func NormalizeHost(host string) (string, bool) {
 }
 
 type CollectorConfig struct {
-	Mode               string `json:"mode"` // auto | wake | hook
-	WakeDBPath         string `json:"wake_db_path,omitempty"`
-	CodegDBPath        string `json:"codeg_db_path,omitempty"`
-	SkipSubagents      bool   `json:"skip_subagents"`
-	FinalAssistantOnly bool   `json:"final_assistant_only"`
-	MaxMessageAgeDays  int    `json:"max_message_age_days"`
+	Mode               string              `json:"mode"` // native | off
+	Roots              map[string]string   `json:"roots,omitempty"`
+	ExtraRoots         map[string][]string `json:"extra_roots,omitempty"`
+	ExtractDisabled    []string            `json:"extract_disabled,omitempty"`
+	History            bool                `json:"history"`
+	Since              map[string]int64    `json:"since,omitempty"`
+	LegacyMode         string              `json:"-"`
+	CodegDBPath        string              `json:"codeg_db_path,omitempty"`
+	SkipSubagents      bool                `json:"skip_subagents"`
+	FinalAssistantOnly bool                `json:"final_assistant_only"`
+	MaxMessageAgeDays  int                 `json:"max_message_age_days"`
 }
 
 type LLMConfig struct {
@@ -157,6 +173,8 @@ type SyncConfig struct {
 	TombstoneDays          int  `json:"tombstone_days"`
 }
 
+// Default provides the compatibility baseline for decoding existing files,
+// including versions that predate per-host Hook controls. Use Load at startup.
 func Default() Config {
 	return Config{
 		Version: 1,
@@ -164,8 +182,10 @@ func Default() Config {
 			Enabled: true,
 		},
 		Collector: CollectorConfig{
-			Mode:               "auto",
-			WakeDBPath:         DetectDefaultWakeDB(),
+			Mode:               "native",
+			Roots:              map[string]string{},
+			ExtraRoots:         map[string][]string{},
+			Since:              map[string]int64{},
 			SkipSubagents:      true,
 			FinalAssistantOnly: true,
 			MaxMessageAgeDays:  DefaultMaxMessageAgeDays,
@@ -254,41 +274,25 @@ func MemoryRoot(homeDir string) string {
 	return filepath.Join(homeDir, "memory")
 }
 
-func DetectDefaultWakeDB() string {
-	switch runtime.GOOS {
-	case "windows":
-		if local := os.Getenv("LOCALAPPDATA"); local != "" {
-			return filepath.Join(local, "wake", "wake.db")
-		}
-	case "darwin":
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, "Library", "Application Support", "wake", "wake.db")
-		}
-	default:
-		if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
-			return filepath.Join(xdg, "wake", "wake.db")
-		}
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, ".local", "share", "wake", "wake.db")
-		}
-	}
-	return ""
-}
-
 func Load(homeDir string) (Config, error) {
 	cfg := Default()
 	path := ConfigPath(homeDir)
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			// Only a fresh install starts with every Hook off. Keeping the
+			// master switch on lets the user enable one host independently.
+			cfg.Hosts.Disabled = ValidHosts()
 			return cfg, nil
 		}
 		return cfg, fmt.Errorf("read config %s: %w", path, err)
 	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	if err := cfg.decode(raw); err != nil {
 		return cfg, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	cfg.Normalize()
+	if err := cfg.Collector.validateRoots(homeDir); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
 }
 
@@ -297,18 +301,28 @@ func Save(homeDir string, cfg Config) error {
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return fmt.Errorf("create home dir %s: %w", homeDir, err)
 	}
+	if err := cfg.prepareCollectorSave(homeDir); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode config: %w", err)
 	}
 	data = append(data, '\n')
 	path := ConfigPath(homeDir)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// A reader may briefly block replacement on Windows. Keep each
+	// writer's staged bytes private throughout the retry window.
+	tmp, err := os.CreateTemp(homeDir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	_, writeErr := tmp.Write(data)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		_ = os.Remove(tmp.Name())
 		return fmt.Errorf("write temp config: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if err := replaceConfig(tmp.Name(), path); err != nil {
+		_ = os.Remove(tmp.Name())
 		return fmt.Errorf("commit config %s: %w", path, err)
 	}
 	return nil
@@ -319,12 +333,7 @@ func (c *Config) Normalize() {
 		c.Version = 1
 	}
 	c.Hosts.Disabled = normalizeHostList(c.Hosts.Disabled)
-	if c.Collector.Mode == "" {
-		c.Collector.Mode = "auto"
-	}
-	if c.Collector.WakeDBPath == "" {
-		c.Collector.WakeDBPath = DetectDefaultWakeDB()
-	}
+	c.Collector.normalizeSources()
 	if c.Collector.MaxMessageAgeDays < 0 {
 		c.Collector.MaxMessageAgeDays = DefaultMaxMessageAgeDays
 	}
@@ -517,14 +526,29 @@ func (c Config) ResolveRecallAPIKey(homeDir string) (key string, source string) 
 func (c *Config) SetKey(key, value string) error {
 	key = strings.TrimSpace(strings.ToLower(key))
 	value = strings.TrimSpace(value)
+	if host, ok := strings.CutPrefix(key, "collector.root."); ok {
+		return c.Collector.setRoot(host, value)
+	}
+	if host, ok := strings.CutPrefix(key, "collector.extra_roots."); ok {
+		return c.Collector.setExtraRoots(host, value)
+	}
+	if host, ok := strings.CutPrefix(key, "collector.extract."); ok {
+		return c.Collector.setExtractEnabled(host, value)
+	}
 	switch key {
 	case "collector.mode":
-		if value != "auto" && value != "wake" && value != "hook" {
-			return fmt.Errorf("invalid collector.mode %q (expected auto|wake|hook)", value)
+		if value != "native" && value != "off" {
+			return fmt.Errorf("collector.mode requires native or off; authorize a directory with collector.root.<host>")
 		}
 		c.Collector.Mode = value
 	case "collector.wake_db_path":
-		c.Collector.WakeDBPath = value
+		return errors.New("collector.wake_db_path was removed; authorize a session directory with collector.root.<host>")
+	case "collector.history":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("collector.history requires true or false")
+		}
+		c.Collector.History = b
 	case "collector.codeg_db_path":
 		if value != "" && !filepath.IsAbs(value) {
 			return fmt.Errorf("collector.codeg_db_path requires an absolute path")
@@ -841,7 +865,7 @@ func (c *Config) SetKey(key, value string) error {
 	return nil
 }
 
-// IsHostDisabled reports whether host is explicitly disabled in config.
+// IsHostDisabled reports whether this host's Hook is disabled.
 func (c Config) IsHostDisabled(host string) bool {
 	norm, ok := NormalizeHost(host)
 	if !ok {
@@ -922,7 +946,12 @@ func (c Config) SanitizedMap(homeDir string) map[string]any {
 		"hosts":   c.Hosts,
 		"collector": map[string]any{
 			"mode":                 c.Collector.Mode,
-			"wake_db_path":         c.Collector.WakeDBPath,
+			"roots":                maps.Clone(c.Collector.Roots),
+			"extra_roots":          cloneExtraRoots(c.Collector.ExtraRoots),
+			"extract_disabled":     slices.Clone(c.Collector.ExtractDisabled),
+			"history":              c.Collector.History,
+			"since":                maps.Clone(c.Collector.Since),
+			"migration":            c.Collector.MigrationHint(),
 			"codeg_db_path":        c.Collector.CodegDBPath,
 			"skip_subagents":       c.Collector.SkipSubagents,
 			"final_assistant_only": c.Collector.FinalAssistantOnly,

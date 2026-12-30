@@ -111,10 +111,6 @@ func tombstoneTx(tx *sql.Tx, scope, projectKey, content string, days int, now in
 // owner writes a new row (source manual_edit) that supersedes the old one and carries its recall
 // counters and verification over, so the lineage keeps every version.
 func (s *Store) EditFact(id string, p FactPatch, o EditOptions) (EditResult, error) {
-	now := o.Now
-	if now <= 0 {
-		now = time.Now().Unix()
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return EditResult{}, err
@@ -124,6 +120,23 @@ func (s *Store) EditFact(id string, p FactPatch, o EditOptions) (EditResult, err
 	old, err := getFactTx(tx, strings.TrimSpace(id))
 	if err != nil {
 		return EditResult{}, err
+	}
+	res, err := editFactTx(tx, old, p, o, SourceManualEdit)
+	if err != nil {
+		return EditResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return EditResult{}, err
+	}
+	return res, nil
+}
+
+// The caller loads old and commits the transaction. A reviewed correction
+// and its decision must commit together, using the same lineage as hand edits.
+func editFactTx(tx *sql.Tx, old Fact, p FactPatch, o EditOptions, source string) (EditResult, error) {
+	now := o.Now
+	if now <= 0 {
+		now = time.Now().Unix()
 	}
 	if old.Status != StatusActive {
 		return EditResult{}, fmt.Errorf("%w: %s is %s", ErrFactNotActive, old.ID, old.Status)
@@ -187,14 +200,14 @@ func (s *Store) EditFact(id string, p FactPatch, o EditOptions) (EditResult, err
 
 	if !contentChanged && !ownerChanged {
 		if nf.Category == old.Category && nf.Tags == old.Tags {
-			return EditResult{Fact: old, Old: old}, tx.Commit()
+			return EditResult{Fact: old, Old: old}, nil
 		}
 		if _, err := tx.Exec(`UPDATE facts SET category = ?, tags = ?, expires_at = ?, updated_at = ? WHERE id = ? AND status = 'active'`,
 			nf.Category, nf.Tags, nf.ExpiresAt, now, old.ID); err != nil {
 			return EditResult{}, err
 		}
 		nf.UpdatedAt = now
-		return EditResult{Fact: nf, Old: old, Changed: true}, tx.Commit()
+		return EditResult{Fact: nf, Old: old, Changed: true}, nil
 	}
 
 	dup, err := activeDuplicateTx(tx, nf.Scope, nf.ProjectKey, nf.Content, old.ID)
@@ -222,7 +235,7 @@ func (s *Store) EditFact(id string, p FactPatch, o EditOptions) (EditResult, err
 	nf.ID = "mem_" + uuid.NewString()[:12]
 	nf.Status = StatusActive
 	nf.SupersededBy = ""
-	nf.Source = SourceManualEdit
+	nf.Source = source
 	nf.CreatedAt, nf.UpdatedAt, nf.DeletedAt = now, now, 0
 	if _, err := tx.Exec(`
 		INSERT INTO facts(id, scope, project_key, category, content, tags, status, superseded_by, source, confidence, created_at, updated_at,
@@ -238,9 +251,6 @@ func (s *Store) EditFact(id string, p FactPatch, o EditOptions) (EditResult, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return EditResult{}, fmt.Errorf("%w: %s changed meanwhile", ErrFactNotActive, old.ID)
-	}
-	if err := tx.Commit(); err != nil {
-		return EditResult{}, err
 	}
 	old.Status, old.SupersededBy, old.UpdatedAt = StatusSuperseded, nf.ID, now
 	return EditResult{Fact: nf, Old: old, Changed: true, Superseded: true}, nil

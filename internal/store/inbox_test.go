@@ -5,7 +5,20 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Zker67/pro-memory/internal/config"
 )
+
+func inboxCollectorFixture(t *testing.T, home string) config.Config {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Collector.Roots = map[string]string{"codex": t.TempDir()}
+	cfg.Hosts.Disabled = []string{"codex"}
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
 
 func TestListPendingCapturesAndSyncJobs(t *testing.T) {
 	home := t.TempDir()
@@ -35,10 +48,14 @@ func TestListPendingCapturesAndSyncJobs(t *testing.T) {
 		t.Fatalf("limit: %d", len(caps))
 	}
 
+	inboxCollectorFixture(t, home)
 	msgs := []map[string]any{
 		{"project": map[string]string{"key": "k1", "name": "alpha"}, "text": "a"},
 		{"project": map[string]string{"key": "k2", "name": "beta"}, "text": "b"},
 		{"project": map[string]string{"key": "k1", "name": "alpha"}, "text": "c"},
+	}
+	for _, m := range msgs {
+		m["source"], m["agent_id"] = "hook-queue", "codex"
 	}
 	data, _ := json.Marshal(msgs)
 	if err := st.StageSyncJobs([]SyncJob{{Source: "hook", Messages: data}, {Source: "wake", Messages: []byte("not json")}}, nil, 0); err != nil {
@@ -68,13 +85,14 @@ func TestDropPausedSyncJobOnlyDropsPausedBatches(t *testing.T) {
 	}
 	defer st.Close()
 
+	inboxCollectorFixture(t, home)
 	secret := "sk-abcdefghijklmnopqrstuvwx"
 	long := strings.Repeat("长", 300)
 	paused, _ := json.Marshal([]map[string]any{
-		{"project": map[string]string{"key": "k1", "name": "alpha"}, "cursor_id": 42, "text": "  用 " + secret + "\n\n 调接口   报错 " + long},
-		{"project": map[string]string{"key": "k1", "name": "alpha"}, "cursor_id": 43, "text": "second"},
+		{"source": "wake", "agent_id": "codex", "project": map[string]string{"key": "k1", "name": "alpha"}, "cursor_id": 42, "text": "  用 " + secret + "\n\n 调接口   报错 " + long},
+		{"source": "wake", "agent_id": "codex", "project": map[string]string{"key": "k1", "name": "alpha"}, "cursor_id": 43, "text": "second"},
 	})
-	queued, _ := json.Marshal([]map[string]any{{"project": map[string]string{"key": "k2", "name": "beta"}, "text": "queued"}})
+	queued, _ := json.Marshal([]map[string]any{{"source": "hook-queue", "agent_id": "codex", "project": map[string]string{"key": "k2", "name": "beta"}, "text": "queued"}})
 	jobs := []SyncJob{{Source: "wake", Messages: paused}, {Source: "hook", Messages: queued}}
 	if err := st.StageSyncJobs(jobs, nil, 0); err != nil {
 		t.Fatal(err)
@@ -108,4 +126,63 @@ func TestDropPausedSyncJobOnlyDropsPausedBatches(t *testing.T) {
 	if len(left) != 1 || left[0].ID != jobs[1].ID {
 		t.Fatalf("only the queued job should remain: %+v", left)
 	}
+}
+
+func TestLegacyJobPreviewFollowsCollectorGrants(t *testing.T) {
+	home := t.TempDir()
+	st, err := Open(home, filepath.Join(home, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := inboxCollectorFixture(t, home)
+	primary, extra := t.TempDir(), t.TempDir()
+	cfg.Collector.Roots["claude"] = primary
+	cfg.Hosts.Disabled = []string{"codex", "claude"}
+	save := func() {
+		t.Helper()
+		if err := config.Save(home, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	data := []byte(`[{"source":"wake","agent_id":"codex","project":{"key":"secret","name":"private"},"cursor_id":42,"text":"private message"},{"source":"hook-queue","agent_id":"claude","project":{"key":"other"},"text":"also private"}]`)
+	jobs := []SyncJob{{Source: "auto", Messages: data}}
+	if err := st.StageSyncJobs(jobs, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FailSyncJob(jobs[0].ID, -1); err != nil {
+		t.Fatal(err)
+	}
+	check := func(hidden bool) {
+		t.Helper()
+		j, err := st.GetSyncJob(jobs[0].ID)
+		if err != nil || j.ID != jobs[0].ID || j.Messages != 2 || !j.Paused || j.Hidden != hidden {
+			t.Fatalf("expected hidden=%t, got %+v %v", hidden, j, err)
+		}
+		if hidden {
+			if len(j.Projects) != 0 || j.CursorID != 0 || j.CursorProject != "" || j.CursorSource != "" || strings.Contains(j.Preview, "private") {
+				t.Fatalf("hidden batch leaked details: %+v", j)
+			}
+		} else if j.Preview != "private message" || len(j.Projects) != 2 || j.CursorID != 42 {
+			t.Fatalf("missing authorized batch preview: %+v", j)
+		}
+	}
+	check(false)
+	cfg.Collector.ExtraRoots = map[string][]string{"claude": {extra}}
+	save()
+	check(true)
+	delete(cfg.Collector.ExtraRoots, "claude")
+	save()
+	check(false)
+	cfg.Service.Enabled = false
+	save()
+	check(true)
+	cfg.Service.Enabled = true
+	delete(cfg.Collector.Roots, "claude")
+	save()
+	check(true)
+	cfg.Collector.Roots["claude"] = primary
+	save()
+	check(false)
 }

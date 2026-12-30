@@ -12,6 +12,7 @@ import (
 
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/redact"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 func TestStoreIsolationSearchAndSupersede(t *testing.T) {
@@ -123,7 +124,7 @@ func TestWriteBoundedMarkdownAndRedaction(t *testing.T) {
 func TestCrossMachineRepoSyncAndFingerprintDedup(t *testing.T) {
 	// Machine A exports project memories into <repo>/.pro-memory/
 	homeA := t.TempDir()
-	repoA := t.TempDir()
+	repoA := testutil.TempProject(t)
 	projA := project.Resolve(repoA)
 
 	stA, err := Open(homeA, filepath.Join(homeA, "state.db"))
@@ -159,7 +160,7 @@ func TestCrossMachineRepoSyncAndFingerprintDedup(t *testing.T) {
 
 	// Simulate cloning the same repo to a different path on Machine B
 	homeB := t.TempDir()
-	repoB := filepath.Join(t.TempDir(), "cloned-different-path")
+	repoB := testutil.ProjectDir(t, filepath.Join(t.TempDir(), "cloned-different-path"))
 	if err := os.MkdirAll(RepoMemoryDir(repoB), 0o755); err != nil {
 		t.Fatal(err)
 	}

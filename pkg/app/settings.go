@@ -62,15 +62,49 @@ type ConfigKeyError struct {
 func (e *ConfigKeyError) Error() string { return e.Key + ": " + e.Err.Error() }
 func (e *ConfigKeyError) Unwrap() error { return e.Err }
 
+var ErrGrantDraftChanged = errors.New("其他窗口已修改来源目录或提炼设置，请点击还原并重新编辑")
+
 // SetConfigs sets several keys as `pro-memory config set` does, all or none: each value is validated on
 // the latest config.json and the file is saved once, only when every one passed. A rejected value
 // returns a *ConfigKeyError and writes nothing.
 func (s *Service) SetConfigs(changes [][2]string) (Config, error) {
+	return s.SetConfigsFrom(changes, nil)
+}
+
+// SetConfigsFrom protects the editor against silently restoring directories
+// revoked by a concurrent CLI edit while a grant list was open.
+func (s *Service) SetConfigsFrom(changes [][2]string, base map[string]string) (Config, error) {
 	s.cfgWrite.Lock()
 	defer s.cfgWrite.Unlock()
 	cfg, err := config.Load(s.home)
 	if err != nil {
 		return s.Config(), err
+	}
+	// Validate the whole draft against the saved configuration before
+	// applying any edits. A new path and an extraction choice may be
+	// changed together, but not applied to a concurrently replaced root.
+	if base != nil {
+		for _, ch := range changes {
+			var saved string
+			switch {
+			case strings.HasPrefix(ch[0], "collector.extract."):
+				id := strings.TrimPrefix(ch[0], "collector.extract.")
+				if cfg.Collector.Roots[id] != base["collector.root."+id] ||
+					config.ExtraRootsValue(cfg.Collector.ExtraRoots[id]) != base["collector.extra_roots."+id] {
+					return s.Config(), &ConfigKeyError{Key: ch[0], Err: ErrGrantDraftChanged}
+				}
+				saved = strconv.FormatBool(cfg.Collector.ExtractEnabled(id))
+			case strings.HasPrefix(ch[0], "collector.extra_roots."):
+				saved = config.ExtraRootsValue(cfg.Collector.ExtraRoots[strings.TrimPrefix(ch[0], "collector.extra_roots.")])
+			case strings.HasPrefix(ch[0], "collector.root."):
+				saved = cfg.Collector.Roots[strings.TrimPrefix(ch[0], "collector.root.")]
+			default:
+				saved = base[ch[0]]
+			}
+			if saved != base[ch[0]] {
+				return s.Config(), &ConfigKeyError{Key: ch[0], Err: ErrGrantDraftChanged}
+			}
+		}
 	}
 	for _, ch := range changes {
 		if err := cfg.SetKey(ch[0], ch[1]); err != nil {
@@ -80,7 +114,7 @@ func (s *Service) SetConfigs(changes [][2]string) (Config, error) {
 	if err := config.Save(s.home, cfg); err != nil {
 		return s.Config(), err
 	}
-	return s.ReloadConfig()
+	return s.reloadConfigLocked()
 }
 
 // SetLLMKey saves the consolidation model's key in the 0600 credentials.json ("" clears it).
@@ -180,7 +214,7 @@ func (s *Service) SetHostDisabled(host string, disabled bool) (Config, error) {
 	if err := config.Save(s.home, cfg); err != nil {
 		return s.Config(), err
 	}
-	return s.ReloadConfig()
+	return s.reloadConfigLocked()
 }
 
 // Hosts lists the agent hosts pro-memory can hook into.

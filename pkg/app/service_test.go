@@ -457,26 +457,24 @@ func TestServiceAndHostDisableFacade(t *testing.T) {
 	if st, err := svc.SetServiceEnabled(true); err != nil || !st.Enabled {
 		t.Fatalf("SetServiceEnabled(true): st=%+v err=%v", st, err)
 	}
-	if _, err := svc.SetHostDisabled("claude", true); err != nil {
-		t.Fatalf("SetHostDisabled(claude, true): %v", err)
-	}
-	foundDisabled := false
-	for _, h := range svc.HookStatus() {
-		if h.Host == "claude" {
-			foundDisabled = h.Disabled
-		} else if h.Disabled {
-			t.Fatalf("unexpected disabled host: %+v", h)
+	check := func(claudeEnabled bool) {
+		t.Helper()
+		found := false
+		for _, h := range svc.HookStatus() {
+			found = found || h.Host == "claude"
+			if h.Disabled != (h.Host != "claude" || !claudeEnabled) {
+				t.Fatalf("unexpected Hook state, Claude enabled=%v: %+v", claudeEnabled, h)
+			}
+		}
+		if !found {
+			t.Fatal("Claude missing from HookStatus")
 		}
 	}
-	if !foundDisabled {
-		t.Fatal("expected claude to be marked Disabled in HookStatus")
-	}
-	if _, err := svc.SetHostDisabled("claude", false); err != nil {
-		t.Fatalf("SetHostDisabled(claude, false): %v", err)
-	}
-	for _, h := range svc.HookStatus() {
-		if h.Disabled {
-			t.Fatalf("expected all hosts enabled again: %+v", h)
+	check(false)
+	for _, disabled := range []bool{false, true} {
+		if _, err := svc.SetHostDisabled("claude", disabled); err != nil {
+			t.Fatalf("SetHostDisabled(claude, %v): %v", disabled, err)
 		}
+		check(!disabled)
 	}
 }

@@ -3,19 +3,31 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Zker67/pro-memory/internal/collector"
 	"github.com/Zker67/pro-memory/internal/hook"
-	"github.com/Zker67/pro-memory/internal/store"
 )
 
 func TestScheduledPrompts(t *testing.T) {
+	const prompt = "Run the daily report"
+	var calls atomic.Int32
 	home, cfg, st := syncFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		t.Error("scheduled input reached the model")
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		if strings.Count(string(raw), prompt) != 1 {
+			t.Error("expected exactly one copy of the launch prompt")
+		}
+		if calls.Add(1) == 1 && (!strings.Contains(string(raw), "Keep the human followup") || !strings.Contains(string(raw), "/assistant] "+prompt)) {
+			t.Error("expected only the assistant copy of the launch prompt and the human followup")
+		}
 		respondOK(w)
 	})
 	cfg.Collector.CodegDBPath = filepath.Join(home, "codeg.db")
@@ -47,13 +59,15 @@ func TestScheduledPrompts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const prompt = "Run the daily report"
 	submit(hook.EventPrompt, "scheduled", prompt)
 	submit(hook.EventStop, "scheduled", prompt)
+	submit(hook.EventPrompt, "manual", prompt)
+	submit(hook.EventPrompt, "scheduled", "Please change the report format")
+	submit(hook.EventStop, "another", prompt)
 	checkQueue(t, st, 0, 0, 0)
 
-	// An existing job and a capture from before the host linked the session.
-	msg := collector.Message{SessionKey: "scheduled", Role: "user", Text: prompt, Source: collector.HookQueueSourceName}
+	// A durable job may predate the host linking its scheduled session.
+	msg := collector.Message{SessionKey: "scheduled", AgentID: "claude", Role: "user", Text: prompt, Source: "native"}
 	jobs, err := projectJobs([]collector.Message{msg})
 	if err != nil {
 		t.Fatal(err)
@@ -64,37 +78,32 @@ func TestScheduledPrompts(t *testing.T) {
 	if err := st.FailSyncJob(jobs[0].ID, -1); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.EnqueueCapture(store.QueuedEvent{SessionID: "scheduled", Text: prompt}); err != nil {
-		t.Fatal(err)
-	}
+	queueNativeMessage(t, home, cfg, "claude", "demo", "scheduled", "user", prompt)
 	if err := cmdSync(home, cfg, []string{"--retry-failed"}); err != nil {
 		t.Fatal(err)
 	}
 	checkQueue(t, st, 0, 0, 0)
-	submit(hook.EventPrompt, "manual", prompt)
-	submit(hook.EventPrompt, "scheduled", "Please change the report format")
-	submit(hook.EventStop, "another", prompt)
-	checkQueue(t, st, 3, 0, 0)
+	if calls.Load() != 0 {
+		t.Fatal("scheduled launch prompt reached the model")
+	}
 
-	cfg.Collector.WakeDBPath = filepath.Join(home, "wake.db")
-	wakeDB, err := sql.Open("sqlite", cfg.Collector.WakeDBPath)
-	if err != nil {
+	queueNativeMessage(t, home, cfg, "claude", "demo", "scheduled", "user", prompt)
+	queueNativeMessage(t, home, cfg, "claude", "demo", "scheduled", "user", "Keep the human followup")
+	queueNativeMessage(t, home, cfg, "claude", "demo", "scheduled", "assistant", prompt)
+	if err := cmdSync(home, cfg, nil); err != nil {
 		t.Fatal(err)
 	}
-	defer wakeDB.Close()
-	_, err = wakeDB.Exec(`CREATE TABLE sessions(key TEXT,agent_id TEXT,project_path TEXT);
- CREATE TABLE messages(id INTEGER,session_key TEXT,role TEXT,text TEXT,ts INTEGER);
- INSERT INTO sessions VALUES ('claude-code:scheduled','claude-code','');
- INSERT INTO messages VALUES (1,'claude-code:scheduled','user','Run the daily report',0),
- (2,'claude-code:scheduled','user','Keep the human followup',0),
- (3,'claude-code:scheduled','assistant','Run the daily report',0);`)
-	if err != nil {
+	checkQueue(t, st, 0, 0, 0)
+	if calls.Load() != 1 {
+		t.Fatalf("expected one consolidation, got %d", calls.Load())
+	}
+
+	queueNativeMessage(t, home, cfg, "claude", "demo", "manual", "user", prompt)
+	if err := cmdSync(home, cfg, nil); err != nil {
 		t.Fatal(err)
 	}
-	wake := collector.NewWakeAdapter(cfg.Collector)
-	wake.Scheduled = collector.LoadScheduledPrompts(t.Context(), cfg.Collector.CodegDBPath, "")
-	messages, cursor, err := wake.FetchSince("", 20)
-	if err != nil || cursor != 3 || len(messages) != 2 || messages[0].Text != "Keep the human followup" || messages[1].Role != "assistant" {
-		t.Fatalf("unexpected wake output: %v %d %v", messages, cursor, err)
+	checkQueue(t, st, 0, 0, 0)
+	if calls.Load() != 2 {
+		t.Fatal("manual launch prompt was filtered")
 	}
 }

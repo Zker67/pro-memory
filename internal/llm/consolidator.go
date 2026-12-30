@@ -18,6 +18,10 @@ import (
 	"github.com/Zker67/pro-memory/internal/store"
 )
 
+// ErrApplyFailed distinguishes a confirmed model result from a failed
+// request. Replaying it could repeat changes already written to the store.
+var ErrApplyFailed = errors.New("failed to apply confirmed model result")
+
 // ParseError indicates the consolidation model returned non-JSON or malformed JSON even after retry.
 // Callers use errors.As to isolate poison-pill project batches from transient infrastructure/network errors.
 type ParseError struct {
@@ -64,6 +68,7 @@ type ConsolidationOutput struct {
 type FactProposal struct {
 	UserQuote        string `json:"user_quote,omitempty"`
 	verifiedLocal    bool
+	citation         string
 	Scope            string `json:"scope"`    // global | project
 	Category         string `json:"category"` // preference | decision | pitfall | workflow | planned | fact
 	Content          string `json:"content"`
@@ -72,6 +77,7 @@ type FactProposal struct {
 }
 
 type SupersedeProposal struct {
+	citation         string
 	UserQuote        string `json:"user_quote,omitempty"`
 	OldID            string `json:"old_id"`
 	Replacement      string `json:"replacement"`
@@ -156,6 +162,9 @@ func (c *Consolidator) ConsolidateMessages(ctx context.Context, proj project.Ide
 			sessionIDs = append(sessionIDs, sid)
 		}
 	}
+	if !dryRun {
+		c.store.FlushPromptReceipts(ctx, sessionIDs)
+	}
 	extras := consolidateExtras{
 		messages:      msgs,
 		modifiedFiles: modifiedFiles,
@@ -224,7 +233,7 @@ func (c *Consolidator) consolidateRawText(ctx context.Context, proj project.Iden
 func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj project.Identity, sourceTag, rawInput string, extras consolidateExtras, dryRun bool) (ConsolidationOutput, ApplySummary, error) {
 	modifiedFiles := extras.modifiedFiles
 	summary := ApplySummary{ProjectKey: proj.Key}
-	if store.IsRepoSynced(proj) {
+	if !dryRun && store.IsRepoSynced(proj) {
 		_, _ = c.store.PullRepoIntoStore(proj)
 	}
 
@@ -294,12 +303,13 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 	if sourceTag == sourceIncrementalTranscript {
 		tombstones, _ = c.store.ListRecentTombstones(proj.Key, c.cfg.Sync.TombstoneDays, maxTombstonesInPrompt)
 	}
+	input, visible := transcriptWindow(rawInput, extras.messages)
 	userPrompt := buildUserPromptWithContext(
 		proj, curRec, hasCurRec,
 		existingGlobal, existingProj,
 		globalMD, projectMD,
 		coldStartSnippet, plan,
-		sourceTag, rawInput,
+		sourceTag, input,
 		buildHygieneContext(extras.recalledFacts, tombstones), len(extras.recalledFacts) > 0,
 	)
 
@@ -336,10 +346,22 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 	// The free-form profile is never a source of facts. Preview and apply
 	// both derive it from the same accepted changes.
 	parsed.GlobalProfileMD = ""
+	_, projChanged := previewScopeChanges(parsed, proj.Key, writableTargets, existingGlobal, existingProj)
+	if sourceTag == sourceIncrementalTranscript && !projChanged {
+		// An empty file is not permission to bypass the fact guard. Keep
+		// explicit bootstrap and legacy document imports on their own path.
+		parsed.ProjectNotesMD = ""
+		parsed.ProjectSummary = ""
+		parsed.ProjectAliases = ""
+	}
 	if dryRun {
 		summary.AddedFacts = len(parsed.AddFacts)
 		summary.SupersededFacts = len(parsed.Supersede)
-		_, projChanged := previewScopeChanges(parsed, proj.Key, writableTargets, existingGlobal, existingProj)
+		for _, sup := range parsed.Supersede {
+			if strings.TrimSpace(sup.Replacement) != "" {
+				summary.AddedFacts++
+			}
+		}
 		if next := guard.previewProfile(globalMD, parsed); next != globalMD {
 			parsed.GlobalProfileMD = next
 			summary.GlobalMDUpdated = true
@@ -352,10 +374,12 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 	}
 
 	if err := c.store.UpsertProject(proj); err != nil {
-		return parsed, summary, err
+		return parsed, summary, fmt.Errorf("%w: %w", ErrApplyFailed, err)
 	}
 	if proj.Key != "" && proj.Key != store.ScopeGlobal && (strings.TrimSpace(parsed.ProjectSummary) != "" || strings.TrimSpace(parsed.ProjectAliases) != "") {
-		_ = c.store.UpdateProjectProfile(proj.Key, parsed.ProjectSummary, parsed.ProjectAliases)
+		if err := c.store.UpdateProjectProfile(proj.Key, parsed.ProjectSummary, parsed.ProjectAliases); err != nil {
+			return parsed, summary, fmt.Errorf("%w: project profile: %w", ErrApplyFailed, err)
+		}
 	}
 
 	routedCounts := make(map[string]int)
@@ -379,6 +403,10 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 		return proj.Key
 	}
 
+	batch, err := c.extractionBatch(ctx, proj.Key, visible, parsed)
+	if err != nil {
+		return parsed, summary, fmt.Errorf("%w: read fact inputs: %w", ErrApplyFailed, err)
+	}
 	for _, sup := range parsed.Supersede {
 		if strings.TrimSpace(sup.OldID) == "" {
 			continue
@@ -392,7 +420,7 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 			scope := normalizeScope(sup.Scope, proj.Key)
 			pKey := resolveTargetKey(scope, sup.TargetProjectKey)
 			category := normalizeCategory(sup.Category)
-			added, addErr := c.store.AddFact(store.Fact{
+			added, addErr := c.store.AddExtractedFact(batch, sup.citation, store.Fact{
 				Scope:      scope,
 				ProjectKey: pKey,
 				Category:   category,
@@ -401,9 +429,11 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 				Source:     sourceTag,
 				ExpiresAt:  store.PlannedExpiry(category, c.cfg.Sync.PlannedTTLDays, now),
 			})
-			if addErr != nil || added.ID == sup.OldID {
-				// The replacement did not land (tombstoned / rejected) or is the old fact itself:
-				// keep the old fact instead of retiring it with nothing in its place.
+			if addErr != nil {
+				return parsed, summary, fmt.Errorf("%w: replacement fact: %w", ErrApplyFailed, addErr)
+			}
+			if added.ID == sup.OldID {
+				// A replacement identical to the old fact must not retire it.
 				continue
 			}
 			newID = added.ID
@@ -420,13 +450,14 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 				touchedTargets[oldFact.ProjectKey] = targetRec
 			}
 		}
-		if err := c.store.SupersedeFact(sup.OldID, newID); err == nil {
-			summary.SupersededFacts++
-			if oldFact.Scope == store.ScopeGlobal {
-				retiredGlobal = append(retiredGlobal, oldFact)
-			} else if oldFact.ProjectKey == proj.Key {
-				currentProjFactChanged = true
-			}
+		if err := c.store.SupersedeFact(sup.OldID, newID); err != nil {
+			return parsed, summary, fmt.Errorf("%w: supersede fact: %w", ErrApplyFailed, err)
+		}
+		summary.SupersededFacts++
+		if oldFact.Scope == store.ScopeGlobal {
+			retiredGlobal = append(retiredGlobal, oldFact)
+		} else if oldFact.ProjectKey == proj.Key {
+			currentProjFactChanged = true
 		}
 	}
 
@@ -441,7 +472,7 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 		if prop.verifiedLocal {
 			source = store.SourceUserPreference
 		}
-		if added, err := c.store.AddFact(store.Fact{
+		if added, err := c.store.AddExtractedFact(batch, prop.citation, store.Fact{
 			Scope:      scope,
 			ProjectKey: pKey,
 			Category:   category,
@@ -449,7 +480,9 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 			Tags:       prop.Tags,
 			Source:     source,
 			ExpiresAt:  store.PlannedExpiry(category, c.cfg.Sync.PlannedTTLDays, now),
-		}); err == nil {
+		}); err != nil {
+			return parsed, summary, fmt.Errorf("%w: add fact: %w", ErrApplyFailed, err)
+		} else {
 			summary.AddedFacts++
 			if scope == store.ScopeGlobal {
 				addedGlobal = append(addedGlobal, added)
@@ -472,14 +505,15 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 		}
 	}
 
-	summary.GlobalMDUpdated, err = store.ApplyGlobalProfileDelta(c.store.HomeDir(), retiredGlobal, addedGlobal, c.cfg.Limits)
+	summary.GlobalMDUpdated, err = c.store.RefreshGlobalProfile(retiredGlobal, addedGlobal, c.cfg.Limits)
 	if err != nil {
-		return parsed, summary, fmt.Errorf("apply global profile: %w", err)
+		return parsed, summary, fmt.Errorf("%w: global profile: %w", ErrApplyFailed, err)
 	}
 	if summary.GlobalMDUpdated {
 		parsed.GlobalProfileMD, _ = store.ReadMarkdown(globalPath)
 	}
-	if proj.Key != "" && proj.Key != store.ScopeGlobal && shouldRewriteMarkdown(projectMD, parsed.ProjectNotesMD, currentProjFactChanged, sourceTag == "bootstrap_docs") {
+	if proj.Key != "" && proj.Key != store.ScopeGlobal && (currentProjFactChanged || sourceTag != sourceIncrementalTranscript) &&
+		shouldRewriteMarkdown(projectMD, parsed.ProjectNotesMD, currentProjFactChanged, sourceTag == "bootstrap_docs") {
 		_ = store.SnapshotFile(c.store.HomeDir(), "project-"+proj.Key, projNotesPath, 5)
 		if _, _, err := c.store.WriteProjectNotesWithBytes(proj, parsed.ProjectNotesMD, c.cfg.Limits.ProjectNotesMaxLines, projectMaxBytes); err == nil {
 			summary.ProjectMDUpdated = true
@@ -498,7 +532,7 @@ func (c *Consolidator) consolidateRawTextWithExtras(ctx context.Context, proj pr
 
 		// Only accept LLM-proposed routed_project_notes_md when the target has no existing notes.md;
 		// Hub prompts do not include every child's full notes.md, so blind overwrites would drop prior context.
-		if customMD := strings.TrimSpace(parsed.RoutedProjectNotesMD[targetKey]); customMD != "" && strings.TrimSpace(existingTargetMD) == "" {
+		if customMD := strings.TrimSpace(parsed.RoutedProjectNotesMD[targetKey]); customMD != "" && strings.TrimSpace(existingTargetMD) == "" && routedCounts[targetKey] > 0 {
 			_, _, _ = c.store.WriteProjectNotesWithBytes(targetID, customMD, c.cfg.Limits.ProjectNotesMaxLines, projectMaxBytes)
 		} else {
 			activeFacts, err := c.store.ListFacts(store.ScopeProject, targetKey, store.StatusActive, c.cfg.Limits.ProjectNotesMaxLines)
@@ -996,8 +1030,8 @@ func buildUserPromptWithContext(
 	b.WriteString(hygieneContext)
 	b.WriteString("\n=== New Input To Distill ===\n")
 	runes := []rune(rawInput)
-	if len(runes) > 16000 {
-		rawInput = string(runes[:16000]) + "\n...(truncated)"
+	if len(runes) > transcriptBudget {
+		rawInput = string(runes[:transcriptBudget]) + "\n...(truncated)"
 	}
 	b.WriteString(rawInput)
 	// Reinforce the task role and exact JSON schema inside the user message so OpenAI-compatible

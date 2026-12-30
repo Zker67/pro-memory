@@ -1,5 +1,17 @@
 # lonelyman0108/kioku 参考笔记
 
+[返回外部仓库](../README.md) · [版本差异与当前实现](./delta.md)
+
+[2026-12-30 第三阶段复核](../2026-12-30-shared-memory.md#kioku-的纠错与撤回)记录了版本冲突、删除时处理关联候选和原生格式的适用范围。
+
+## 2026-12-29 核对
+
+最新正式版为 [v1.5.0](https://github.com/lonelyman0108/kioku/releases/tag/v1.5.0)（`8e4cde1`），默认分支为 [main](https://github.com/lonelyman0108/kioku/commit/87b0f8b279d99d6dcde37173e47d969171f856b6)（`87b0f8b`）。自原参考点起共 10 个提交，其中 7 个检索与整理改动已被上游整体撤回。净变化只涉及 3 个文档文件，没有新增运行时代码。后续参考应以核对当时的主分支和正式版为准，并保留移植时实际采用的提交及许可记录。
+
+当前 pro-memory 已提供[可选的只读历史 MCP](../../../docs/history.md)，保留 CLI、Hook 和 Skill。下文的“零 MCP”描述原选型时的产品状态。
+
+## 2026-12-16 原参考点
+
 - **上游仓库**：<https://github.com/lonelyman0108/kioku>
 - **查阅 Commit**：`4634f1a4607486d86089f41a53b243180bee4d25`（2026-12-14，`feat(hygiene): 精简结构检查面板、补齐断链摘录与常驻提醒并收口入口 (#331)`）
 - **查阅日期**：`2026-12-16`

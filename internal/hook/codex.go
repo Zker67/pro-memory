@@ -11,7 +11,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/BurntSushi/toml"
+	"github.com/pelletier/go-toml/v2"
 )
 
 type codexEvent struct {
@@ -187,7 +187,7 @@ func codexTrustDetail(path string, root map[string]any) string {
 	if err != nil {
 		return "Codex config.toml missing or unreadable; review pro-memory commands in /hooks"
 	}
-	if _, err := toml.Decode(string(raw), &cfg); err != nil {
+	if err := toml.Unmarshal(raw, &cfg); err != nil {
 		// TOML errors can quote lines containing unrelated credentials.
 		return "cannot parse Codex config.toml; check [features] and review /hooks"
 	}

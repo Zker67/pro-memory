@@ -7,6 +7,60 @@ import (
 	"testing"
 )
 
+func TestFreshInstallRequiresPerHostHookOptIn(t *testing.T) {
+	home := t.TempDir()
+	cfg, err := Load(home)
+	if err != nil || !cfg.Service.Enabled || !cfg.Injection.Enabled || !cfg.Injection.PromptRecall ||
+		!reflect.DeepEqual(cfg.Hosts.Disabled, ValidHosts()) {
+		t.Fatalf("unexpected fresh Hook settings: %+v %v", cfg.Hosts, err)
+	}
+	if _, err := os.Stat(ConfigPath(home)); !os.IsNotExist(err) {
+		t.Fatal("loading fresh settings wrote a config", err)
+	}
+	if err := cfg.SetHostDisabled("claude", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range ValidHosts() {
+		if loaded.IsHostDisabled(host) != (host != "claude") {
+			t.Fatalf("unexpected opt-in for %s", host)
+		}
+	}
+}
+
+func TestExistingHookChoicesSurviveUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		disabled  []string
+	}{
+		{"before hosts", `{"version":1}`, nil},
+		{"all enabled", `{"hosts":{"disabled":[]}}`, nil},
+		{"selected", `{"hosts":{"disabled":["codex","cursor"]},"injection":{"enabled":false}}`, []string{"codex", "cursor"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			if err := os.WriteFile(ConfigPath(home), []byte(tc.raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				cfg, err := Load(home)
+				if err != nil || !reflect.DeepEqual(cfg.Hosts.Disabled, tc.disabled) || cfg.Injection.Enabled != (tc.name != "selected") {
+					t.Fatalf("changed existing settings: %+v enabled=%v err=%v", cfg.Hosts, cfg.Injection.Enabled, err)
+				}
+				if err := Save(home, cfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestLegacyConfigDefaultsServiceEnabled(t *testing.T) {
 	home := t.TempDir()
 	// Simulate an existing config.json saved before service/hosts sections existed.

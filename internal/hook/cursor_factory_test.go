@@ -13,19 +13,17 @@ import (
 	"github.com/Zker67/pro-memory/internal/config"
 	"github.com/Zker67/pro-memory/internal/project"
 	"github.com/Zker67/pro-memory/internal/store"
+	"github.com/Zker67/pro-memory/internal/testutil"
 )
 
 func TestCursorSessionStartAndDeferredFirstToolDelivery(t *testing.T) {
 	home := t.TempDir()
 	cfg := config.Default()
 	cfg.Injection.TimeoutMS = 1500
-	cfg.Collector.Mode = "hook"
 	cfg.Sync.AutoTrigger = false
 
-	projDir := filepath.Join(t.TempDir(), "cursor-demo-app")
-	_ = os.MkdirAll(projDir, 0o755)
-	fakeCursorUserDir := filepath.Join(t.TempDir(), ".cursor")
-	_ = os.MkdirAll(fakeCursorUserDir, 0o755)
+	projDir := testutil.ProjectDir(t, filepath.Join(t.TempDir(), "cursor-demo-app"))
+	fakeCursorUserDir := testutil.ProjectDir(t, filepath.Join(t.TempDir(), ".cursor"))
 	proj := project.Resolve(projDir)
 
 	st, err := store.Open(home, config.StateDBPath(home))
@@ -98,9 +96,9 @@ func TestCursorSessionStartAndDeferredFirstToolDelivery(t *testing.T) {
 		st.Close()
 		t.Fatalf("expected 1 staged pending delivery, got %d", pending)
 	}
-	if queued, _ := st.PendingCaptureCount(); queued != 1 {
+	if queued, err := st.PendingCaptureCount(); err != nil || queued != 0 {
 		st.Close()
-		t.Fatalf("expected 1 captured user prompt in hook queue, got %d", queued)
+		t.Fatalf("unexpected user prompt captures: %d, err=%v", queued, err)
 	}
 	st.Close()
 
@@ -168,7 +166,7 @@ func TestCursorParallelToolCallsDeliverExactlyOnce(t *testing.T) {
 	cfg := config.Default()
 	cfg.Injection.TimeoutMS = 1500
 	cfg.Sync.AutoTrigger = false
-	projDir := t.TempDir()
+	projDir := testutil.TempProject(t)
 	proj := project.Resolve(projDir)
 
 	st, err := store.Open(home, config.StateDBPath(home))
@@ -227,7 +225,7 @@ func TestCursorPureQAParallelSessionsMissingIDsAndExpiry(t *testing.T) {
 	cfg := config.Default()
 	cfg.Injection.TimeoutMS = 1500
 	cfg.Sync.AutoTrigger = false
-	projDir := t.TempDir()
+	projDir := testutil.TempProject(t)
 	proj := project.Resolve(projDir)
 
 	st, err := store.Open(home, config.StateDBPath(home))
@@ -323,17 +321,16 @@ func TestCursorPureQAParallelSessionsMissingIDsAndExpiry(t *testing.T) {
 	st.Close()
 }
 
-func TestFactoryDroidNativePerTurnInjectionAndStopTrigger(t *testing.T) {
+func TestFactoryDroidNativePerTurnInjectionWithoutCapture(t *testing.T) {
 	home := t.TempDir()
 	cfg := config.Default()
 	cfg.Injection.TimeoutMS = 1500
-	cfg.Collector.Mode = "hook"
 	cfg.Sync.AutoTrigger = true
 	cfg.Sync.MinNewMessages = 1
 	cfg.LLM.Provider = "ollama"
 	cfg.LLM.Model = "qwen2.5:7b"
 
-	projDir := t.TempDir()
+	projDir := testutil.TempProject(t)
 	proj := project.Resolve(projDir)
 
 	st, err := store.Open(home, config.StateDBPath(home))
@@ -361,7 +358,7 @@ func TestFactoryDroidNativePerTurnInjectionAndStopTrigger(t *testing.T) {
 		t.Fatalf("unexpected factory SessionStart output: %s", string(outStart))
 	}
 
-	// 2) UserPromptSubmit recalls card directly in the same turn AND captures prompt once for hook collector.
+	// 2) UserPromptSubmit recalls card directly in the same turn.
 	promptIn, _ := json.Marshal(map[string]any{
 		"session_id": "fac-1",
 		"cwd":        projDir,
@@ -375,30 +372,19 @@ func TestFactoryDroidNativePerTurnInjectionAndStopTrigger(t *testing.T) {
 		t.Fatalf("expected immediate card recall in factory UserPromptSubmit, got: %s", string(outPrompt))
 	}
 
-	// 3) Stop (without prompt payload) triggers background idle consolidation without dropping captured prompt.
-	origIdle := BackgroundIdleSpawner
-	defer func() { BackgroundIdleSpawner = origIdle }()
-	spawned := 0
-	BackgroundIdleSpawner = func(string) error {
-		spawned++
-		return nil
-	}
-
 	stopIn, _ := json.Marshal(map[string]any{"session_id": "fac-1", "cwd": projDir, "stop_hook_active": false})
 	outStop, err := Execute(home, cfg, HostFactory, EventStop, projDir, strings.NewReader(string(stopIn)))
 	if err != nil || strings.TrimSpace(string(outStop)) != "{}" {
 		t.Fatalf("unexpected factory Stop output: %s (err=%v)", string(outStop), err)
 	}
-	if spawned != 1 {
-		t.Fatalf("expected factory Stop to spawn idle background sync once, got %d", spawned)
+	st, err = store.Open(home, config.StateDBPath(home))
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	st, _ = store.Open(home, config.StateDBPath(home))
-	if q, _ := st.PendingCaptureCount(); q != 1 {
-		st.Close()
-		t.Fatalf("expected exactly 1 captured prompt in queue from UserPromptSubmit, got %d", q)
+	defer st.Close()
+	if q, err := st.PendingCaptureCount(); err != nil || q != 0 {
+		t.Fatalf("unexpected prompt captures: %d, err=%v", q, err)
 	}
-	st.Close()
 }
 
 func TestInstallerAllSixHostsIdempotencySpacesAndLegacyFactory(t *testing.T) {
@@ -526,11 +512,9 @@ func TestCursorSameGenerationMultiplePromptsMergePendingDeliveries(t *testing.T)
 	home := t.TempDir()
 	cfg := config.Default()
 	cfg.Injection.TimeoutMS = 1500
-	cfg.Collector.Mode = "hook"
 	cfg.Sync.AutoTrigger = false
 
-	projDir := filepath.Join(t.TempDir(), "cursor-merge-app")
-	_ = os.MkdirAll(projDir, 0o755)
+	projDir := testutil.ProjectDir(t, filepath.Join(t.TempDir(), "cursor-merge-app"))
 	proj := project.Resolve(projDir)
 
 	st, err := store.Open(home, config.StateDBPath(home))
@@ -605,10 +589,8 @@ func TestCursorSameGenerationMultiplePromptsMergePendingDeliveries(t *testing.T)
 
 func TestCursorPostToolUseConversationIDGenerationFallback(t *testing.T) {
 	home := t.TempDir()
-	projDir := filepath.Join(t.TempDir(), "cursor-gen-fallback")
-	_ = os.MkdirAll(projDir, 0o755)
+	projDir := testutil.ProjectDir(t, filepath.Join(t.TempDir(), "cursor-gen-fallback"))
 	cfg := config.Default()
-	cfg.Collector.Mode = "hook"
 	cfg.Sync.AutoTrigger = false
 	cfg.Injection.MinScore = 1.0
 
@@ -697,11 +679,9 @@ func TestCursorPostToolUseConversationIDGenerationFallback(t *testing.T) {
 
 func TestCursorSkipsReadAndDeliversStaticHeaderFallbackOnce(t *testing.T) {
 	home := t.TempDir()
-	projDir := filepath.Join(t.TempDir(), "cursor-read-static")
-	_ = os.MkdirAll(projDir, 0o755)
+	projDir := testutil.ProjectDir(t, filepath.Join(t.TempDir(), "cursor-read-static"))
 	cfg := config.Default()
 	cfg.Injection.TimeoutMS = 1500
-	cfg.Collector.Mode = "hook"
 	cfg.Sync.AutoTrigger = false
 	cfg.Injection.MinScore = 1.0
 

@@ -8,8 +8,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/Zker67/pro-memory/internal/redact"
 )
 
 const (
@@ -19,20 +22,20 @@ const (
 )
 
 var writeToolNames = map[string]bool{
-	"edit":                       true,
-	"write":                      true,
-	"multiedit":                  true,
-	"notebookedit":               true,
-	"create":                     true,
-	"edit_file":                  true,
-	"write_file":                 true,
-	"write_to_file":              true,
-	"replace_file_content":       true,
-	"multi_replace_file_content": true,
-	"str_replace_editor":         true,
+	"edit":                        true,
+	"write":                       true,
+	"multiedit":                   true,
+	"notebookedit":                true,
+	"create":                      true,
+	"edit_file":                   true,
+	"write_file":                  true,
+	"write_to_file":               true,
+	"replace_file_content":        true,
+	"multi_replace_file_content":  true,
+	"str_replace_editor":          true,
 	"str_replace_based_edit_tool": true,
-	"apply_patch":                true,
-	"patch":                      true,
+	"apply_patch":                 true,
+	"patch":                       true,
 }
 
 var writePathArgKeys = []string{
@@ -116,20 +119,6 @@ func ExtractModifiedFilesFromTranscript(transcriptPath, sessionProjectPath strin
 	}
 
 	var out []string
-	seen := make(map[string]bool)
-	addPath := func(rawPath string) {
-		norm := normalizeModifiedFilePath(rawPath, sessionProjectPath)
-		if norm == "" {
-			return
-		}
-		key := strings.ToLower(filepath.ToSlash(norm))
-		if seen[key] || len(out) >= maxModifiedFiles {
-			return
-		}
-		seen[key] = true
-		out = append(out, norm)
-	}
-
 	for _, line := range strings.Split(content, "\n") {
 		if !lineHasWriteMarker(line) {
 			continue
@@ -143,8 +132,9 @@ func ExtractModifiedFilesFromTranscript(transcriptPath, sessionProjectPath strin
 				continue
 			}
 		}
-		for _, p := range extractWritePathsFromRecord(obj) {
-			addPath(p)
+		out = AppendModifiedPaths(out, obj, sessionProjectPath)
+		if len(out) >= maxModifiedFiles {
+			break
 		}
 	}
 	return out
@@ -181,11 +171,36 @@ func extractLineTimestamp(obj map[string]any) int64 {
 			}
 		case float64:
 			if val > 0 {
-				return normalizeWakeTS(int64(val))
+				if val >= 1_000_000_000_000 {
+					return int64(val) / 1000
+				}
+				return int64(val)
 			}
 		}
 	}
 	return 0
+}
+
+// AppendModifiedPaths extracts only file names from an already decoded
+// event. Native collectors must not retain the arguments or reopen the log.
+func AppendModifiedPaths(paths []string, obj map[string]any, cwd string) []string {
+	if len(paths) >= maxModifiedFiles {
+		return paths
+	}
+	for _, raw := range extractWritePathsFromRecord(obj) {
+		path := normalizeModifiedFilePath(raw, cwd)
+		if path == "" || len(path) > 4096 || strings.ContainsAny(path, "\x00\r\n") || redact.Sanitize(path) != path {
+			continue
+		}
+		if slices.ContainsFunc(paths, func(old string) bool { return strings.EqualFold(old, path) }) {
+			continue
+		}
+		paths = append(paths, path)
+		if len(paths) >= maxModifiedFiles {
+			break
+		}
+	}
+	return paths
 }
 
 func extractWritePathsFromRecord(obj map[string]any) []string {

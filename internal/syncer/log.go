@@ -60,7 +60,8 @@ func RecentFailureKinds(homeDir string) map[FailureTarget]string {
 			}
 			// Never reflect log text or an unrecognized provider string in diagnostics.
 			switch e.Kind {
-			case "content_rejection", "context_length", "output_truncated", "parse_error", "llm_error", "quota_error":
+			case "content_rejection", "context_length", "output_truncated", "parse_error", "llm_error", "quota_error",
+				"outcome_unknown", "apply_failed", "authorization_revoked":
 				out[FailureTarget{e.Source, e.ProjectKey, e.CursorID, e.Messages}] = e.Kind
 			}
 		}

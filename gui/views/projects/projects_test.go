@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -127,18 +128,30 @@ func TestScanPreviewsBeforeRegistering(t *testing.T) {
 		}
 	}
 	tt := mount(t, f)
+	defer tt.Close()
+	// Both actions finish on a worker. Wait for the UI acknowledgement
+	// before inspecting the database, including on a busy machine.
+	awaitResult := func(label string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for !tt.HasText(label) {
+			if time.Now().After(deadline) || tt.HasText("扫描失败") {
+				t.Fatalf("missing %q after scan: %q", label, tt.Texts())
+			}
+			uitest.Settle(tt)
+		}
+	}
 	clickOK(t, tt, "扫描目录")
 	replaceText(t, tt, "要扫描的目录", other)
 	clickOK(t, tt, "预览")
-	if !tt.HasText("将登记 2 个仓库") {
-		t.Fatalf("dry run lists the repositories: %q", tt.Texts())
-	}
-	if ps, _ := f.Svc.Projects(); len(ps) != 3 {
-		t.Fatal("previewing registers nothing")
+	awaitResult("将登记 2 个仓库")
+	if ps, err := f.Svc.Projects(); err != nil || len(ps) != 3 {
+		t.Fatalf("preview must leave 3 projects, got %d, err=%v", len(ps), err)
 	}
 	clickOK(t, tt, "登记 2 个项目")
-	if ps, _ := f.Svc.Projects(); len(ps) != 6 {
-		t.Fatalf("2 repositories and their hub are registered, got %d projects", len(ps))
+	awaitResult("已登记 2 个项目")
+	if ps, err := f.Svc.Projects(); err != nil || len(ps) != 6 {
+		t.Fatalf("2 repositories and their hub are registered, got %d projects, err=%v", len(ps), err)
 	}
 	if !tt.HasText("gamma") || !tt.HasText("已登记 2 个项目") {
 		t.Fatalf("the table shows them: %q", tt.Texts())

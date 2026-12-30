@@ -30,6 +30,8 @@ func main() {
 		log.Fatalf("open pro-memory: %v", err)
 	}
 	defer svc.Close()
+	stopWatch := svc.StartNativeWatch()
+	defer stopWatch()
 	prefsDir := ""
 	if dir, err := os.UserConfigDir(); err == nil {
 		prefsDir = filepath.Join(dir, "Pro Memory")

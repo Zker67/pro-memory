@@ -115,7 +115,7 @@ func TestHookChangesArePreviewedBeforeTheyAreWritten(t *testing.T) {
 	if baks, _ := filepath.Glob(settings + ".pro-memory-*.bak"); len(baks) != 1 {
 		t.Fatalf("a .bak is kept: %v", baks)
 	}
-	if !tt.HasText("已安装") {
+	if !tt.HasText("已安装") || !f.Svc.Config().IsHostDisabled("claude") {
 		t.Fatalf("status refreshes: %q", tt.Texts())
 	}
 	clickOK(t, tt, "预览卸载")
@@ -148,7 +148,7 @@ func TestDoctorAndPolicyTabsRender(t *testing.T) {
 		t.Fatalf("doctor checks: %q", tt.Texts())
 	}
 	clickOK(t, tt, "预算与策略")
-	for _, want := range []string{"全局档案行数上限", "防复活墓碑（天）", "对话来源"} {
+	for _, want := range []string{"全局档案行数上限", "防复活墓碑（天）", "对话结束后自动整理"} {
 		if !tt.HasText(want) {
 			t.Fatalf("policy field %q: %q", want, tt.Texts())
 		}
@@ -199,18 +199,71 @@ func TestServiceToggleAutostartAndHostDisable(t *testing.T) {
 		t.Fatalf("expected autostart enabled, loginState=%v signal=%v", loginState, f.Model.OpenAtLogin.Peek())
 	}
 
+	// A fresh installation starts with each Hook off. Switching one on
+	// must not enable any other host or change conversation collection.
+	if !f.Svc.Config().IsHostDisabled("claude") || tt.Checked("启用 Claude Code Hook") {
+		t.Fatal("a fresh install should have the Claude Hook off")
+	}
+	clickOK(t, tt, "启用 Claude Code Hook")
+	if f.Svc.Config().IsHostDisabled("claude") || !f.Svc.Config().IsHostDisabled("codex") || !tt.Checked("启用 Claude Code Hook") {
+		t.Fatal("enabling Claude should affect only that Hook")
+	}
 	// Disable Claude Code specifically
-	clickOK(t, tt, "启用 Claude Code")
+	clickOK(t, tt, "启用 Claude Code Hook")
 	if !f.Svc.Config().IsHostDisabled("claude") {
 		t.Fatal("expected claude to be disabled")
 	}
-	if !tt.HasText("已停用") {
+	if !tt.HasExactText("Hook 已停用") {
 		t.Fatalf("expected disabled chip for Claude Code: %q", tt.Texts())
 	}
 
 	// Re-enable Claude Code
-	clickOK(t, tt, "启用 Claude Code")
+	clickOK(t, tt, "启用 Claude Code Hook")
 	if f.Svc.Config().IsHostDisabled("claude") {
 		t.Fatal("expected claude to be re-enabled")
+	}
+}
+
+func TestNativeSourcesRequireExplicitSaving(t *testing.T) {
+	f := uitest.New(t)
+	tt := mount(t, f)
+	clickOK(t, tt, "服务与宿主")
+	clickOK(t, tt, "设置对话来源")
+	if f.Model.SettingsTab.Peek() != TabSources || !tt.HasText("收起未启用") || !tt.HasExactText("未启用") {
+		t.Fatal("did not open the source manager")
+	}
+	root := filepath.Join(f.Root, "sessions")
+	if err := tt.Focus("对话来源：Codex"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(root)
+	uitest.Settle(tt)
+	clickOK(t, tt, "预算与策略")
+	if !tt.HasText("全局档案行数上限") || tt.HasText("查找本机来源") {
+		t.Fatal("budget and source forms were not separated")
+	}
+	clickOK(t, tt, "对话来源")
+	if !tt.HasText("待保存") || f.Model.SettingsTab.Peek() != TabSources {
+		t.Fatal("switching tabs lost the unsaved source")
+	}
+	if len(f.Svc.Config().Collector.ActiveRoots()) != 0 {
+		t.Fatal("typing a path must not grant access")
+	}
+	clickOK(t, tt, "保存设置")
+	if got := f.Svc.Config().Collector.ActiveRoots()["codex"]; got != root {
+		t.Fatalf("expected %q after save, got %q", root, got)
+	}
+	if !tt.HasText("已启用 1 个来源 · 待整理 0 条 · 仅整理新增消息") {
+		t.Fatal("saved source count did not update")
+	}
+	if err := tt.Focus("对话来源：Codex"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	uitest.Settle(tt)
+	clickOK(t, tt, "保存设置")
+	if len(f.Svc.Config().Collector.ActiveRoots()) != 0 {
+		t.Fatal("clearing a path must revoke access")
 	}
 }

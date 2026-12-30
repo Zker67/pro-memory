@@ -74,7 +74,7 @@ func (p *page) nav() {
 			Tip: e.name, Menu: func(mn *ui.Menu) { p.scopeMenu(mn, e.key) }})
 	}
 	kit.NavColumn(func() {
-		in := ui.SearchField(filter).Placeholder("筛选项目")
+		in := kit.SearchField(filter).Placeholder("筛选项目")
 		in.Label("筛选项目")
 		in.Style(s.Width(s.Fill), s.Height(30), s.MarginBottom(8), s.FontSize(theme.TextMD))
 		kit.NavItem(kit.NavItemOptions{Icon: "Layers", Label: "全部记忆", Selected: func() bool { return p.project.Get() == "" },
@@ -82,6 +82,7 @@ func (p *page) nav() {
 		kit.NavItem(kit.NavItemOptions{Icon: "Globe", Label: "全局", Selected: func() bool { return p.project.Get() == app.GlobalKey },
 			OnClick: func() { p.setProject(app.GlobalKey) }, Count: func() string { return fmt.Sprint(p.scopeCounts.Get().ByProject[app.GlobalKey]) },
 			Tip: "所有项目共享的偏好和习惯", Menu: func(mn *ui.Menu) { p.scopeMenu(mn, app.GlobalKey) }})
+		kit.NavItem(kit.NavItemOptions{Icon: "Network", Label: "共享记忆", Selected: p.sharedOpen.Get, Tip: "全局档案、原生记忆、统一检索与来源管理", OnClick: func() { p.openShared(model.Target{View: "shared"}) }})
 		ui.For(groups.Get, func(g realmGroup) string { return fmt.Sprint(g.realm, "\x00", len(g.items), g.alone) }, func(g realmGroup) {
 			// Projects with no realm are just 「项目」, or 「其他项目」 next to the realms.
 			title := g.realm

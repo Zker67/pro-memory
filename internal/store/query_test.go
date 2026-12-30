@@ -524,7 +524,7 @@ func TestSchemaV7UpgradesToV8AndToleratesNewer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if v := version(st); v != 8 {
+		if v := version(st); v != currentSchemaVersion {
 			t.Fatalf("open %d: user_version %d", i, v)
 		}
 		if err := st.DismissFinding("fp", "too_long", 0); err != nil {
@@ -537,15 +537,21 @@ func TestSchemaV7UpgradesToV8AndToleratesNewer(t *testing.T) {
 	}
 
 	// A database a newer binary stamped stays at its version and still works.
-	st, _ = Open(home, dbPath)
-	_, _ = st.db.Exec(`PRAGMA user_version = 9`)
+	const futureVersion = currentSchemaVersion + 1
+	st, err = Open(home, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", futureVersion)); err != nil {
+		t.Fatal(err)
+	}
 	st.Close()
 	st, err = Open(home, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if v := version(st); v != 9 {
+	if v := version(st); v != futureVersion {
 		t.Fatalf("newer schema was stamped down to %d", v)
 	}
 	if _, err := st.QueryFacts(context.Background(), FactQuery{}); err != nil {

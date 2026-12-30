@@ -20,7 +20,7 @@ var (
 		s.Enter(s.Opacity(0), s.Scale(0.98)), s.Exit(s.Opacity(0), s.Scale(0.98)),
 		ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: ui.Animation{Duration: 140 * time.Millisecond}}))
 	dialogHead = s.Of(s.Gap(4), s.Padding(18, 20, 12, 20), s.NoShrink(true))
-	dialogBody = s.Of(Fill, s.Padding(4, 20, 16, 20), s.Gap(12))
+	dialogBody = s.Of(s.MinHeight(0), s.MinWidth(0), s.Padding(4, 20, 16, 20), s.Gap(12))
 	dialogFoot = s.Of(Line, s.Justify(s.End), s.Padding(12, 20), s.NoShrink(true), s.BorderWidth(1, 0, 0, 0), s.BorderColor(theme.Line))
 	toastStyle = s.Of(raised, s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10), s.Padding(10, 12), s.Radius(theme.RadiusLG),
 		s.FontSize(theme.TextMD), s.Width(s.Fill),
@@ -127,9 +127,13 @@ func Dialog(open *ui.Signal[bool], o DialogOptions) {
 			}
 		})
 		if o.Body != nil {
-			body := ui.Column().Style(dialogBody)
+			// A zero flex basis collapses an auto-sized form to just its
+			// padding. Let it measure its contents up to the panel limit.
+			var body ui.Element
 			if o.Height <= 0 {
 				body = ui.ScrollView().Style(dialogBody)
+			} else {
+				body = ui.Column().Style(dialogBody, Fill)
 			}
 			body.Children(o.Body)
 		}

@@ -9,22 +9,24 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Zker67/pro-memory/gui/kit"
-	"github.com/Zker67/pro-memory/gui/model"
 	"github.com/Zker67/pro-memory/gui/theme"
 	"github.com/Zker67/pro-memory/pkg/app"
 )
 
 var kindNames = map[string]string{
-	"llm_error":           "模型调用失败",
-	"parse_error":         "模型输出无法解析",
-	"output_truncated":    "输出被截断",
-	"quota_error":         "额度不足",
-	"context_length":      "输入超长",
-	"content_rejection":   "内容审核拒绝",
-	"llm_param_downgrade": "参数降级重试",
-	"low_signal_skip":     "无有效信号",
-	"batch_ok":            "整理完成",
-	"job_dropped":         "已手动丢弃",
+	"llm_error":             "模型调用失败",
+	"parse_error":           "模型输出无法解析",
+	"output_truncated":      "输出被截断",
+	"quota_error":           "额度不足",
+	"context_length":        "输入超长",
+	"content_rejection":     "内容审核拒绝",
+	"llm_param_downgrade":   "参数降级重试",
+	"low_signal_skip":       "无有效信号",
+	"batch_ok":              "整理完成",
+	"job_dropped":           "已手动丢弃",
+	"outcome_unknown":       "模型请求结果待核对",
+	"apply_failed":          "整理结果写入失败",
+	"authorization_revoked": "会话来源授权已撤销",
 }
 
 func kindName(k string) string {
@@ -69,7 +71,7 @@ func (p *page) captureDetail(c app.PendingCapture) {
 		ui.Row().Style(kit.Line, s.Gap(10), s.Wrap(true)).Children(func() {
 			kit.Tag("待整理捕获", theme.InkSoft)
 			kit.MetaItem("Folder", c.ProjectName)
-			kit.MetaItem("Bot", c.Host)
+			kit.ClientMeta(c.Host, c.Host)
 			kit.MetaItem("Clock", kit.Ago(time.Unix(c.CreatedAt, 0)))
 		})
 	})
@@ -83,20 +85,56 @@ func (p *page) captureDetail(c app.PendingCapture) {
 	})
 }
 
+func jobState(j app.SyncJobInfo, running bool) string {
+	if j.RetryAt == app.SyncJobNeedsReview {
+		if running {
+			return "等待结果确认"
+		}
+		return "待核对"
+	}
+	if j.Paused {
+		return "已挂起"
+	}
+	return "排队中"
+}
+
+func jobNotice(j app.SyncJobInfo, running bool) string {
+	if j.RetryAt == app.SyncJobNeedsReview {
+		if running {
+			return "整理正在运行，请等待本轮结束后核对批次状态。"
+		}
+		reason := "无法确认模型请求是否已完成。"
+		if j.FailureKind == "apply_failed" {
+			reason = "模型已返回结果，本地写入未确认。"
+		}
+		return reason + "请核对整理日志和已有记忆。批量恢复会跳过此批，避免重复提炼。"
+	}
+	if j.FailureKind == "authorization_revoked" {
+		return "会话来源授权已撤销。需要继续整理时，请先恢复相应来源的授权。"
+	}
+	if j.FailureKind != "" {
+		return kindName(j.FailureKind) + "。处理后可恢复挂起批次。"
+	}
+	return "此批已挂起，请先核对整理日志再恢复。"
+}
+
 // jobDetail shows a staged consolidation batch.
 func (p *page) jobDetail(j app.SyncJobInfo) {
+	running := func() bool { return p.m.SyncBlocked() }
 	kit.PaneHead(func() {
 		title := fmt.Sprintf("批次 #%d", j.ID)
 		ui.Text(title).Style(kit.HeadTitle)
 	}, func() {
 		if j.Paused {
-			kit.Button("丢弃此批…", func() { p.askDrop(j) }, kit.ButtonOptions{Variant: kit.Danger, Icon: "Trash2"})
+			kit.Button("丢弃此批…", func() { p.askDrop(j) }, kit.ButtonOptions{Variant: kit.Danger, Icon: "Trash2"}).Disabled(running)
 		}
-		p.syncButton(j.Paused)
+		if j.RetryAt != app.SyncJobNeedsReview {
+			p.syncButton(j.Paused)
+		}
 	}, func() {
 		ui.Row().Style(kit.Line, s.Gap(10), s.Wrap(true)).Children(func() {
 			if j.Paused {
-				kit.Tag("已挂起", theme.Warning)
+				ui.Dynamic(func() { kit.Tag(jobState(j, running()), theme.Warning) })
 			} else {
 				kit.Tag("排队中", theme.InkSoft)
 			}
@@ -122,7 +160,7 @@ func (p *page) jobDetail(j app.SyncJobInfo) {
 			ui.Text("来源：" + j.Source).Style(kit.Faint)
 		}
 		if j.Paused {
-			kit.Notice("TriangleAlert", theme.Warning, func() string { return "连续失败后已挂起，恢复后会再试一次" }, nil)
+			kit.Notice("TriangleAlert", theme.Warning, func() string { return jobNotice(j, running()) }, nil)
 		}
 	})
 }
@@ -212,18 +250,13 @@ func (p *page) syncButton(retry bool) {
 			return "整理中…"
 		}
 		return label
-	}, func() { p.runSync(retry) }, kit.ButtonOptions{Variant: kit.Primary, Icon: "Play"}).Disabled(func() bool { return m.SyncBusy.Get() != "" })
+	}, func() { p.runSync(retry) }, kit.ButtonOptions{Variant: kit.Primary, Icon: "Play"}).Disabled(func() bool {
+		return m.SyncBlocked() || (retry && m.SyncStatus.Get().RetryableJobs() == 0)
+	})
 }
 
 func (p *page) runSync(retry bool) {
-	c := p.c
-	p.m.StartSync(c, retry, func(_ string, err error) {
-		if err != nil {
-			kit.Fail(c, "整理没有完成", fmt.Errorf("%s", model.HumanError(err)))
-			return
-		}
-		kit.Done(c, "整理完成")
-	})
+	p.m.StartSync(p.c, retry)
 }
 
 func clip(text string, n int) string {
