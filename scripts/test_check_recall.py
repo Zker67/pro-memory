@@ -1,13 +1,15 @@
 """Fast policy checks. The executable smoke test is run explicitly, offline."""
 
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 from io import StringIO
 from pathlib import Path
+import hashlib
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from check_recall import arguments, environment, metrics, passed
+from check_recall import arguments, environment, metrics, missing_receipts, passed
 
 
 class RecallCheckTest(unittest.TestCase):
@@ -45,6 +47,19 @@ class RecallCheckTest(unittest.TestCase):
             for change in ({"expected": 1}, {"timeouts": 1}, {"errors": 1}):
                 self.assertFalse(passed({**case, stage: {**ok, **change}}))
         self.assertFalse(passed({**case, "receipt_errors": 1}))
+
+    def test_unfinished_receipts_fail_without_aborting_the_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            with closing(sqlite3.connect(home / "state.db")) as db:
+                db.execute("CREATE TABLE inject_state(session_id, last_prompt_hash, injected_fact_ids)")
+            samples = [b"", b'{"hash":', b"null", b'{"hash":"h","ids":null}', b'{"hash":"h","ids":["card"]}']
+            sessions = [str(i) for i in range(len(samples))]
+            for sid, sample in zip(sessions, samples):
+                key = hashlib.sha256(sid.encode()).hexdigest()[:32]
+                (home / f"prompt-{key}.json").write_bytes(sample)
+            self.assertEqual(missing_receipts(home, sessions, "card", allow_pending=True), 4)
+            self.assertEqual(missing_receipts(home, sessions, "card", allow_pending=False), 5)
 
     def test_percentiles_include_the_slowest_calls(self):
         result = metrics([dict(ms=i, expected=True, timeout=False, error=False) for i in range(20, 0, -1)])

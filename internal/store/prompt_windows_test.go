@@ -44,3 +44,34 @@ func TestOpenSlotRespectsBudget(t *testing.T) {
 		t.Fatal("unexpected admission after budget", err)
 	}
 }
+
+func TestReceiptWriterIndependentOfPromptOpen(t *testing.T) {
+	home := t.TempDir()
+	done := make(chan struct{})
+	defer close(done)
+	held := make(chan bool, 1)
+	go func() {
+		release, err := receiptWriteSlot(t.Context(), home)
+		held <- release != nil && err == nil
+		if release != nil {
+			<-done
+			release()
+		}
+	}()
+	if !<-held {
+		t.Fatal("cannot reserve receipt writer")
+	}
+	release, queued, err := promptOpenSlot(t.Context(), filepath.Join(home, "state.db"))
+	if release == nil || err != nil || queued {
+		t.Fatal("receipt writer blocked first prompt", err)
+	}
+	release()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+	defer cancel()
+	if release, err := receiptWriteSlot(ctx, home); release != nil || !errors.Is(err, context.DeadlineExceeded) {
+		if release != nil {
+			release()
+		}
+		t.Fatal("expected bounded wait for writer", err)
+	}
+}

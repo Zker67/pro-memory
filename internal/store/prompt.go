@@ -95,18 +95,24 @@ func (s *Store) BeginPrompt(ctx context.Context, session, hash string) (*PromptT
 func (t *PromptTurn) reconcile(ctx context.Context) {
 	// Only cap the backoff. An extra deadline interrupting SQLite after
 	// COMMIT can leave the already persisted receipt on disk.
-	until := time.Now().Add(30 * time.Millisecond)
+	wait, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
 	r := t.pending
 	r.IDs = t.mergeIDs(nil)
-	for delay := time.Millisecond; ; delay = min(delay*2, 8*time.Millisecond) {
-		if err := t.commit(ctx, r, true); err != nil || t.pending == nil {
+	for delay := time.Millisecond; ; delay = min(delay*2, 4*time.Millisecond) {
+		release, err := receiptWriteSlot(wait, t.store.homeDir)
+		if err != nil {
 			return
 		}
-		if time.Until(until) < delay {
+		err = t.commit(ctx, r, true)
+		if release != nil {
+			release()
+		}
+		if err != nil || t.pending == nil {
 			return
 		}
 		select {
-		case <-ctx.Done():
+		case <-wait.Done():
 			return
 		case <-time.After(delay):
 		}

@@ -15,6 +15,8 @@ func historyOpenSlot(context.Context, string, string) func() { return nil }
 
 func promptOpenSlot(context.Context, string) (func(), bool, error) { return nil, false, nil }
 
+func receiptWriteSlot(context.Context, string) (func(), error) { return nil, nil }
+
 // Keep the lock inode stable across competing processes, independent of
 // SQLite's writer lock. Different sessions must never drop each other's turn.
 func lockPrompt(home string, sum [32]byte) (*os.File, error) {

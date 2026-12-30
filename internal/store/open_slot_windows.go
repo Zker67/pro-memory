@@ -34,13 +34,25 @@ func historyOpenSlot(ctx context.Context, group, home string) func() {
 	return release
 }
 
-func windowsOpenSlot(ctx context.Context, group, path string) (release func(), queued bool, err error) {
+func windowsOpenSlot(ctx context.Context, group, path string) (func(), bool, error) {
+	return windowsSlot(ctx, group, path, promptOpenSlots)
+}
+
+// SQLite has one WAL writer. Let Windows hand off that slot to the next
+// replay instead of waking a burst of competing CLI processes together.
+// Keep this separate from opening a database or delivering a first reply.
+func receiptWriteSlot(ctx context.Context, home string) (func(), error) {
+	release, _, err := windowsSlot(ctx, "receipt:", home, 1)
+	return release, err
+}
+
+func windowsSlot(ctx context.Context, group, path string, slots int) (release func(), queued bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
 	sum := sha256.Sum256([]byte(group + strings.ToLower(filepath.Clean(path))))
-	handles := make([]windows.Handle, 0, promptOpenSlots)
-	for i := 0; i < promptOpenSlots; i++ {
+	handles := make([]windows.Handle, 0, slots)
+	for i := 0; i < slots; i++ {
 		name, _ := windows.UTF16PtrFromString(fmt.Sprintf("Local\\pro-memory.open.%x.%d", sum[:16], i))
 		h, err := windows.CreateMutex(nil, false, name)
 		if h != 0 && (err == nil || errors.Is(err, windows.ERROR_ALREADY_EXISTS)) {

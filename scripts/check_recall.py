@@ -138,8 +138,15 @@ def missing_receipts(home, sessions, fact, allow_pending):
             stored = row and row[0] and fact in row[1].split(",")
             path = home / ("prompt-" + hashlib.sha256(sid.encode()).hexdigest()[:32] + ".json")
             if path.exists():
-                pending = json.loads(path.read_bytes())
-                if not (allow_pending and pending.get("hash") and fact in pending.get("ids", [])):
+                try:
+                    pending = json.loads(path.read_bytes())
+                except (OSError, ValueError):
+                    # A process interrupted after reservation may leave an
+                    # empty file. Count that failure and still report the wave.
+                    missing += 1
+                    continue
+                if not (allow_pending and isinstance(pending, dict) and pending.get("hash")
+                        and isinstance(pending.get("ids"), list) and fact in pending["ids"]):
                     missing += 1
             elif not stored:
                 missing += 1
